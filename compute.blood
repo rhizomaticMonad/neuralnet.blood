@@ -1,0 +1,836 @@
+namespace neuralnet
+
+/// Zero-allocation slice-based compute service.
+/// Every op writes directly into caller-owned slab slices (`mut [f32]`), enabling
+/// zero-heap-allocation training loops AND clean backend swapping (`Cpu` / `Simd` / `Blas` / `Cuda`)
+/// plus stackable middleware (`NanGuard`, `Profile`) via `provide { ... }`.
+pub service Compute default Compute.Simd {
+    fn add_into(a: [f32], b: [f32], mut out: [f32]) fails { TensorError };
+    fn sub_into(a: [f32], b: [f32], mut out: [f32]) fails { TensorError };
+    fn mul_into(a: [f32], b: [f32], mut out: [f32]) fails { TensorError };
+    fn scale_into(a: [f32], s: f32, mut out: [f32]) fails { TensorError };
+    fn add_bias_into(x: [f32], bias: [f32], rows: u64, cols: u64, mut out: [f32]) fails { TensorError };
+    fn matmul_into(a: [f32], b: [f32], m: u64, k: u64, n: u64, mut out: [f32]) fails { TensorError };
+    fn matmul_a_bt_add_into(a: [f32], b: [f32], m: u64, k: u64, n: u64, mut out: [f32]) fails { TensorError };
+    fn matmul_at_b_add_into(a: [f32], b: [f32], m: u64, k: u64, n: u64, mut out: [f32]) fails { TensorError };
+    fn transpose_into(a: [f32], m: u64, n: u64, mut out: [f32]) fails { TensorError };
+    fn relu_into(a: [f32], mut out: [f32]) fails { TensorError };
+    fn silu_into(a: [f32], mut out: [f32]) fails { TensorError };
+    fn rms_norm_into(x: [f32], weight: [f32], rows: u64, cols: u64, eps: f32, mut out: [f32]) fails { TensorError };
+    fn sum_slice(a: [f32]) -> f32 fails { TensorError };
+    fn mse_loss_slice(pred: [f32], target: [f32]) -> f32 fails { TensorError };
+    fn cross_entropy_slice(logits: [f32], targets: [u64], rows: u64, cols: u64) -> f32 fails { TensorError };
+}
+
+// --- Shared scalar helpers used by both Cpu and Simd tails ---
+
+priv fn scalar_silu(a: [f32], mut out: [f32]) {
+    let n: u64 = a.len()
+    for i in 0..n {
+        let v: f32 = a[i]
+        let sig: f32 = 1.0 / (1.0 + std.f32.exp(-v))
+        out[i] = v * sig
+    }
+}
+
+priv fn scalar_transpose(a: [f32], m: u64, n: u64, mut out: [f32]) {
+    for i in 0..m {
+        let row_off: u64 = i * n
+        for j in 0..n {
+            out[j * m + i] = a[row_off + j]
+        }
+    }
+}
+
+priv fn scalar_cross_entropy(logits: [f32], targets: [u64], rows: u64, cols: u64) -> f32 fails { TensorError } {
+    if rows == 0 || cols == 0 {
+        fail TensorError.EmptyTensor { op: "cross_entropy" }
+    }
+    if targets.len() != rows {
+        fail TensorError.ShapeMismatch {
+            op: "cross_entropy"
+            expected: "targets len=$rows"
+            got: "targets len=${targets.len()}"
+        }
+    }
+    let total_loss: f64 = 0.0
+    for r in 0..rows {
+        let tgt: u64 = targets[r]
+        if tgt >= cols {
+            fail TensorError.InvalidIndex { op: "cross_entropy.target", index: tgt, limit: cols }
+        }
+        let base: u64 = r * cols
+        let max_z: f32 = logits[base]
+        for c in 1..cols {
+            let z: f32 = logits[base + c]
+            if z > max_z { max_z = z }
+        }
+        let sum_exp: f64 = 0.0
+        for c in 0..cols {
+            sum_exp += std.f64.exp((logits[base + c] - max_z).to_f64())
+        }
+        let log_sum_exp: f64 = max_z.to_f64() + std.f64.ln(sum_exp)
+        total_loss += log_sum_exp - logits[base + tgt].to_f64()
+    }
+    (total_loss / rows.to_f64()).to_f32()
+}
+
+/// Scalar baseline CPU implementation of `Compute` (great for apples-to-apples SIMD benchmarking).
+pub layer Compute.Cpu: Compute {
+    fn add_into(a: [f32], b: [f32], mut out: [f32]) fails { TensorError } {
+        for i in 0..a.len() { out[i] = a[i] + b[i] }
+    }
+
+    fn sub_into(a: [f32], b: [f32], mut out: [f32]) fails { TensorError } {
+        for i in 0..a.len() { out[i] = a[i] - b[i] }
+    }
+
+    fn mul_into(a: [f32], b: [f32], mut out: [f32]) fails { TensorError } {
+        for i in 0..a.len() { out[i] = a[i] * b[i] }
+    }
+
+    fn scale_into(a: [f32], s: f32, mut out: [f32]) fails { TensorError } {
+        for i in 0..a.len() { out[i] = a[i] * s }
+    }
+
+    fn add_bias_into(x: [f32], bias: [f32], rows: u64, cols: u64, mut out: [f32]) fails { TensorError } {
+        for r in 0..rows {
+            let base: u64 = r * cols
+            for c in 0..cols {
+                out[base + c] = x[base + c] + bias[c]
+            }
+        }
+    }
+
+    fn matmul_into(a: [f32], b: [f32], m: u64, k: u64, n: u64, mut out: [f32]) fails { TensorError } {
+        for idx in 0..(m * n) { out[idx] = 0.0 }
+        for i in 0..m {
+            let a_row: u64 = i * k
+            let c_row: u64 = i * n
+            for p in 0..k {
+                let a_val: f32 = a[a_row + p]
+                let b_row: u64 = p * n
+                for j in 0..n {
+                    out[c_row + j] += a_val * b[b_row + j]
+                }
+            }
+        }
+    }
+
+    /// Accumulate `out[m, k] += a[m, n] @ b[k, n]^T`.
+    fn matmul_a_bt_add_into(a: [f32], b: [f32], m: u64, k: u64, n: u64, mut out: [f32]) fails { TensorError } {
+        for i in 0..m {
+            let a_row: u64 = i * n
+            let c_row: u64 = i * k
+            for p in 0..k {
+                let b_row: u64 = p * n
+                let acc: f32 = 0.0
+                for j in 0..n {
+                    acc += a[a_row + j] * b[b_row + j]
+                }
+                out[c_row + p] += acc
+            }
+        }
+    }
+
+    /// Accumulate `out[k, n] += a[m, k]^T @ b[m, n]`.
+    fn matmul_at_b_add_into(a: [f32], b: [f32], m: u64, k: u64, n: u64, mut out: [f32]) fails { TensorError } {
+        for i in 0..m {
+            let a_row: u64 = i * k
+            let b_row: u64 = i * n
+            for p in 0..k {
+                let a_ip: f32 = a[a_row + p]
+                let c_row: u64 = p * n
+                for j in 0..n {
+                    out[c_row + j] += a_ip * b[b_row + j]
+                }
+            }
+        }
+    }
+
+    fn transpose_into(a: [f32], m: u64, n: u64, mut out: [f32]) fails { TensorError } {
+        scalar_transpose(a, m, n, mut out)
+    }
+
+    fn relu_into(a: [f32], mut out: [f32]) fails { TensorError } {
+        for i in 0..a.len() {
+            let v: f32 = a[i]
+            out[i] = if v > 0.0 { v } else { 0.0 }
+        }
+    }
+
+    fn silu_into(a: [f32], mut out: [f32]) fails { TensorError } {
+        scalar_silu(a, mut out)
+    }
+
+    fn rms_norm_into(x: [f32], weight: [f32], rows: u64, cols: u64, eps: f32, mut out: [f32]) fails { TensorError } {
+        if cols == 0 { fail TensorError.EmptyTensor { op: "rms_norm" } }
+        let inv_cols: f32 = 1.0 / cols.to_f32()
+        for r in 0..rows {
+            let base: u64 = r * cols
+            let sq_sum: f32 = 0.0
+            for c in 0..cols {
+                let v: f32 = x[base + c]
+                sq_sum += v * v
+            }
+            let inv_rms: f32 = 1.0 / std.f32.sqrt(sq_sum * inv_cols + eps)
+            for c in 0..cols {
+                out[base + c] = x[base + c] * inv_rms * weight[c]
+            }
+        }
+    }
+
+    fn sum_slice(a: [f32]) -> f32 fails { TensorError } {
+        let acc: f64 = 0.0
+        for i in 0..a.len() { acc += a[i].to_f64() }
+        acc.to_f32()
+    }
+
+    fn mse_loss_slice(pred: [f32], target: [f32]) -> f32 fails { TensorError } {
+        let n: u64 = pred.len()
+        if n == 0 { fail TensorError.EmptyTensor { op: "mse_loss" } }
+        let acc: f64 = 0.0
+        for i in 0..n {
+            let d: f64 = (pred[i] - target[i]).to_f64()
+            acc += d * d
+        }
+        (acc / n.to_f64()).to_f32()
+    }
+
+    fn cross_entropy_slice(logits: [f32], targets: [u64], rows: u64, cols: u64) -> f32 fails { TensorError } {
+        scalar_cross_entropy(logits, targets, rows, cols)?
+    }
+}
+
+/// 256-bit AVX2 FMA vectorized CPU compute layer using `std.simd.f32x8`.
+/// Features a 4x16 register-blocked FMA GEMM micro-kernel (8 live YMM accumulators)
+/// and vectorized backward GEMMs (`A @ B^T` and `A^T @ B`).
+pub layer Compute.Simd: Compute {
+    fn add_into(a: [f32], b: [f32], mut out: [f32]) fails { TensorError } {
+        let n: u64 = a.len()
+        let i: u64 = 0
+        while i + 8 <= n {
+            let va = std.simd.f32x8.load_slice(a, i)
+            let vb = std.simd.f32x8.load_slice(b, i)
+            std.simd.f32x8.store_slice(std.simd.f32x8.add(va, vb), mut out, i)
+            i += 8
+        }
+        while i < n {
+            out[i] = a[i] + b[i]
+            i += 1
+        }
+    }
+
+    fn sub_into(a: [f32], b: [f32], mut out: [f32]) fails { TensorError } {
+        let n: u64 = a.len()
+        let i: u64 = 0
+        while i + 8 <= n {
+            let va = std.simd.f32x8.load_slice(a, i)
+            let vb = std.simd.f32x8.load_slice(b, i)
+            std.simd.f32x8.store_slice(std.simd.f32x8.sub(va, vb), mut out, i)
+            i += 8
+        }
+        while i < n {
+            out[i] = a[i] - b[i]
+            i += 1
+        }
+    }
+
+    fn mul_into(a: [f32], b: [f32], mut out: [f32]) fails { TensorError } {
+        let n: u64 = a.len()
+        let i: u64 = 0
+        while i + 8 <= n {
+            let va = std.simd.f32x8.load_slice(a, i)
+            let vb = std.simd.f32x8.load_slice(b, i)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(va, vb), mut out, i)
+            i += 8
+        }
+        while i < n {
+            out[i] = a[i] * b[i]
+            i += 1
+        }
+    }
+
+    fn scale_into(a: [f32], s: f32, mut out: [f32]) fails { TensorError } {
+        let n: u64 = a.len()
+        let vs = std.simd.f32x8.splat(s)
+        let i: u64 = 0
+        while i + 8 <= n {
+            let va = std.simd.f32x8.load_slice(a, i)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(va, vs), mut out, i)
+            i += 8
+        }
+        while i < n {
+            out[i] = a[i] * s
+            i += 1
+        }
+    }
+
+    fn add_bias_into(x: [f32], bias: [f32], rows: u64, cols: u64, mut out: [f32]) fails { TensorError } {
+        for r in 0..rows {
+            let base: u64 = r * cols
+            let c: u64 = 0
+            while c + 8 <= cols {
+                let vx = std.simd.f32x8.load_slice(x, base + c)
+                let vb = std.simd.f32x8.load_slice(bias, c)
+                std.simd.f32x8.store_slice(std.simd.f32x8.add(vx, vb), mut out, base + c)
+                c += 8
+            }
+            while c < cols {
+                out[base + c] = x[base + c] + bias[c]
+                c += 1
+            }
+        }
+    }
+
+    /// 4x16 register-blocked AVX2 FMA GEMM (`out[m, n] = a[m, k] @ b[k, n]`).
+    fn matmul_into(a: [f32], b: [f32], m: u64, k: u64, n: u64, mut out: [f32]) fails { TensorError } {
+        let zero = std.simd.f32x8.splat(0.0)
+        let i: u64 = 0
+        // 4 rows at a time
+        while i + 4 <= m {
+            let a0: u64 = i * k
+            let a1: u64 = (i + 1) * k
+            let a2: u64 = (i + 2) * k
+            let a3: u64 = (i + 3) * k
+            let c0: u64 = i * n
+            let c1: u64 = (i + 1) * n
+            let c2: u64 = (i + 2) * n
+            let c3: u64 = (i + 3) * n
+
+            let j: u64 = 0
+            // 16 cols (2x f32x8) at a time: 8 live YMM accumulators
+            while j + 16 <= n {
+                let r00 = zero
+                let r01 = zero
+                let r10 = zero
+                let r11 = zero
+                let r20 = zero
+                let r21 = zero
+                let r30 = zero
+                let r31 = zero
+                for p in 0..k {
+                    let b_off: u64 = p * n + j
+                    let b0 = std.simd.f32x8.load_slice(b, b_off)
+                    let b1 = std.simd.f32x8.load_slice(b, b_off + 8)
+                    let va0 = std.simd.f32x8.splat(a[a0 + p])
+                    let va1 = std.simd.f32x8.splat(a[a1 + p])
+                    let va2 = std.simd.f32x8.splat(a[a2 + p])
+                    let va3 = std.simd.f32x8.splat(a[a3 + p])
+                    r00 = std.simd.f32x8.fma(va0, b0, r00)
+                    r01 = std.simd.f32x8.fma(va0, b1, r01)
+                    r10 = std.simd.f32x8.fma(va1, b0, r10)
+                    r11 = std.simd.f32x8.fma(va1, b1, r11)
+                    r20 = std.simd.f32x8.fma(va2, b0, r20)
+                    r21 = std.simd.f32x8.fma(va2, b1, r21)
+                    r30 = std.simd.f32x8.fma(va3, b0, r30)
+                    r31 = std.simd.f32x8.fma(va3, b1, r31)
+                }
+                std.simd.f32x8.store_slice(r00, mut out, c0 + j)
+                std.simd.f32x8.store_slice(r01, mut out, c0 + j + 8)
+                std.simd.f32x8.store_slice(r10, mut out, c1 + j)
+                std.simd.f32x8.store_slice(r11, mut out, c1 + j + 8)
+                std.simd.f32x8.store_slice(r20, mut out, c2 + j)
+                std.simd.f32x8.store_slice(r21, mut out, c2 + j + 8)
+                std.simd.f32x8.store_slice(r30, mut out, c3 + j)
+                std.simd.f32x8.store_slice(r31, mut out, c3 + j + 8)
+                j += 16
+            }
+            while j + 8 <= n {
+                let r0 = zero
+                let r1 = zero
+                let r2 = zero
+                let r3 = zero
+                for p in 0..k {
+                    let bv = std.simd.f32x8.load_slice(b, p * n + j)
+                    r0 = std.simd.f32x8.fma(std.simd.f32x8.splat(a[a0 + p]), bv, r0)
+                    r1 = std.simd.f32x8.fma(std.simd.f32x8.splat(a[a1 + p]), bv, r1)
+                    r2 = std.simd.f32x8.fma(std.simd.f32x8.splat(a[a2 + p]), bv, r2)
+                    r3 = std.simd.f32x8.fma(std.simd.f32x8.splat(a[a3 + p]), bv, r3)
+                }
+                std.simd.f32x8.store_slice(r0, mut out, c0 + j)
+                std.simd.f32x8.store_slice(r1, mut out, c1 + j)
+                std.simd.f32x8.store_slice(r2, mut out, c2 + j)
+                std.simd.f32x8.store_slice(r3, mut out, c3 + j)
+                j += 8
+            }
+            while j < n {
+                let s0: f32 = 0.0
+                let s1: f32 = 0.0
+                let s2: f32 = 0.0
+                let s3: f32 = 0.0
+                for p in 0..k {
+                    let bp: f32 = b[p * n + j]
+                    s0 += a[a0 + p] * bp
+                    s1 += a[a1 + p] * bp
+                    s2 += a[a2 + p] * bp
+                    s3 += a[a3 + p] * bp
+                }
+                out[c0 + j] = s0
+                out[c1 + j] = s1
+                out[c2 + j] = s2
+                out[c3 + j] = s3
+                j += 1
+            }
+            i += 4
+        }
+        // Remaining 0..3 rows
+        while i < m {
+            let a_row: u64 = i * k
+            let c_row: u64 = i * n
+            let j: u64 = 0
+            while j + 8 <= n {
+                let acc = zero
+                for p in 0..k {
+                    let bv = std.simd.f32x8.load_slice(b, p * n + j)
+                    acc = std.simd.f32x8.fma(std.simd.f32x8.splat(a[a_row + p]), bv, acc)
+                }
+                std.simd.f32x8.store_slice(acc, mut out, c_row + j)
+                j += 8
+            }
+            while j < n {
+                let acc: f32 = 0.0
+                for p in 0..k {
+                    acc += a[a_row + p] * b[p * n + j]
+                }
+                out[c_row + j] = acc
+                j += 1
+            }
+            i += 1
+        }
+    }
+
+    /// Vectorized `out[m, k] += a[m, n] @ b[k, n]^T` (4-row unrolled AVX2 dot products).
+    fn matmul_a_bt_add_into(a: [f32], b: [f32], m: u64, k: u64, n: u64, mut out: [f32]) fails { TensorError } {
+        let zero = std.simd.f32x8.splat(0.0)
+        for i in 0..m {
+            let a_row: u64 = i * n
+            let c_row: u64 = i * k
+            for p in 0..k {
+                let b_row: u64 = p * n
+                let vacc = zero
+                let j: u64 = 0
+                while j + 8 <= n {
+                    let va = std.simd.f32x8.load_slice(a, a_row + j)
+                    let vb = std.simd.f32x8.load_slice(b, b_row + j)
+                    vacc = std.simd.f32x8.fma(va, vb, vacc)
+                    j += 8
+                }
+                let acc: f32 = std.simd.f32x8.reduce_add(vacc)
+                while j < n {
+                    acc += a[a_row + j] * b[b_row + j]
+                    j += 1
+                }
+                out[c_row + p] += acc
+            }
+        }
+    }
+
+    /// Vectorized `out[k, n] += a[m, k]^T @ b[m, n]` (16-col AVX2 FMA outer-product accumulation).
+    fn matmul_at_b_add_into(a: [f32], b: [f32], m: u64, k: u64, n: u64, mut out: [f32]) fails { TensorError } {
+        for p in 0..k {
+            let c_row: u64 = p * n
+            let j: u64 = 0
+            while j + 16 <= n {
+                let acc0 = std.simd.f32x8.load_slice(out, c_row + j)
+                let acc1 = std.simd.f32x8.load_slice(out, c_row + j + 8)
+                for i in 0..m {
+                    let va = std.simd.f32x8.splat(a[i * k + p])
+                    let b_off: u64 = i * n + j
+                    acc0 = std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(b, b_off), acc0)
+                    acc1 = std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(b, b_off + 8), acc1)
+                }
+                std.simd.f32x8.store_slice(acc0, mut out, c_row + j)
+                std.simd.f32x8.store_slice(acc1, mut out, c_row + j + 8)
+                j += 16
+            }
+            while j + 8 <= n {
+                let acc = std.simd.f32x8.load_slice(out, c_row + j)
+                for i in 0..m {
+                    let va = std.simd.f32x8.splat(a[i * k + p])
+                    acc = std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(b, i * n + j), acc)
+                }
+                std.simd.f32x8.store_slice(acc, mut out, c_row + j)
+                j += 8
+            }
+            while j < n {
+                let acc: f32 = out[c_row + j]
+                for i in 0..m {
+                    acc += a[i * k + p] * b[i * n + j]
+                }
+                out[c_row + j] = acc
+                j += 1
+            }
+        }
+    }
+
+    fn transpose_into(a: [f32], m: u64, n: u64, mut out: [f32]) fails { TensorError } {
+        scalar_transpose(a, m, n, mut out)
+    }
+
+    fn relu_into(a: [f32], mut out: [f32]) fails { TensorError } {
+        let n: u64 = a.len()
+        let zero = std.simd.f32x8.splat(0.0)
+        let i: u64 = 0
+        while i + 8 <= n {
+            let va = std.simd.f32x8.load_slice(a, i)
+            std.simd.f32x8.store_slice(std.simd.f32x8.max(va, zero), mut out, i)
+            i += 8
+        }
+        while i < n {
+            let v: f32 = a[i]
+            out[i] = if v > 0.0 { v } else { 0.0 }
+            i += 1
+        }
+    }
+
+    fn silu_into(a: [f32], mut out: [f32]) fails { TensorError } {
+        scalar_silu(a, mut out)
+    }
+
+    fn rms_norm_into(x: [f32], weight: [f32], rows: u64, cols: u64, eps: f32, mut out: [f32]) fails { TensorError } {
+        if cols == 0 { fail TensorError.EmptyTensor { op: "rms_norm" } }
+        let inv_cols: f32 = 1.0 / cols.to_f32()
+        let zero = std.simd.f32x8.splat(0.0)
+        for r in 0..rows {
+            let base: u64 = r * cols
+            let vsq = zero
+            let c: u64 = 0
+            while c + 8 <= cols {
+                let vx = std.simd.f32x8.load_slice(x, base + c)
+                vsq = std.simd.f32x8.fma(vx, vx, vsq)
+                c += 8
+            }
+            let sq_sum: f32 = std.simd.f32x8.reduce_add(vsq)
+            while c < cols {
+                let v: f32 = x[base + c]
+                sq_sum += v * v
+                c += 1
+            }
+            let inv_rms: f32 = 1.0 / std.f32.sqrt(sq_sum * inv_cols + eps)
+            let vinv = std.simd.f32x8.splat(inv_rms)
+            let k: u64 = 0
+            while k + 8 <= cols {
+                let vx = std.simd.f32x8.load_slice(x, base + k)
+                let vw = std.simd.f32x8.load_slice(weight, k)
+                let scaled = std.simd.f32x8.mul(std.simd.f32x8.mul(vx, vinv), vw)
+                std.simd.f32x8.store_slice(scaled, mut out, base + k)
+                k += 8
+            }
+            while k < cols {
+                out[base + k] = x[base + k] * inv_rms * weight[k]
+                k += 1
+            }
+        }
+    }
+
+    fn sum_slice(a: [f32]) -> f32 fails { TensorError } {
+        let n: u64 = a.len()
+        let vacc = std.simd.f32x8.splat(0.0)
+        let i: u64 = 0
+        while i + 8 <= n {
+            vacc = std.simd.f32x8.add(vacc, std.simd.f32x8.load_slice(a, i))
+            i += 8
+        }
+        let acc: f32 = std.simd.f32x8.reduce_add(vacc)
+        while i < n {
+            acc += a[i]
+            i += 1
+        }
+        acc
+    }
+
+    fn mse_loss_slice(pred: [f32], target: [f32]) -> f32 fails { TensorError } {
+        let n: u64 = pred.len()
+        if n == 0 { fail TensorError.EmptyTensor { op: "mse_loss" } }
+        let vacc = std.simd.f32x8.splat(0.0)
+        let i: u64 = 0
+        while i + 8 <= n {
+            let d = std.simd.f32x8.sub(std.simd.f32x8.load_slice(pred, i), std.simd.f32x8.load_slice(target, i))
+            vacc = std.simd.f32x8.fma(d, d, vacc)
+            i += 8
+        }
+        let acc: f64 = std.simd.f32x8.reduce_add(vacc).to_f64()
+        while i < n {
+            let d: f64 = (pred[i] - target[i]).to_f64()
+            acc += d * d
+            i += 1
+        }
+        (acc / n.to_f64()).to_f32()
+    }
+
+    fn cross_entropy_slice(logits: [f32], targets: [u64], rows: u64, cols: u64) -> f32 fails { TensorError } {
+        scalar_cross_entropy(logits, targets, rows, cols)?
+    }
+}
+
+/// Composable middleware layer that catches the exact op where a `NaN` or `Inf` appears.
+/// Stack via `provide { Compute.Simd, Compute.NanGuard } { ... }` with zero model changes.
+pub layer Compute.NanGuard: Compute needs { Compute } {
+    fn add_into(a: [f32], b: [f32], mut out: [f32]) fails { TensorError } {
+        check_finite_slice(a, "add", "lhs")?
+        check_finite_slice(b, "add", "rhs")?
+        Compute.add_into(a, b, mut out)?
+        check_finite_slice(out, "add", "output")?
+    }
+
+    fn sub_into(a: [f32], b: [f32], mut out: [f32]) fails { TensorError } {
+        check_finite_slice(a, "sub", "lhs")?
+        check_finite_slice(b, "sub", "rhs")?
+        Compute.sub_into(a, b, mut out)?
+        check_finite_slice(out, "sub", "output")?
+    }
+
+    fn mul_into(a: [f32], b: [f32], mut out: [f32]) fails { TensorError } {
+        check_finite_slice(a, "mul", "lhs")?
+        check_finite_slice(b, "mul", "rhs")?
+        Compute.mul_into(a, b, mut out)?
+        check_finite_slice(out, "mul", "output")?
+    }
+
+    fn scale_into(a: [f32], s: f32, mut out: [f32]) fails { TensorError } {
+        check_finite_slice(a, "scale", "input")?
+        if !std.f32.is_finite(s) {
+            fail TensorError.NonFinite {
+                op: "scale"
+                label: "scalar"
+                nan_count: if std.f32.is_nan(s) { 1 } else { 0 }
+                inf_count: if std.f32.is_infinite(s) { 1 } else { 0 }
+                min_val: s
+                max_val: s
+            }
+        }
+        Compute.scale_into(a, s, mut out)?
+        check_finite_slice(out, "scale", "output")?
+    }
+
+    fn add_bias_into(x: [f32], bias: [f32], rows: u64, cols: u64, mut out: [f32]) fails { TensorError } {
+        check_finite_slice(x, "add_bias", "x")?
+        check_finite_slice(bias, "add_bias", "bias")?
+        Compute.add_bias_into(x, bias, rows, cols, mut out)?
+        check_finite_slice(out, "add_bias", "output")?
+    }
+
+    fn matmul_into(a: [f32], b: [f32], m: u64, k: u64, n: u64, mut out: [f32]) fails { TensorError } {
+        check_finite_slice(a, "matmul", "lhs")?
+        check_finite_slice(b, "matmul", "rhs")?
+        Compute.matmul_into(a, b, m, k, n, mut out)?
+        check_finite_slice(out, "matmul", "output")?
+    }
+
+    fn matmul_a_bt_add_into(a: [f32], b: [f32], m: u64, k: u64, n: u64, mut out: [f32]) fails { TensorError } {
+        check_finite_slice(a, "matmul_a_bt", "lhs")?
+        check_finite_slice(b, "matmul_a_bt", "rhs")?
+        Compute.matmul_a_bt_add_into(a, b, m, k, n, mut out)?
+        check_finite_slice(out, "matmul_a_bt", "output")?
+    }
+
+    fn matmul_at_b_add_into(a: [f32], b: [f32], m: u64, k: u64, n: u64, mut out: [f32]) fails { TensorError } {
+        check_finite_slice(a, "matmul_at_b", "lhs")?
+        check_finite_slice(b, "matmul_at_b", "rhs")?
+        Compute.matmul_at_b_add_into(a, b, m, k, n, mut out)?
+        check_finite_slice(out, "matmul_at_b", "output")?
+    }
+
+    fn transpose_into(a: [f32], m: u64, n: u64, mut out: [f32]) fails { TensorError } {
+        check_finite_slice(a, "transpose", "input")?
+        Compute.transpose_into(a, m, n, mut out)?
+        check_finite_slice(out, "transpose", "output")?
+    }
+
+    fn relu_into(a: [f32], mut out: [f32]) fails { TensorError } {
+        check_finite_slice(a, "relu", "input")?
+        Compute.relu_into(a, mut out)?
+        check_finite_slice(out, "relu", "output")?
+    }
+
+    fn silu_into(a: [f32], mut out: [f32]) fails { TensorError } {
+        check_finite_slice(a, "silu", "input")?
+        Compute.silu_into(a, mut out)?
+        check_finite_slice(out, "silu", "output")?
+    }
+
+    fn rms_norm_into(x: [f32], weight: [f32], rows: u64, cols: u64, eps: f32, mut out: [f32]) fails { TensorError } {
+        check_finite_slice(x, "rms_norm", "x")?
+        check_finite_slice(weight, "rms_norm", "weight")?
+        Compute.rms_norm_into(x, weight, rows, cols, eps, mut out)?
+        check_finite_slice(out, "rms_norm", "output")?
+    }
+
+    fn sum_slice(a: [f32]) -> f32 fails { TensorError } {
+        check_finite_slice(a, "sum", "input")?
+        let out: f32 = Compute.sum_slice(a)?
+        if !std.f32.is_finite(out) {
+            fail TensorError.NonFinite {
+                op: "sum", label: "output",
+                nan_count: if std.f32.is_nan(out) { 1 } else { 0 },
+                inf_count: if std.f32.is_infinite(out) { 1 } else { 0 },
+                min_val: out, max_val: out
+            }
+        }
+        out
+    }
+
+    fn mse_loss_slice(pred: [f32], target: [f32]) -> f32 fails { TensorError } {
+        check_finite_slice(pred, "mse_loss", "pred")?
+        check_finite_slice(target, "mse_loss", "target")?
+        let out: f32 = Compute.mse_loss_slice(pred, target)?
+        if !std.f32.is_finite(out) {
+            fail TensorError.NonFinite {
+                op: "mse_loss", label: "output",
+                nan_count: if std.f32.is_nan(out) { 1 } else { 0 },
+                inf_count: if std.f32.is_infinite(out) { 1 } else { 0 },
+                min_val: out, max_val: out
+            }
+        }
+        out
+    }
+
+    fn cross_entropy_slice(logits: [f32], targets: [u64], rows: u64, cols: u64) -> f32 fails { TensorError } {
+        check_finite_slice(logits, "cross_entropy", "logits")?
+        let out: f32 = Compute.cross_entropy_slice(logits, targets, rows, cols)?
+        if !std.f32.is_finite(out) {
+            fail TensorError.NonFinite {
+                op: "cross_entropy", label: "output",
+                nan_count: if std.f32.is_nan(out) { 1 } else { 0 },
+                inf_count: if std.f32.is_infinite(out) { 1 } else { 0 },
+                min_val: out, max_val: out
+            }
+        }
+        out
+    }
+}
+
+/// Cumulative compute telemetry captured transparently by `Compute.Profile`.
+@derive(Copy, Eq, Show)
+pub struct ProfileStats {
+    pub ops: u64
+    pub matmuls: u64
+    pub flops: u64
+}
+
+pub service ComputeStats {
+    fn snapshot() -> ProfileStats;
+    fn reset();
+}
+
+priv fn record_op(state: view Shared<Mutex<ProfileStats>>, is_matmul: bool, flops: u64) {
+    Shared.with_mutex(state) { mut s =>
+        s.ops += 1
+        if is_matmul { s.matmuls += 1 }
+        s.flops += flops
+    }
+}
+
+/// Composable profiling middleware. Counts BOTH forward AND backward matmul FLOPs!
+pub layer Compute.Profile: Compute, ComputeStats needs { Compute } {
+    let stats: Shared<Mutex<ProfileStats>> = Shared.new_mutex(ProfileStats { ops: 0, matmuls: 0, flops: 0 })
+
+    fn snapshot() -> ProfileStats {
+        Shared.with_mutex(stats) { mut s =>
+            ProfileStats { ops: s.ops, matmuls: s.matmuls, flops: s.flops }
+        }
+    }
+
+    fn reset() {
+        Shared.with_mutex(stats) { mut s =>
+            s.ops = 0
+            s.matmuls = 0
+            s.flops = 0
+        }
+    }
+
+    fn add_into(a: [f32], b: [f32], mut out: [f32]) fails { TensorError } {
+        Compute.add_into(a, b, mut out)?
+        record_op(stats, false, a.len())
+    }
+
+    fn sub_into(a: [f32], b: [f32], mut out: [f32]) fails { TensorError } {
+        Compute.sub_into(a, b, mut out)?
+        record_op(stats, false, a.len())
+    }
+
+    fn mul_into(a: [f32], b: [f32], mut out: [f32]) fails { TensorError } {
+        Compute.mul_into(a, b, mut out)?
+        record_op(stats, false, a.len())
+    }
+
+    fn scale_into(a: [f32], s: f32, mut out: [f32]) fails { TensorError } {
+        Compute.scale_into(a, s, mut out)?
+        record_op(stats, false, a.len())
+    }
+
+    fn add_bias_into(x: [f32], bias: [f32], rows: u64, cols: u64, mut out: [f32]) fails { TensorError } {
+        Compute.add_bias_into(x, bias, rows, cols, mut out)?
+        record_op(stats, false, rows * cols)
+    }
+
+    fn matmul_into(a: [f32], b: [f32], m: u64, k: u64, n: u64, mut out: [f32]) fails { TensorError } {
+        Compute.matmul_into(a, b, m, k, n, mut out)?
+        record_op(stats, true, 2 * m * k * n)
+    }
+
+    fn matmul_a_bt_add_into(a: [f32], b: [f32], m: u64, k: u64, n: u64, mut out: [f32]) fails { TensorError } {
+        Compute.matmul_a_bt_add_into(a, b, m, k, n, mut out)?
+        record_op(stats, true, 2 * m * k * n)
+    }
+
+    fn matmul_at_b_add_into(a: [f32], b: [f32], m: u64, k: u64, n: u64, mut out: [f32]) fails { TensorError } {
+        Compute.matmul_at_b_add_into(a, b, m, k, n, mut out)?
+        record_op(stats, true, 2 * m * k * n)
+    }
+
+    fn transpose_into(a: [f32], m: u64, n: u64, mut out: [f32]) fails { TensorError } {
+        Compute.transpose_into(a, m, n, mut out)?
+        record_op(stats, false, 0)
+    }
+
+    fn relu_into(a: [f32], mut out: [f32]) fails { TensorError } {
+        Compute.relu_into(a, mut out)?
+        record_op(stats, false, a.len())
+    }
+
+    fn silu_into(a: [f32], mut out: [f32]) fails { TensorError } {
+        Compute.silu_into(a, mut out)?
+        record_op(stats, false, a.len() * 4)
+    }
+
+    fn rms_norm_into(x: [f32], weight: [f32], rows: u64, cols: u64, eps: f32, mut out: [f32]) fails { TensorError } {
+        Compute.rms_norm_into(x, weight, rows, cols, eps, mut out)?
+        record_op(stats, false, rows * cols * 4)
+    }
+
+    fn sum_slice(a: [f32]) -> f32 fails { TensorError } {
+        let out: f32 = Compute.sum_slice(a)?
+        record_op(stats, false, a.len())
+        out
+    }
+
+    fn mse_loss_slice(pred: [f32], target: [f32]) -> f32 fails { TensorError } {
+        let out: f32 = Compute.mse_loss_slice(pred, target)?
+        record_op(stats, false, pred.len() * 3)
+        out
+    }
+
+    fn cross_entropy_slice(logits: [f32], targets: [u64], rows: u64, cols: u64) -> f32 fails { TensorError } {
+        let out: f32 = Compute.cross_entropy_slice(logits, targets, rows, cols)?
+        record_op(stats, false, rows * cols * 4)
+        out
+    }
+}
+
+// --- Ergonomic owned-Tensor wrappers with Named-Axis checks ---
+
+pub fn tensor_add(a: Tensor, b: Tensor) -> Tensor needs { Compute } fails { TensorError } {
+    require_same_shape("add", a.shape, b.shape)?
+    let out: Tensor = Tensor.zeros(a.shape.clone())
+    Compute.add_into(a.data, b.data, mut out.data.slice_mut(0, out.data.len()))?
+    out
+}
+
+pub fn tensor_matmul(a: Tensor, b: Tensor) -> Tensor needs { Compute } fails { TensorError } {
+    let (m, k, n, out_shape) = require_matmul_shapes(a.shape, b.shape)?
+    let out: Tensor = Tensor.zeros(move out_shape)
+    Compute.matmul_into(a.data, b.data, m, k, n, mut out.data.slice_mut(0, out.data.len()))?
+    out
+}

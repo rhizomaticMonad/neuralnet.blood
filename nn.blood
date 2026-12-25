@@ -1,0 +1,569 @@
+namespace neuralnet
+
+/// Copyable handle to a trainable parameter in a `ParamStore`.
+@derive(Copy, Eq, Show)
+pub struct ParamId {
+    pub id: u64
+}
+
+pub struct Param {
+    pub name: str
+    pub data: Tensor
+    pub m: Vec<f32>
+    pub v: Vec<f32>
+    pub weight_decay_exempt: bool
+}
+
+/// Flat registry of trainable model parameters and optimizer moment buffers.
+pub struct ParamStore {
+    pub params: Vec<Param>
+    pub step: u64
+}
+
+pub fn ParamStore.new() -> ParamStore {
+    ParamStore { params: [], step: 0 }
+}
+
+pub fn ParamStore.add(
+    mut store: ParamStore
+    name: str
+    move data: Tensor
+    weight_decay_exempt: bool
+) -> ParamId {
+    let id: u64 = store.params.len()
+    let n: u64 = data.numel()
+    let m: Vec<f32> = Vec.with_capacity(n)
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        m.push(0.0)
+        v.push(0.0)
+    }
+    store.params.push(Param {
+        name: name.clone()
+        data: move data
+        m: move m
+        v: move v
+        weight_decay_exempt
+    })
+    ParamId { id }
+}
+
+pub fn ParamStore.total_params(store: ParamStore) -> u64 {
+    let total: u64 = 0
+    for p in store.params {
+        total += p.data.numel()
+    }
+    total
+}
+
+/// Bind all parameters onto `tape`, reusing `vars` (zero heap alloc once warm).
+pub fn ParamStore.bind_all_into(store: ParamStore, mut tape: Tape, mut vars: Vec<Var>) {
+    vars.clear()
+    for p in store.params {
+        vars.push(tape.param_from(p.data.shape, p.data.data))
+    }
+}
+
+/// WSD (Warmup -> Stable -> Decay) learning rate schedule.
+/// Lets you train indefinitely on the stable plateau, checkpoint anytime, and anneal smoothly.
+@derive(Copy, Show)
+pub struct WsdSchedule {
+    pub warmup_steps: u64 = 10
+    pub stable_steps: u64 = 150
+    pub decay_steps: u64 = 40
+    pub base_lr: f32 = 0.025
+    pub min_lr: f32 = 0.001
+}
+
+pub fn WsdSchedule.lr_at(s: WsdSchedule, step: u64) -> f32 {
+    if s.warmup_steps > 0 && step <= s.warmup_steps {
+        let frac: f32 = step.to_f32() / s.warmup_steps.to_f32()
+        return s.min_lr + (s.base_lr - s.min_lr) * frac
+    }
+    let decay_start: u64 = s.warmup_steps + s.stable_steps
+    if step <= decay_start {
+        return s.base_lr
+    }
+    if s.decay_steps == 0 {
+        return s.min_lr
+    }
+    let into_decay: u64 = step - decay_start
+    if into_decay >= s.decay_steps {
+        return s.min_lr
+    }
+    let prog: f32 = into_decay.to_f32() / s.decay_steps.to_f32()
+    s.base_lr + (s.min_lr - s.base_lr) * prog
+}
+
+/// Hyperparameters for AdamW (decoupled weight decay + optional global gradient clipping).
+@derive(Copy, Show)
+pub struct AdamWConfig {
+    pub lr: f32 = 0.01
+    pub beta1: f32 = 0.9
+    pub beta2: f32 = 0.999
+    pub eps: f32 = 1e-8
+    pub weight_decay: f32 = 0.01
+    pub grad_clip: f32 = 1.0
+}
+
+/// Compute global L2 norm of all parameter gradients on the tape (f64 accumulation).
+pub fn global_grad_norm(store: ParamStore, tape: Tape, vars: [Var]) -> f32 {
+    let sq: f64 = 0.0
+    for i in 0..store.params.len() {
+        let g: [f32] = tape.grad_slice(vars[i])
+        for j in 0..g.len() {
+            let v: f64 = g[j].to_f64()
+            sq += v * v
+        }
+    }
+    std.f64.sqrt(sq).to_f32()
+}
+
+/// Run one AdamW update step in-place on `store` (zero heap allocations).
+pub fn adamw_step(mut store: ParamStore, tape: Tape, vars: [Var], cfg: AdamWConfig) -> f32 {
+    store.step += 1
+    let gnorm: f32 = global_grad_norm(store, tape, vars)
+    let clip_scale: f32 = if cfg.grad_clip > 0.0 && gnorm > cfg.grad_clip {
+        cfg.grad_clip / gnorm
+    } else {
+        1.0
+    }
+    let t_f: f64 = store.step.to_f64()
+    let bias_corr1: f32 = (1.0 - std.f64.pow(cfg.beta1.to_f64(), t_f)).to_f32()
+    let bias_corr2: f32 = (1.0 - std.f64.pow(cfg.beta2.to_f64(), t_f)).to_f32()
+
+    for i in 0..store.params.len() {
+        let g: [f32] = tape.grad_slice(vars[i])
+        let n: u64 = store.params[i].data.data.len()
+        let decay: f32 = if store.params[i].weight_decay_exempt { 0.0 } else { cfg.weight_decay }
+        for j in 0..n {
+            let grad: f32 = g[j] * clip_scale
+            let m_new: f32 = cfg.beta1 * store.params[i].m[j] + (1.0 - cfg.beta1) * grad
+            let v_new: f32 = cfg.beta2 * store.params[i].v[j] + (1.0 - cfg.beta2) * grad * grad
+            store.params[i].m[j] = m_new
+            store.params[i].v[j] = v_new
+            let m_hat: f32 = m_new / bias_corr1
+            let v_hat: f32 = v_new / bias_corr2
+            let w: f32 = store.params[i].data.data[j]
+            let decayed: f32 = w * (1.0 - cfg.lr * decay)
+            store.params[i].data.data[j] = decayed - cfg.lr * m_hat / (std.f32.sqrt(v_hat) + cfg.eps)
+        }
+    }
+    gnorm
+}
+
+/// Hyperparameters for the 2025-2026 **Muon** optimizer:
+/// Uses 5-step quintic Newton-Schulz orthogonalization on 2D hidden weight matrices,
+/// and automatically falls back to AdamW on 1D biases / RMSNorm weights.
+@derive(Copy, Show)
+pub struct MuonConfig {
+    pub lr: f32 = 0.05
+    pub momentum: f32 = 0.95
+    pub nesterov: bool = true
+    pub ns_steps: u64 = 5
+    pub weight_decay: f32 = 0.005
+    pub grad_clip: f32 = 2.0
+    pub adam_lr: f32 = 0.02
+    pub adam_beta1: f32 = 0.9
+    pub adam_beta2: f32 = 0.999
+    pub adam_eps: f32 = 1e-8
+}
+
+/// Reusable scratchpad for zero-allocation Newton-Schulz matrix orthogonalization.
+pub struct MuonScratch {
+    priv x: Vec<f32>
+    priv a: Vec<f32>
+    priv aa: Vec<f32>
+    priv b_mat: Vec<f32>
+    priv x_next: Vec<f32>
+}
+
+pub fn MuonScratch.new() -> MuonScratch {
+    MuonScratch {
+        x: Vec.with_capacity(1024)
+        a: Vec.with_capacity(1024)
+        aa: Vec.with_capacity(1024)
+        b_mat: Vec.with_capacity(1024)
+        x_next: Vec.with_capacity(1024)
+    }
+}
+
+priv fn resize_zero(mut v: Vec<f32>, n: u64) {
+    v.clear()
+    for _ in 0..n { v.push(0.0) }
+}
+
+/// 5-step quintic Newton-Schulz orthogonalization (Keller Jordan's Muon coefficients):
+/// `a = 3.4445, b = -4.7750, c = 2.0315`.
+/// Operates on `[rows, cols]` where `rows <= cols` (caller transposes if taller than wide).
+priv fn newton_schulz_5(
+    mut sc: MuonScratch
+    rows: u64
+    cols: u64
+    steps: u64
+) needs { Compute } fails { TensorError } {
+    let n: u64 = rows * cols
+    let sq_n: u64 = rows * rows
+    let norm: f32 = slice_l2_norm(sc.x.view_of()[0..n]).to_f32() + 1e-7
+    let inv_norm: f32 = 1.0 / norm
+    for i in 0..n { sc.x[i] *= inv_norm }
+
+    resize_zero(mut sc.a, sq_n)
+    resize_zero(mut sc.aa, sq_n)
+    resize_zero(mut sc.b_mat, sq_n)
+    resize_zero(mut sc.x_next, n)
+
+    let c_a: f32 = 3.4445
+    let c_b: f32 = -4.7750
+    let c_c: f32 = 2.0315
+
+    for _ in 0..steps {
+        // A = X @ X^T  (shape [rows, rows])
+        for i in 0..sq_n { sc.a[i] = 0.0 }
+        Compute.matmul_a_bt_add_into(
+            sc.x.view_of()[0..n],
+            sc.x.view_of()[0..n],
+            rows, rows, cols,
+            mut sc.a.slice_mut(0, sq_n)
+        )?
+        // AA = A @ A  (shape [rows, rows])
+        Compute.matmul_into(
+            sc.a.view_of()[0..sq_n],
+            sc.a.view_of()[0..sq_n],
+            rows, rows, rows,
+            mut sc.aa.slice_mut(0, sq_n)
+        )?
+        // B = b*A + c*AA
+        for i in 0..sq_n {
+            sc.b_mat[i] = c_b * sc.a[i] + c_c * sc.aa[i]
+        }
+        // X_next = B @ X
+        Compute.matmul_into(
+            sc.b_mat.view_of()[0..sq_n],
+            sc.x.view_of()[0..n],
+            rows, rows, cols,
+            mut sc.x_next.slice_mut(0, n)
+        )?
+        // X = a*X + X_next
+        for i in 0..n {
+            sc.x[i] = c_a * sc.x[i] + sc.x_next[i]
+        }
+    }
+}
+
+/// Run one hybrid **Muon + AdamW** step (zero heap alloc once `MuonScratch` is warm).
+pub fn muon_step(
+    mut store: ParamStore
+    tape: Tape
+    vars: [Var]
+    cfg: MuonConfig
+    mut sc: MuonScratch
+) -> f32 needs { Compute } fails { TensorError } {
+    store.step += 1
+    let gnorm: f32 = global_grad_norm(store, tape, vars)
+    let clip_scale: f32 = if cfg.grad_clip > 0.0 && gnorm > cfg.grad_clip {
+        cfg.grad_clip / gnorm
+    } else {
+        1.0
+    }
+    let t_f: f64 = store.step.to_f64()
+    let bias_corr1: f32 = (1.0 - std.f64.pow(cfg.adam_beta1.to_f64(), t_f)).to_f32()
+    let bias_corr2: f32 = (1.0 - std.f64.pow(cfg.adam_beta2.to_f64(), t_f)).to_f32()
+
+    for i in 0..store.params.len() {
+        let g: [f32] = tape.grad_slice(vars[i])
+        let n: u64 = store.params[i].data.data.len()
+        let is_2d: bool = !store.params[i].weight_decay_exempt
+            && store.params[i].data.shape.rank() == 2
+            && store.params[i].data.shape.axes[0].size > 1
+            && store.params[i].data.shape.axes[1].size > 1
+
+        if is_2d {
+            let r: u64 = store.params[i].data.shape.axes[0].size
+            let c: u64 = store.params[i].data.shape.axes[1].size
+            let tall: bool = r > c
+            let ns_r: u64 = if tall { c } else { r }
+            let ns_c: u64 = if tall { r } else { c }
+            resize_zero(mut sc.x, n)
+
+            // Update momentum buffer B and stage U into `sc.x` (transposed if tall).
+            for row in 0..r {
+                for col in 0..c {
+                    let idx: u64 = row * c + col
+                    let grad: f32 = g[idx] * clip_scale
+                    let b_new: f32 = cfg.momentum * store.params[i].m[idx] + grad
+                    store.params[i].m[idx] = b_new
+                    let u: f32 = if cfg.nesterov { grad + cfg.momentum * b_new } else { b_new }
+                    let dst: u64 = if tall { col * r + row } else { idx }
+                    sc.x[dst] = u
+                }
+            }
+
+            newton_schulz_5(mut sc, ns_r, ns_c, cfg.ns_steps)?
+
+            // Aspect-ratio RMS scaling: sqrt(max(1, out_dim / in_dim))
+            let ratio: f32 = c.to_f32() / r.to_f32()
+            let aspect: f32 = std.f32.sqrt(if ratio > 1.0 { ratio } else { 1.0 })
+            let eff_lr: f32 = cfg.lr * aspect
+
+            for row in 0..r {
+                for col in 0..c {
+                    let idx: u64 = row * c + col
+                    let src: u64 = if tall { col * r + row } else { idx }
+                    let w: f32 = store.params[i].data.data[idx]
+                    let decayed: f32 = w * (1.0 - cfg.lr * cfg.weight_decay)
+                    store.params[i].data.data[idx] = decayed - eff_lr * sc.x[src]
+                }
+            }
+        } else {
+            // 1D biases / RMSNorm weights -> AdamW
+            for j in 0..n {
+                let grad: f32 = g[j] * clip_scale
+                let m_new: f32 = cfg.adam_beta1 * store.params[i].m[j] + (1.0 - cfg.adam_beta1) * grad
+                let v_new: f32 = cfg.adam_beta2 * store.params[i].v[j] + (1.0 - cfg.adam_beta2) * grad * grad
+                store.params[i].m[j] = m_new
+                store.params[i].v[j] = v_new
+                let m_hat: f32 = m_new / bias_corr1
+                let v_hat: f32 = v_new / bias_corr2
+                store.params[i].data.data[j] -= cfg.adam_lr * m_hat / (std.f32.sqrt(v_hat) + cfg.adam_eps)
+            }
+        }
+    }
+    gnorm
+}
+
+/// Named-axis linear projection `[..., in_axis] -> [..., out_axis]`.
+@derive(Copy, Show)
+pub struct Linear {
+    pub weight: ParamId
+    pub bias: Option<ParamId>
+}
+
+pub fn Linear.init(
+    mut store: ParamStore
+    name: str
+    in_axis: str
+    in_dim: u64
+    out_axis: str
+    out_dim: u64
+    with_bias: bool
+) -> Linear needs { Rng } {
+    let std_dev: f32 = std.f32.sqrt(2.0 / (in_dim + out_dim).to_f32())
+    let w_shape: Shape = Shape.d2(in_axis, in_dim, out_axis, out_dim)
+    let w_tensor: Tensor = Tensor.randn(move w_shape, std_dev)
+    let weight: ParamId = store.add("${name}.weight", move w_tensor, false)
+    let bias: Option<ParamId> = if with_bias {
+        let b_tensor: Tensor = Tensor.zeros(Shape.d1(out_axis, out_dim))
+        .Some(store.add("${name}.bias", move b_tensor, true))
+    } else {
+        .None
+    }
+    Linear { weight, bias }
+}
+
+pub fn Linear.forward(
+    l: Linear
+    mut tape: Tape
+    vars: [Var]
+    x: Var
+) -> Var needs { Compute } fails { TensorError } {
+    let h: Var = tape.matmul(x, vars[l.weight.id])?
+    if l.bias is .Some(b_id) {
+        tape.add_bias(h, vars[b_id.id])?
+    } else {
+        h
+    }
+}
+
+/// Modern RMSNorm layer (Llama / Qwen / DeepSeek pre-norm).
+@derive(Copy, Show)
+pub struct RmsNorm {
+    pub weight: ParamId
+    pub eps: f32
+}
+
+pub fn RmsNorm.init(
+    mut store: ParamStore
+    name: str
+    axis: str
+    dim: u64
+    eps: f32
+) -> RmsNorm {
+    let w_tensor: Tensor = Tensor.ones(Shape.d1(axis, dim))
+    let weight: ParamId = store.add("${name}.weight", move w_tensor, true)
+    RmsNorm { weight, eps }
+}
+
+pub fn RmsNorm.forward(
+    n: RmsNorm
+    mut tape: Tape
+    vars: [Var]
+    x: Var
+) -> Var needs { Compute } fails { TensorError } {
+    tape.rms_norm(x, vars[n.weight.id], n.eps)?
+}
+
+/// Modern SwiGLU gated feed-forward network: `down(silu(gate(x)) * up(x))`.
+@derive(Show)
+pub struct SwiGlu {
+    pub gate: Linear
+    pub up: Linear
+    pub down: Linear
+}
+
+pub fn SwiGlu.init(
+    mut store: ParamStore
+    name: str
+    model_axis: str
+    model_dim: u64
+    ff_axis: str
+    ff_dim: u64
+) -> SwiGlu needs { Rng } {
+    let gate: Linear = Linear.init(mut store, "${name}.gate", model_axis, model_dim, ff_axis, ff_dim, false)
+    let up: Linear = Linear.init(mut store, "${name}.up", model_axis, model_dim, ff_axis, ff_dim, false)
+    let down: Linear = Linear.init(mut store, "${name}.down", ff_axis, ff_dim, model_axis, model_dim, false)
+    SwiGlu { gate, up, down }
+}
+
+pub fn SwiGlu.forward(
+    s: SwiGlu
+    mut tape: Tape
+    vars: [Var]
+    x: Var
+) -> Var needs { Compute } fails { TensorError } {
+    let g: Var = tape.silu(s.gate.forward(mut tape, vars, x)?)?
+    let u: Var = s.up.forward(mut tape, vars, x)?
+    let gated: Var = tape.mul(g, u)?
+    s.down.forward(mut tape, vars, gated)?
+}
+
+/// Modern Pre-Norm Residual Block: `x + SwiGlu(RmsNorm(x))`.
+@derive(Show)
+pub struct ResidualBlock {
+    pub norm: RmsNorm
+    pub ffn: SwiGlu
+}
+
+pub fn ResidualBlock.init(
+    mut store: ParamStore
+    name: str
+    model_axis: str
+    model_dim: u64
+    ff_axis: str
+    ff_dim: u64
+) -> ResidualBlock needs { Rng } {
+    let norm: RmsNorm = RmsNorm.init(mut store, "${name}.norm", model_axis, model_dim, 1e-6)
+    let ffn: SwiGlu = SwiGlu.init(mut store, "${name}.ffn", model_axis, model_dim, ff_axis, ff_dim)
+    ResidualBlock { norm, ffn }
+}
+
+pub fn ResidualBlock.forward(
+    b: ResidualBlock
+    mut tape: Tape
+    vars: [Var]
+    x: Var
+) -> Var needs { Compute } fails { TensorError } {
+    let normed: Var = b.norm.forward(mut tape, vars, x)?
+    let delta: Var = b.ffn.forward(mut tape, vars, normed)?
+    tape.add(x, delta)?
+}
+
+/// Compute top-1 classification accuracy in [0.0, 1.0] for `[rows, cols]` logits slice.
+pub fn classification_accuracy_slice(logits: [f32], targets: [u64], rows: u64, cols: u64) -> f32 fails { TensorError } {
+    if rows == 0 || cols == 0 {
+        fail TensorError.EmptyTensor { op: "accuracy" }
+    }
+    let correct: u64 = 0
+    for r in 0..rows {
+        let base: u64 = r * cols
+        let best_c: u64 = 0
+        let best_v: f32 = logits[base]
+        for c in 1..cols {
+            let v: f32 = logits[base + c]
+            if v > best_v {
+                best_v = v
+                best_c = c
+            }
+        }
+        if best_c == targets[r] {
+            correct += 1
+        }
+    }
+    correct.to_f32() / rows.to_f32()
+}
+
+/// Reusable mini-batch gradient accumulator — unlocks true `batch_size = 8..64` training
+/// with clean variance reduction so induction heads phase-transition cleanly!
+pub struct GradAccum {
+    pub grads: Vec<Vec<f32>>
+    pub count: u64
+}
+
+pub fn GradAccum.new(store: ParamStore) -> GradAccum {
+    let grads: Vec<Vec<f32>> = Vec.with_capacity(store.params.len())
+    for i in 0..store.params.len() {
+        let n: u64 = store.params[i].data.data.len()
+        let z: Vec<f32> = Vec.with_capacity(n)
+        for _ in 0..n { z.push(0.0) }
+        grads.push(move z)
+    }
+    GradAccum { grads: move grads, count: 0 }
+}
+
+pub fn GradAccum.zero(mut acc: GradAccum) {
+    acc.count = 0
+    for i in 0..acc.grads.len() {
+        for elem in mut acc.grads[i] { elem = 0.0 }
+    }
+}
+
+pub fn GradAccum.add_from(mut acc: GradAccum, tape: Tape, vars: [Var]) {
+    acc.count += 1
+    for i in 0..acc.grads.len() {
+        let g: [f32] = tape.grad_slice(vars[i])
+        for j in 0..g.len() {
+            acc.grads[i][j] += g[j]
+        }
+    }
+}
+
+/// Apply one averaged AdamW update from accumulated mini-batch gradients, returning pre-clip norm.
+pub fn GradAccum.step_adamw(mut acc: GradAccum, mut store: ParamStore, cfg: AdamWConfig) -> f32 {
+    if acc.count == 0 { return 0.0 }
+    let inv_b: f32 = 1.0 / acc.count.to_f32()
+    let sq: f64 = 0.0
+    for i in 0..acc.grads.len() {
+        for j in 0..acc.grads[i].len() {
+            let g: f64 = (acc.grads[i][j] * inv_b).to_f64()
+            sq += g * g
+        }
+    }
+    let gnorm: f32 = std.f64.sqrt(sq).to_f32()
+    let clip_scale: f32 = if cfg.grad_clip > 0.0 && gnorm > cfg.grad_clip {
+        cfg.grad_clip / gnorm
+    } else {
+        1.0
+    }
+    store.step += 1
+    let t_f: f64 = store.step.to_f64()
+    let bc1: f32 = (1.0 - std.f64.pow(cfg.beta1.to_f64(), t_f)).to_f32()
+    let bc2: f32 = (1.0 - std.f64.pow(cfg.beta2.to_f64(), t_f)).to_f32()
+    let scale: f32 = inv_b * clip_scale
+
+    for i in 0..store.params.len() {
+        let decay: f32 = if store.params[i].weight_decay_exempt { 0.0 } else { cfg.weight_decay }
+        for j in 0..store.params[i].data.data.len() {
+            let grad: f32 = acc.grads[i][j] * scale
+            let m_new: f32 = cfg.beta1 * store.params[i].m[j] + (1.0 - cfg.beta1) * grad
+            let v_new: f32 = cfg.beta2 * store.params[i].v[j] + (1.0 - cfg.beta2) * grad * grad
+            store.params[i].m[j] = m_new
+            store.params[i].v[j] = v_new
+            let m_hat: f32 = m_new / bc1
+            let v_hat: f32 = v_new / bc2
+            let w: f32 = store.params[i].data.data[j]
+            store.params[i].data.data[j] = w * (1.0 - cfg.lr * decay) - cfg.lr * m_hat / (std.f32.sqrt(v_hat) + cfg.eps)
+        }
+    }
+    acc.zero()
+    gnorm
+}

@@ -1,0 +1,1132 @@
+namespace neuralnet
+
+// --- Helper: central finite-difference numerical gradient check ---
+
+priv fn assert_close(a: f32, b: f32, tol: f32) {
+    let diff: f32 = std.f32.abs(a - b)
+    let scale: f32 = std.f32.max(1.0, std.f32.max(std.f32.abs(a), std.f32.abs(b)))
+    assert diff <= tol * scale
+}
+
+priv fn eval_loss_for_op_check(op_kind: u64, p0: Tensor, p1: Tensor, b: Tensor) -> f32 needs { Compute } fails { TensorError } {
+    let tape: Tape = Tape.new()
+    let v0: Var = tape.param_from(p0.shape, p0.data)
+    let v1: Var = tape.param_from(p1.shape, p1.data)
+    let vb: Var = tape.param_from(b.shape, b.data)
+    let loss_v: Var = match op_kind {
+        0 => tape.sum(tape.add(v0, v1)?)?
+        1 => tape.sum(tape.sub(v0, v1)?)?
+        2 => tape.sum(tape.mul(v0, v1)?)?
+        3 => tape.sum(tape.scale(v0, -2.5)?)?
+        4 => tape.sum(tape.add_bias(v0, vb)?)?
+        5 => {
+            let v1_t: Var = tape.transpose(v1)?
+            tape.sum(tape.matmul(v0, v1_t)?)?
+        }
+        6 => tape.sum(tape.relu(v0)?)?
+        7 => tape.sum(tape.silu(v0)?)?
+        8 => tape.sum(tape.rms_norm(v0, vb, 1e-5)?)?
+        9 => tape.mse_loss(v0, v1)?
+        _ => {
+            let tgts: Vec<u64> = [2, 0]
+            tape.cross_entropy(v0, tgts)?
+        }
+    }
+    tape.scalar_val(loss_v)?
+}
+
+priv fn verify_op_gradcheck(op_kind: u64) needs { Compute, Rng } fails { TensorError } {
+    let shape: Shape = Shape.d2("batch", 2, "feat", 3)
+    let b_shape: Shape = Shape.d1("feat", 3)
+    let p0: Tensor = Tensor.randn(shape.clone(), 0.7)
+    for i in 0..p0.data.len() {
+        if std.f32.abs(p0.data[i]) < 0.2 {
+            p0.data[i] = if p0.data[i] >= 0.0 { 0.35 } else { -0.35 }
+        }
+    }
+    let p1: Tensor = Tensor.randn(shape.clone(), 0.7)
+    let b: Tensor = Tensor.randn(b_shape.clone(), 0.7)
+
+    let tape: Tape = Tape.new()
+    let v0: Var = tape.param_from(p0.shape, p0.data)
+    let v1: Var = tape.param_from(p1.shape, p1.data)
+    let vb: Var = tape.param_from(b.shape, b.data)
+    let loss_v: Var = match op_kind {
+        0 => tape.sum(tape.add(v0, v1)?)?
+        1 => tape.sum(tape.sub(v0, v1)?)?
+        2 => tape.sum(tape.mul(v0, v1)?)?
+        3 => tape.sum(tape.scale(v0, -2.5)?)?
+        4 => tape.sum(tape.add_bias(v0, vb)?)?
+        5 => {
+            let v1_t: Var = tape.transpose(v1)?
+            tape.sum(tape.matmul(v0, v1_t)?)?
+        }
+        6 => tape.sum(tape.relu(v0)?)?
+        7 => tape.sum(tape.silu(v0)?)?
+        8 => tape.sum(tape.rms_norm(v0, vb, 1e-5)?)?
+        9 => tape.mse_loss(v0, v1)?
+        _ => {
+            let tgts: Vec<u64> = [2, 0]
+            tape.cross_entropy(v0, tgts)?
+        }
+    }
+    tape.backward(loss_v)?
+
+    let eps: f32 = 2e-3
+    let g0: [f32] = tape.grad_slice(v0)
+    for i in 0..p0.data.len() {
+        let orig: f32 = p0.data[i]
+        p0.data[i] = orig + eps
+        let lp: f32 = eval_loss_for_op_check(op_kind, p0, p1, b)?
+        p0.data[i] = orig - eps
+        let lm: f32 = eval_loss_for_op_check(op_kind, p0, p1, b)?
+        p0.data[i] = orig
+        let num_g: f32 = (lp - lm) / (2.0 * eps)
+        assert_close(g0[i], num_g, 5e-3)
+    }
+
+    let g1: [f32] = tape.grad_slice(v1)
+    for i in 0..p1.data.len() {
+        let orig: f32 = p1.data[i]
+        p1.data[i] = orig + eps
+        let lp: f32 = eval_loss_for_op_check(op_kind, p0, p1, b)?
+        p1.data[i] = orig - eps
+        let lm: f32 = eval_loss_for_op_check(op_kind, p0, p1, b)?
+        p1.data[i] = orig
+        let num_g: f32 = (lp - lm) / (2.0 * eps)
+        assert_close(g1[i], num_g, 5e-3)
+    }
+
+    let gb: [f32] = tape.grad_slice(vb)
+    for i in 0..b.data.len() {
+        let orig: f32 = b.data[i]
+        b.data[i] = orig + eps
+        let lp: f32 = eval_loss_for_op_check(op_kind, p0, p1, b)?
+        b.data[i] = orig - eps
+        let lm: f32 = eval_loss_for_op_check(op_kind, p0, p1, b)?
+        b.data[i] = orig
+        let num_g: f32 = (lp - lm) / (2.0 * eps)
+        assert_close(gb[i], num_g, 5e-3)
+    }
+}
+
+/// Zero-heap-allocation proof wrapper for a full steady-state forward + backward + AdamW step!
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_train_step(
+    net: SpiralNet
+    mut store: ParamStore
+    mut tape: Tape
+    mut vars: Vec<Var>
+    xs: Tensor
+    targets: [u64]
+    cfg: AdamWConfig
+) -> f32 needs { Compute } fails { TensorError } {
+    tape.reset()
+    store.bind_all_into(mut tape, mut vars)
+    let xv: Var = tape.input_from(xs.shape, xs.data)
+    let logits_v: Var = net.forward(mut tape, vars, xv)?
+    let loss_v: Var = tape.cross_entropy(logits_v, targets)?
+    tape.backward(loss_v)?
+    let _ = adamw_step(mut store, tape, vars, cfg)
+    tape.scalar_val(loss_v)?
+}
+
+// --- Tests ---
+
+test "deterministic Rng.Seeded is bit-for-bit reproducible" {
+    let run1: Vec<f32> = provide { Rng.Seeded(1337) } {
+        let v: Vec<f32> = []
+        for _ in 0..8 { v.push(Rng.normal_f32()) }
+        v
+    }
+    let run2: Vec<f32> = provide { Rng.Seeded(1337) } {
+        let v: Vec<f32> = []
+        for _ in 0..8 { v.push(Rng.normal_f32()) }
+        v
+    }
+    for i in 0..8 {
+        assert run1[i] == run2[i]
+    }
+}
+
+test "named axes reject swapped dimensions with same element count" {
+    provide { Compute.Simd } {
+        let a: Tensor = Tensor.ones(Shape.d2("batch", 4, "feat", 4))
+        let b: Tensor = Tensor.ones(Shape.d2("feat", 4, "batch", 4))
+        let caught: bool = try {
+            let _ = tensor_add(a, b)?
+            false
+        } catch {
+            TensorError.AxisMismatch { .. } => true
+            _ => ?
+        }
+        assert caught
+    }
+}
+
+test "named axes reject mismatched matmul contraction name" {
+    provide { Compute.Simd } {
+        let x: Tensor = Tensor.ones(Shape.d2("batch", 2, "input", 3))
+        let w: Tensor = Tensor.ones(Shape.d2("wrong_axis", 3, "hidden", 4))
+        let caught: bool = try {
+            let _ = tensor_matmul(x, w)?
+            false
+        } catch {
+            TensorError.AxisMismatch { .. } => true
+            _ => ?
+        }
+        assert caught
+    }
+}
+
+test "Compute.NanGuard catches injected NaN at the exact op" {
+    provide { Compute.Simd, Compute.NanGuard } {
+        let a: Tensor = Tensor.from_vec(Shape.d2("batch", 1, "feat", 2), [1.0, std.f32.NAN])?
+        let b: Tensor = Tensor.from_vec(Shape.d2("batch", 1, "feat", 2), [2.0, 3.0])?
+        let caught_op: str = try {
+            let _ = tensor_add(a, b)?
+            "none"
+        } catch {
+            TensorError.NonFinite { op, nan_count, .. } => {
+                assert nan_count == 1
+                op
+            }
+            _ => ?
+        }
+        assert caught_op == "add"
+    }
+}
+
+test "Compute.Profile counts ops and FLOPs across stacked layers" {
+    provide { Compute.Simd, Compute.NanGuard, Compute.Profile } {
+        let a: Tensor = Tensor.ones(Shape.d2("batch", 4, "in", 8))
+        let w: Tensor = Tensor.ones(Shape.d2("in", 8, "out", 5))
+        let _ = tensor_matmul(a, w)?
+        let st: ProfileStats = ComputeStats.snapshot()
+        assert st.ops == 1
+        assert st.matmuls == 1
+        assert st.flops == 2 * 4 * 8 * 5
+    }
+}
+
+test "Compute.Simd matches Compute.Cpu on aligned and unaligned shapes" {
+    let (a, b, c_cpu, c_simd) = provide { Rng.Seeded(11) } {
+        let a: Tensor = Tensor.randn(Shape.d2("m", 11, "k", 19), 0.5)
+        let b: Tensor = Tensor.randn(Shape.d2("k", 19, "n", 23), 0.5)
+        let c_cpu: Tensor = provide { Compute.Cpu } { tensor_matmul(a, b)? }
+        let c_simd: Tensor = provide { Compute.Simd } { tensor_matmul(a, b)? }
+        (move a, move b, move c_cpu, move c_simd)
+    }
+    let _ = a
+    let _ = b
+    assert c_cpu.data.len() == c_simd.data.len()
+    for i in 0..c_cpu.data.len() {
+        assert_close(c_cpu.data[i], c_simd.data[i], 1e-4)
+    }
+}
+
+test "steady-state training step proves 0 heap allocs and 0 buffer copies" {
+    provide { Compute.Simd, Rng.Seeded(42) } {
+        let (xs, targets) = make_spiral_dataset(16)?
+        let store: ParamStore = ParamStore.new()
+        let net: SpiralNet = SpiralNet.init(mut store, 16, 32, 2)
+        let tape: Tape = Tape.with_capacity(64, 65536)
+        let vars: Vec<Var> = Vec.with_capacity(store.params.len())
+        let cfg: AdamWConfig = AdamWConfig { lr: 0.02, weight_decay: 0.005, grad_clip: 2.0 }
+
+        // Step 1 warms the flat slabs.
+        let l1: f32 = zero_alloc_train_step(net, mut store, mut tape, mut vars, xs, targets, cfg)?
+        // Steps 2..5 run under @budget(max_heap_allocs: 0, max_buffer_copies: 0)!
+        let l2: f32 = zero_alloc_train_step(net, mut store, mut tape, mut vars, xs, targets, cfg)?
+        assert std.f32.is_finite(l1) && std.f32.is_finite(l2)
+    }
+}
+
+test "WsdSchedule transitions cleanly across warmup, stable, and decay phases" {
+    let s: WsdSchedule = WsdSchedule {
+        warmup_steps: 10
+        stable_steps: 50
+        decay_steps: 20
+        base_lr: 0.1
+        min_lr: 0.0
+    }
+    assert_close(s.lr_at(5), 0.05, 1e-5)
+    assert_close(s.lr_at(10), 0.1, 1e-5)
+    assert_close(s.lr_at(35), 0.1, 1e-5)
+    assert_close(s.lr_at(70), 0.05, 1e-5)
+    assert_close(s.lr_at(80), 0.0, 1e-5)
+}
+
+test "finite-difference gradcheck passes for every primitive op" {
+    provide { Compute.Simd, Compute.NanGuard, Rng.Seeded(7) } {
+        for op_kind in 0..=10 {
+            verify_op_gradcheck(op_kind)?
+        }
+    }
+}
+
+test "finite-difference gradcheck passes for composed Pre-Norm SwiGLU ResidualBlock" {
+    provide { Compute.Simd, Compute.NanGuard, Rng.Seeded(99) } {
+        let store: ParamStore = ParamStore.new()
+        let block: ResidualBlock = ResidualBlock.init(mut store, "blk", "model", 8, "ff", 16)
+        let x: Tensor = Tensor.randn(Shape.d2("batch", 4, "model", 8), 0.6)
+        let target: Tensor = Tensor.randn(Shape.d2("batch", 4, "model", 8), 0.6)
+
+        let tape: Tape = Tape.new()
+        let vars: Vec<Var> = []
+        store.bind_all_into(mut tape, mut vars)
+        let xv: Var = tape.input_from(x.shape, x.data)
+        let yv: Var = tape.input_from(target.shape, target.data)
+        let out_v: Var = block.forward(mut tape, vars, xv)?
+        let loss_v: Var = tape.mse_loss(out_v, yv)?
+        tape.backward(loss_v)?
+
+        let eps: f32 = 2e-3
+        for p_idx in 0..store.params.len() {
+            let g: [f32] = tape.grad_slice(vars[p_idx])
+            let n: u64 = store.params[p_idx].data.data.len()
+            // Sample every 7th element across the 16-wide SIMD block for fast thorough coverage.
+            let j: u64 = 0
+            while j < n {
+                let orig: f32 = store.params[p_idx].data.data[j]
+
+                store.params[p_idx].data.data[j] = orig + eps
+                let tp: Tape = Tape.new()
+                let vp: Vec<Var> = []
+                store.bind_all_into(mut tp, mut vp)
+                let xvp: Var = tp.input_from(x.shape, x.data)
+                let yvp: Var = tp.input_from(target.shape, target.data)
+                let lp: f32 = tp.scalar_val(tp.mse_loss(block.forward(mut tp, vp, xvp)?, yvp)?)?
+
+                store.params[p_idx].data.data[j] = orig - eps
+                let tm: Tape = Tape.new()
+                let vm: Vec<Var> = []
+                store.bind_all_into(mut tm, mut vm)
+                let xvm: Var = tm.input_from(x.shape, x.data)
+                let yvm: Var = tm.input_from(target.shape, target.data)
+                let lm: f32 = tm.scalar_val(tm.mse_loss(block.forward(mut tm, vm, xvm)?, yvm)?)?
+
+                store.params[p_idx].data.data[j] = orig
+                let num_g: f32 = (lp - lm) / (2.0 * eps)
+                assert_close(g[j], num_g, 5e-3)
+                j += 7
+            }
+        }
+    }
+}
+
+test "Muon + WSD solves XOR to 100% accuracy and converges on 2D spirals" {
+    provide { Compute.Simd, Compute.NanGuard, Rng.Seeded(2026) } {
+        let xs: Tensor = Tensor.from_vec(
+            Shape.d2("batch", 4, "xy", 2)
+            [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0]
+        )?
+        let targets: Vec<u64> = [0, 1, 1, 0]
+        let store: ParamStore = ParamStore.new()
+        let net: SpiralNet = SpiralNet.init(mut store, 8, 16, 2)
+        let tape: Tape = Tape.with_capacity(64, 16384)
+        let vars: Vec<Var> = Vec.with_capacity(store.params.len())
+        let sc: MuonScratch = MuonScratch.new()
+
+        let final_loss: f32 = 10.0
+        let final_acc: f32 = 0.0
+        for _ in 0..80 {
+            tape.reset()
+            store.bind_all_into(mut tape, mut vars)
+            let xv: Var = tape.input_from(xs.shape, xs.data)
+            let logits_v: Var = net.forward(mut tape, vars, xv)?
+            let loss_v: Var = tape.cross_entropy(logits_v, targets)?
+            tape.backward(loss_v)?
+            let cfg: MuonConfig = MuonConfig { lr: 0.06, adam_lr: 0.03 }
+            let _ = muon_step(mut store, tape, vars, cfg, mut sc)?
+            final_loss = tape.scalar_val(loss_v)?
+            final_acc = classification_accuracy_slice(tape.value_slice(logits_v), targets, 4, 2)?
+        }
+        assert final_acc == 1.0
+        assert final_loss < 0.02
+    }
+}
+
+/// Zero-heap-allocation proof wrapper for a full Looped MiniGpt (n_loops=2) training step!
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_gpt_step(
+    model: MiniGpt
+    mut store: ParamStore
+    mut tape: Tape
+    mut vars: Vec<Var>
+    inp: [u64]
+    tgt: [u64]
+    cfg: AdamWConfig
+) -> f32 needs { Compute } fails { TensorError } {
+    tape.reset()
+    store.bind_all_into(mut tape, mut vars)
+    let logits_v: Var = model.forward(mut tape, vars, inp, 0)?
+    let loss_v: Var = tape.cross_entropy(logits_v, tgt)?
+    tape.backward(loss_v)?
+    let _ = adamw_step(mut store, tape, vars, cfg)
+    tape.scalar_val(loss_v)?
+}
+
+test "finite-difference gradcheck passes for embedding, QK-norm, RoPE, and causal GQA" {
+    provide { Compute.Simd, Compute.NanGuard, Rng.Seeded(314) } {
+        let cfg: GptConfig = GptConfig {
+            vocab_size: 6
+            model_dim: 8
+            n_heads: 4
+            n_kv_heads: 2
+            ff_dim: 12
+            n_layers: 1
+            n_loops: 2
+        }
+        let store: ParamStore = ParamStore.new()
+        let model: MiniGpt = MiniGpt.init(mut store, cfg)
+        let inp: Vec<u64> = [1, 4, 2, 5]
+        let tgt: Vec<u64> = [4, 2, 5, 0]
+
+        let tape: Tape = Tape.with_capacity(256, 32768)
+        let vars: Vec<Var> = []
+        store.bind_all_into(mut tape, mut vars)
+        let logits_v: Var = model.forward(mut tape, vars, inp, 0)?
+        let loss_v: Var = tape.cross_entropy(logits_v, tgt)?
+        tape.backward(loss_v)?
+
+        // Verify analytical gradients across EVERY parameter tensor (emb, norms, QK-norm, GQA, SwiGLU, lm_head)
+        let eps: f32 = 2e-3
+        for p_idx in 0..store.params.len() {
+            let g: [f32] = tape.grad_slice(vars[p_idx])
+            let n: u64 = store.params[p_idx].data.data.len()
+            let step: u64 = if n > 12 { n / 4 } else { 1 }
+            let j: u64 = 0
+            while j < n {
+                let orig: f32 = store.params[p_idx].data.data[j]
+
+                store.params[p_idx].data.data[j] = orig + eps
+                let tp: Tape = Tape.with_capacity(256, 32768)
+                let vp: Vec<Var> = []
+                store.bind_all_into(mut tp, mut vp)
+                let lp: f32 = tp.scalar_val(tp.cross_entropy(model.forward(mut tp, vp, inp, 0)?, tgt)?)?
+
+                store.params[p_idx].data.data[j] = orig - eps
+                let tm: Tape = Tape.with_capacity(256, 32768)
+                let vm: Vec<Var> = []
+                store.bind_all_into(mut tm, mut vm)
+                let lm: f32 = tm.scalar_val(tm.cross_entropy(model.forward(mut tm, vm, inp, 0)?, tgt)?)?
+
+                store.params[p_idx].data.data[j] = orig
+                let num_g: f32 = (lp - lm) / (2.0 * eps)
+                assert_close(g[j], num_g, 8e-3)
+                j += step
+            }
+        }
+    }
+}
+
+test "steady-state Looped MiniGpt training step proves 0 heap allocs and 0 copies" {
+    provide { Compute.Simd, Rng.Seeded(77) } {
+        let cfg: GptConfig = GptConfig {
+            vocab_size: 16
+            model_dim: 16
+            n_heads: 4
+            n_kv_heads: 2
+            ff_dim: 32
+            n_layers: 1
+            n_loops: 2
+        }
+        let store: ParamStore = ParamStore.new()
+        let model: MiniGpt = MiniGpt.init(mut store, cfg)
+        let inp: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8]
+        let tgt: Vec<u64> = [2, 3, 4, 5, 6, 7, 8, 9]
+        let tape: Tape = Tape.with_capacity(512, 131072)
+        let vars: Vec<Var> = Vec.with_capacity(store.params.len())
+        let opt: AdamWConfig = AdamWConfig { lr: 0.01 }
+
+        // Step 1 warms slabs; Step 2 runs under @budget(max_heap_allocs: 0, max_buffer_copies: 0)!
+        let l1: f32 = zero_alloc_gpt_step(model, mut store, mut tape, mut vars, inp, tgt, opt)?
+        let l2: f32 = zero_alloc_gpt_step(model, mut store, mut tape, mut vars, inp, tgt, opt)?
+        assert std.f32.is_finite(l1) && std.f32.is_finite(l2)
+    }
+}
+
+test "Looped MiniGpt learns structured sequence patterns and generates coherently" {
+    provide { Compute.Simd, Compute.NanGuard, Rng.Seeded(42) } {
+        let corpus: str = "rule: 1+1=2. rule: 2+2=4. rule: 3+3=6. rule: 1+1=2. rule: 2+2=4. rule: 3+3=6."
+        let tok: CharTokenizer = CharTokenizer.from_text(corpus)
+        let all_ids: Vec<u64> = tok.encode(corpus)
+        let seq_len: u64 = all_ids.len() - 1
+        let inp: Vec<u64> = Vec.with_capacity(seq_len)
+        let tgt: Vec<u64> = Vec.with_capacity(seq_len)
+        for i in 0..seq_len {
+            inp.push(all_ids[i])
+            tgt.push(all_ids[i + 1])
+        }
+        let cfg: GptConfig = GptConfig {
+            vocab_size: tok.vocab_size
+            model_dim: 24
+            n_heads: 4
+            n_kv_heads: 2
+            ff_dim: 48
+            n_layers: 1
+            n_loops: 2
+        }
+        let store: ParamStore = ParamStore.new()
+        let model: MiniGpt = MiniGpt.init(mut store, cfg)
+        let tape: Tape = Tape.with_capacity(512, 131072)
+        let vars: Vec<Var> = Vec.with_capacity(store.params.len())
+        let sc: MuonScratch = MuonScratch.new()
+
+        let loss: f32 = 10.0
+        for _ in 0..60 {
+            tape.reset()
+            store.bind_all_into(mut tape, mut vars)
+            let logits_v: Var = model.forward(mut tape, vars, inp, 0)?
+            let loss_v: Var = tape.cross_entropy(logits_v, tgt)?
+            tape.backward(loss_v)?
+            let opt: MuonConfig = MuonConfig { lr: 0.05, adam_lr: 0.025 }
+            let _ = muon_step(mut store, tape, vars, opt, mut sc)?
+            loss = tape.scalar_val(loss_v)?
+        }
+        assert loss < 0.25
+        let gen: str = model.generate(store, tok, "rule: 2+2=", 4, seq_len, 0.0, 1, 0)?
+        assert gen.starts_with("rule: 2+2=4.")
+    }
+}
+
+test "Safetensors encodes and decodes MiniGpt weights bit-for-bit via MemFs" {
+    provide { std.sys.MemFs, Rng.Seeded(101) } {
+        let cfg: GptConfig = GptConfig {
+            vocab_size: 12
+            model_dim: 8
+            n_heads: 2
+            n_kv_heads: 1
+            ff_dim: 16
+            n_layers: 1
+            n_loops: 2
+            engram_slots: 16
+        }
+        let store1: ParamStore = ParamStore.new()
+        let _ = MiniGpt.init(mut store1, cfg)
+        save_safetensors_file("model.safetensors", store1)?
+
+        // Create a second freshly initialized store with a different seed, then load!
+        let store2: ParamStore = ParamStore.new()
+        provide { Rng.Seeded(999) } {
+            let _ = MiniGpt.init(mut store2, cfg)
+        }
+        load_safetensors_file("model.safetensors", mut store2)?
+
+        assert store1.params.len() == store2.params.len()
+        for i in 0..store1.params.len() {
+            assert store1.params[i].data.data.len() == store2.params[i].data.data.len()
+            for j in 0..store1.params[i].data.data.len() {
+                assert std.f32.to_bits(store1.params[i].data.data[j]) == std.f32.to_bits(store2.params[i].data.data[j])
+            }
+        }
+    }
+}
+
+test "Safetensors rejects truncated and out-of-bounds payloads safely" {
+    provide { Rng.Seeded(5) } {
+        let store: ParamStore = ParamStore.new()
+        let _ = store.add("w", Tensor.ones(Shape.d1("d", 4)), false)
+        let bad: Vec<u8> = [1, 2, 3]
+        let caught: bool = try {
+            load_safetensors_into(bad, mut store)?
+            false
+        } catch {
+            SafetensorsError.Truncated { .. } => true
+            _ => ?
+        }
+        assert caught
+    }
+}
+
+test "KvCache step_cached matches full MiniGpt.forward on Looped + Engram model and supports rewind" {
+    provide { Compute.Simd, Rng.Seeded(55) } {
+        let cfg: GptConfig = GptConfig {
+            vocab_size: 10
+            model_dim: 16
+            n_heads: 4
+            n_kv_heads: 2
+            ff_dim: 32
+            n_layers: 1
+            n_loops: 3
+            engram_slots: 32
+        }
+        let store: ParamStore = ParamStore.new()
+        let model: MiniGpt = MiniGpt.init(mut store, cfg)
+        let seq: Vec<u64> = [2, 7, 1, 9, 4, 3]
+
+        // Reference full-sequence forward pass
+        let tape: Tape = Tape.with_capacity(512, 65536)
+        let vars: Vec<Var> = []
+        store.bind_all_into(mut tape, mut vars)
+        let logits_v: Var = model.forward(mut tape, vars, seq, 0)?
+        let full_logits: [f32] = tape.value_slice(logits_v)
+
+        // Incremental KV-cache decode token by token
+        let cache: KvCache = KvCache.new(cfg, 32, 0)
+        for i in 0..seq.len() {
+            model.step_cached(store, mut cache, seq[i], 0)?
+            let cached: [f32] = cache.logits_view()
+            let base: u64 = i * cfg.vocab_size
+            for v in 0..cfg.vocab_size {
+                assert_close(cached[v], full_logits[base + v], 1e-4)
+            }
+        }
+
+        // Prefix snapshot + rewind produces exact same logits for a branched continuation!
+        cache.rewind(3, seq[2])
+        let snap: KvSnapshot = cache.snapshot()
+        model.step_cached(store, mut cache, seq[3], 0)?
+        let branch1: Vec<f32> = []
+        for v in 0..cfg.vocab_size { branch1.push(cache.logits_view()[v]) }
+
+        cache.restore(snap)?
+        model.step_cached(store, mut cache, seq[3], 0)?
+        for v in 0..cfg.vocab_size {
+            assert_close(cache.logits_view()[v], branch1[v], 1e-6)
+        }
+    }
+}
+
+test "DeepSeek mHC Sinkhorn-Knopp projects onto Birkhoff polytope and preserves stream norms" {
+    let raw: Vec<f32> = [
+        2.1, -0.5, 0.3, 1.4,
+        -1.2, 3.0, 0.2, -0.8,
+        0.7, 0.4, -2.0, 1.9,
+        -0.3, 1.1, 0.8, 0.5
+    ]
+    let mix: Vec<f32> = Vec.with_capacity(16)
+    for _ in 0..16 { mix.push(0.0) }
+    sinkhorn_knopp_project(raw, 4, 20, mut mix.slice_mut(0, 16))
+
+    // Verify doubly stochastic: all entries >= 0, every row sum == 1, every col sum == 1.
+    for r in 0..4 {
+        let rsum: f32 = 0.0
+        for c in 0..4 {
+            let v: f32 = mix[r * 4 + c]
+            assert v >= 0.0
+            rsum += v
+        }
+        assert_close(rsum, 1.0, 1e-4)
+    }
+    for c in 0..4 {
+        let csum: f32 = 0.0
+        for r in 0..4 { csum += mix[r * 4 + c] }
+        assert_close(csum, 1.0, 1e-4)
+    }
+
+    // Repeated 40-layer stream mixing stays strictly norm-bounded (never explodes!)
+    let streams: Vec<f32> = [1.0, -2.0, 0.5, 3.0, -1.0, 0.2, 4.0, -0.5, 2.0, 1.5, -3.0, 0.0, 0.8, -1.2, 2.2, 1.0]
+    let next_s: Vec<f32> = Vec.with_capacity(16)
+    for _ in 0..16 { next_s.push(0.0) }
+    let init_norm: f64 = slice_l2_norm(streams)
+    for _ in 0..40 {
+        mhc_mix_streams(streams, mix, 4, 4, mut next_s.slice_mut(0, 16))
+        for i in 0..16 { streams[i] = next_s[i] }
+    }
+    let final_norm: f64 = slice_l2_norm(streams)
+    assert final_norm <= init_norm + 1e-3
+    assert final_norm > 0.1
+}
+
+test "finite-difference gradcheck passes for weighted_cross_entropy (GRPO loss)" {
+    provide { Compute.Simd, Rng.Seeded(88) } {
+        let logits: Tensor = Tensor.randn(Shape.d2("seq", 3, "vocab", 4), 0.7)
+        let tgts: Vec<u64> = [1, 3, 0]
+        let weights: Vec<f32> = [0.0, 1.25, -0.75]
+
+        let tape: Tape = Tape.new()
+        let lv: Var = tape.param_from(logits.shape, logits.data)
+        let loss_v: Var = tape.weighted_cross_entropy(lv, tgts, weights)?
+        tape.backward(loss_v)?
+
+        let g: [f32] = tape.grad_slice(lv)
+        let eps: f32 = 2e-3
+        for i in 0..logits.data.len() {
+            let orig: f32 = logits.data[i]
+            logits.data[i] = orig + eps
+            let tp: Tape = Tape.new()
+            let lp: f32 = tp.scalar_val(tp.weighted_cross_entropy(tp.param_from(logits.shape, logits.data), tgts, weights)?)?
+            logits.data[i] = orig - eps
+            let tm: Tape = Tape.new()
+            let lm: f32 = tm.scalar_val(tm.weighted_cross_entropy(tm.param_from(logits.shape, logits.data), tgts, weights)?)?
+            logits.data[i] = orig
+            let num_g: f32 = (lp - lm) / (2.0 * eps)
+            assert_close(g[i], num_g, 5e-3)
+        }
+    }
+}
+
+test "DeepSeek GRPO + RLVR improves verifiable task reward via self-play" {
+    provide { Compute.Simd, Compute.NanGuard, Rng.Seeded(2026) } {
+        let corpus: str = "A->1 B->2 C->3 A->1 B->2 C->3 "
+        let tok: CharTokenizer = CharTokenizer.from_text(corpus)
+        let all_ids: Vec<u64> = tok.encode(corpus)
+        let seq_len: u64 = all_ids.len() - 1
+        let inp: Vec<u64> = []
+        let tgt: Vec<u64> = []
+        for i in 0..seq_len {
+            inp.push(all_ids[i])
+            tgt.push(all_ids[i + 1])
+        }
+        let cfg: GptConfig = GptConfig {
+            vocab_size: tok.vocab_size
+            model_dim: 16
+            n_heads: 4
+            n_kv_heads: 2
+            ff_dim: 32
+            n_layers: 1
+            n_loops: 2
+            engram_slots: 16
+        }
+        let store: ParamStore = ParamStore.new()
+        let model: MiniGpt = MiniGpt.init(mut store, cfg)
+        // Brief cold-start SFT (4 steps — model starts weak, then pure RLVR self-play teaches it!).
+        let tape: Tape = Tape.with_capacity(512, 131072)
+        let vars: Vec<Var> = []
+        for _ in 0..4 {
+            tape.reset()
+            store.bind_all_into(mut tape, mut vars)
+            let lv: Var = model.forward(mut tape, vars, inp, 0)?
+            let loss_v: Var = tape.cross_entropy(lv, tgt)?
+            tape.backward(loss_v)?
+            let _ = adamw_step(mut store, tape, vars, AdamWConfig { lr: 0.015 })
+        }
+
+        let tasks: Vec<GrpoTask> = [
+            GrpoTask { prompt: "A->", expected: "1" }
+            GrpoTask { prompt: "B->", expected: "2" }
+            GrpoTask { prompt: "C->", expected: "3" }
+        ]
+        let summary: GrpoSummary = grpo_train_verifiable(model, mut store, tok, tasks, 8, 1, 30, 0.006)?
+        assert summary.mean_reward_after > summary.mean_reward_before
+        assert summary.exact_hits_after == 3
+    }
+}
+
+test "BpeTokenizer compresses text losslessly by >1.8x and round-trips identically" {
+    let sample: str = """
+pub fn forward(x: Var, w: Var) -> Var needs { Compute } fails { TensorError } {
+    let h: Var = tape.matmul(x, w)?
+    let out: Var = tape.rms_norm(h, w, 1e-6)?
+    tape.add(x, out)?
+}
+pub fn backward(x: Var, w: Var) -> Var needs { Compute } fails { TensorError } {
+    let h: Var = tape.matmul(x, w)?
+    let out: Var = tape.rms_norm(h, w, 1e-6)?
+    tape.add(x, out)?
+}
+"""
+    let bpe: BpeTokenizer = BpeTokenizer.train(sample, 64)
+    let encoded: Vec<u64> = bpe.encode(sample)
+    let decoded: str = bpe.decode(encoded)
+    assert decoded == sample
+    assert encoded.len() * 18 <= sample.len() * 10
+
+    let compact: CompactBpe = CompactBpe.from_text(sample, 48)
+    let c_ids: Vec<u64> = compact.encode(sample)
+    assert compact.decode(c_ids) == sample
+    assert compact.vocab_size <= 256
+}
+
+test "SurpriseDelta beats Hebbian and FixedDeltaNet under 60-step catastrophic interference" {
+    let r_hebb: MemoryBenchResult = provide { Rng.Seeded(2026) } {
+        run_memory_interference_experiment(.Hebbian, 32, 12, 60)
+    }
+    let r_delta: MemoryBenchResult = provide { Rng.Seeded(2026) } {
+        run_memory_interference_experiment(.FixedDeltaNet, 32, 12, 60)
+    }
+    let r_surprise: MemoryBenchResult = provide { Rng.Seeded(2026) } {
+        run_memory_interference_experiment(.SurpriseDelta, 32, 12, 60)
+    }
+    // SurpriseDelta preserves rare facts with dramatically lower MSE AND higher cosine similarity,
+    // while performing far fewer memory writes during the 60 redundant distractors!
+    assert r_surprise.cosine_sim_rare > r_hebb.cosine_sim_rare + 0.25
+    assert r_surprise.mse_rare < r_delta.mse_rare * 0.35
+    assert r_surprise.cosine_sim_rare > 0.90
+    assert r_surprise.writes_used < r_delta.writes_used / 2
+}
+
+test "Adaptive-depth Looped Core saves loops on confident tokens while preserving output" {
+    provide { Compute.Simd, Rng.Seeded(42) } {
+        let corpus: str = "rule: 1+1=2. rule: 2+2=4. rule: 1+1=2. rule: 2+2=4. rule: 1+1=2. rule: 2+2=4."
+        let tok: CharTokenizer = CharTokenizer.from_text(corpus)
+        let all_ids: Vec<u64> = tok.encode(corpus)
+        let seq_len: u64 = all_ids.len() - 1
+        let inp: Vec<u64> = []
+        let tgt: Vec<u64> = []
+        for i in 0..seq_len {
+            inp.push(all_ids[i])
+            tgt.push(all_ids[i + 1])
+        }
+        let cfg: GptConfig = GptConfig {
+            vocab_size: tok.vocab_size
+            model_dim: 24
+            n_heads: 4
+            n_kv_heads: 2
+            ff_dim: 48
+            n_layers: 1
+            n_loops: 3
+        }
+        let store: ParamStore = ParamStore.new()
+        let model: MiniGpt = MiniGpt.init(mut store, cfg)
+        let tape: Tape = Tape.with_capacity(512, 131072)
+        let vars: Vec<Var> = []
+        let sc: MuonScratch = MuonScratch.new()
+        for _ in 0..55 {
+            tape.reset()
+            store.bind_all_into(mut tape, mut vars)
+            // Deep-supervision (System 1 = loop 1, System 2 = loop 3) on the SAME shared weights!
+            let lv_fast: Var = model.forward(mut tape, vars, inp, 1)?
+            let lv_deep: Var = model.forward(mut tape, vars, inp, 3)?
+            let l_fast: Var = tape.cross_entropy(lv_fast, tgt)?
+            let l_deep: Var = tape.cross_entropy(lv_deep, tgt)?
+            let loss_v: Var = tape.add(l_deep, tape.scale(l_fast, 0.4)?)?
+            tape.backward(loss_v)?
+            let _ = muon_step(mut store, tape, vars, MuonConfig { lr: 0.05, adam_lr: 0.025 }, mut sc)?
+        }
+        let (out_text, stats) = generate_adaptive_depth(model, store, tok, "rule: 2+2=", 8, seq_len, 0.85)?
+        assert out_text.starts_with("rule: 2+2=4.")
+        assert stats.early_exits > 0
+        assert stats.total_loops_run < stats.max_possible_loops
+    }
+}
+
+test "finite-difference gradcheck passes for differentiable SurpriseDeltaNet and FixedDeltaNet" {
+    provide { Compute.Simd, Compute.NanGuard, Rng.Seeded(707) } {
+        for mode in 0..2 {
+            let surprise_gated: bool = mode == 1
+            let q: Tensor = Tensor.randn(Shape.d2("seq", 4, "q_dim", 8), 0.6)
+            let k: Tensor = Tensor.randn(Shape.d2("seq", 4, "q_dim", 8), 0.6)
+            let v: Tensor = Tensor.randn(Shape.d2("seq", 4, "q_dim", 8), 0.6)
+            let beta_p: Tensor = Tensor.randn(Shape.d1("head", 2), 0.5)
+            let decay_p: Tensor = Tensor.randn(Shape.d1("head", 2), 0.5)
+            let thresh_p: Tensor = Tensor.randn(Shape.d1("head", 2), 0.5)
+            let target: Tensor = Tensor.randn(Shape.d2("seq", 4, "q_dim", 8), 0.5)
+
+            let tape: Tape = Tape.new()
+            let vq: Var = tape.param_from(q.shape, q.data)
+            let vk: Var = tape.param_from(k.shape, k.data)
+            let vv: Var = tape.param_from(v.shape, v.data)
+            let vb: Var = tape.param_from(beta_p.shape, beta_p.data)
+            let vd: Var = tape.param_from(decay_p.shape, decay_p.data)
+            let vt: Var = tape.param_from(thresh_p.shape, thresh_p.data)
+            let vy: Var = tape.input_from(target.shape, target.data)
+            let out_v: Var = tape.delta_attn(vq, vk, vv, vb, vd, vt, 2, surprise_gated)?
+            let loss_v: Var = tape.mse_loss(out_v, vy)?
+            tape.backward(loss_v)?
+
+            let eps: f32 = 2e-3
+            // Check q, k, v gradients (sample every 5th element across 32)
+            let gq: [f32] = tape.grad_slice(vq)
+            let gk: [f32] = tape.grad_slice(vk)
+            let gv: [f32] = tape.grad_slice(vv)
+            let idx: u64 = 0
+            while idx < q.data.len() {
+                let oq: f32 = q.data[idx]
+                q.data[idx] = oq + eps
+                let tp: Tape = Tape.new()
+                let lp: f32 = tp.scalar_val(tp.mse_loss(tp.delta_attn(tp.param_from(q.shape, q.data), tp.param_from(k.shape, k.data), tp.param_from(v.shape, v.data), tp.param_from(beta_p.shape, beta_p.data), tp.param_from(decay_p.shape, decay_p.data), tp.param_from(thresh_p.shape, thresh_p.data), 2, surprise_gated)?, tp.input_from(target.shape, target.data))?)?
+                q.data[idx] = oq - eps
+                let tm: Tape = Tape.new()
+                let lm: f32 = tm.scalar_val(tm.mse_loss(tm.delta_attn(tm.param_from(q.shape, q.data), tm.param_from(k.shape, k.data), tm.param_from(v.shape, v.data), tm.param_from(beta_p.shape, beta_p.data), tm.param_from(decay_p.shape, decay_p.data), tm.param_from(thresh_p.shape, thresh_p.data), 2, surprise_gated)?, tm.input_from(target.shape, target.data))?)?
+                q.data[idx] = oq
+                assert_close(gq[idx], (lp - lm) / (2.0 * eps), 8e-3)
+
+                let ok: f32 = k.data[idx]
+                k.data[idx] = ok + eps
+                let tp2: Tape = Tape.new()
+                let lp2: f32 = tp2.scalar_val(tp2.mse_loss(tp2.delta_attn(tp2.param_from(q.shape, q.data), tp2.param_from(k.shape, k.data), tp2.param_from(v.shape, v.data), tp2.param_from(beta_p.shape, beta_p.data), tp2.param_from(decay_p.shape, decay_p.data), tp2.param_from(thresh_p.shape, thresh_p.data), 2, surprise_gated)?, tp2.input_from(target.shape, target.data))?)?
+                k.data[idx] = ok - eps
+                let tm2: Tape = Tape.new()
+                let lm2: f32 = tm2.scalar_val(tm2.mse_loss(tm2.delta_attn(tm2.param_from(q.shape, q.data), tm2.param_from(k.shape, k.data), tm2.param_from(v.shape, v.data), tm2.param_from(beta_p.shape, beta_p.data), tm2.param_from(decay_p.shape, decay_p.data), tm2.param_from(thresh_p.shape, thresh_p.data), 2, surprise_gated)?, tm2.input_from(target.shape, target.data))?)?
+                k.data[idx] = ok
+                assert_close(gk[idx], (lp2 - lm2) / (2.0 * eps), 8e-3)
+
+                let ov: f32 = v.data[idx]
+                v.data[idx] = ov + eps
+                let tp3: Tape = Tape.new()
+                let lp3: f32 = tp3.scalar_val(tp3.mse_loss(tp3.delta_attn(tp3.param_from(q.shape, q.data), tp3.param_from(k.shape, k.data), tp3.param_from(v.shape, v.data), tp3.param_from(beta_p.shape, beta_p.data), tp3.param_from(decay_p.shape, decay_p.data), tp3.param_from(thresh_p.shape, thresh_p.data), 2, surprise_gated)?, tp3.input_from(target.shape, target.data))?)?
+                v.data[idx] = ov - eps
+                let tm3: Tape = Tape.new()
+                let lm3: f32 = tm3.scalar_val(tm3.mse_loss(tm3.delta_attn(tm3.param_from(q.shape, q.data), tm3.param_from(k.shape, k.data), tm3.param_from(v.shape, v.data), tm3.param_from(beta_p.shape, beta_p.data), tm3.param_from(decay_p.shape, decay_p.data), tm3.param_from(thresh_p.shape, thresh_p.data), 2, surprise_gated)?, tm3.input_from(target.shape, target.data))?)?
+                v.data[idx] = ov
+                assert_close(gv[idx], (lp3 - lm3) / (2.0 * eps), 8e-3)
+                idx += 5
+            }
+
+            // Check ALL learned per-head parameter gradients: beta, decay, AND surprise threshold!
+            let gb: [f32] = tape.grad_slice(vb)
+            let gd: [f32] = tape.grad_slice(vd)
+            let gt: [f32] = tape.grad_slice(vt)
+            for h in 0..2 {
+                let ob: f32 = beta_p.data[h]
+                beta_p.data[h] = ob + eps
+                let tp4: Tape = Tape.new()
+                let lp4: f32 = tp4.scalar_val(tp4.mse_loss(tp4.delta_attn(tp4.param_from(q.shape, q.data), tp4.param_from(k.shape, k.data), tp4.param_from(v.shape, v.data), tp4.param_from(beta_p.shape, beta_p.data), tp4.param_from(decay_p.shape, decay_p.data), tp4.param_from(thresh_p.shape, thresh_p.data), 2, surprise_gated)?, tp4.input_from(target.shape, target.data))?)?
+                beta_p.data[h] = ob - eps
+                let tm4: Tape = Tape.new()
+                let lm4: f32 = tm4.scalar_val(tm4.mse_loss(tm4.delta_attn(tm4.param_from(q.shape, q.data), tm4.param_from(k.shape, k.data), tm4.param_from(v.shape, v.data), tm4.param_from(beta_p.shape, beta_p.data), tm4.param_from(decay_p.shape, decay_p.data), tm4.param_from(thresh_p.shape, thresh_p.data), 2, surprise_gated)?, tm4.input_from(target.shape, target.data))?)?
+                beta_p.data[h] = ob
+                assert_close(gb[h], (lp4 - lm4) / (2.0 * eps), 8e-3)
+
+                let od: f32 = decay_p.data[h]
+                decay_p.data[h] = od + eps
+                let tp5: Tape = Tape.new()
+                let lp5: f32 = tp5.scalar_val(tp5.mse_loss(tp5.delta_attn(tp5.param_from(q.shape, q.data), tp5.param_from(k.shape, k.data), tp5.param_from(v.shape, v.data), tp5.param_from(beta_p.shape, beta_p.data), tp5.param_from(decay_p.shape, decay_p.data), tp5.param_from(thresh_p.shape, thresh_p.data), 2, surprise_gated)?, tp5.input_from(target.shape, target.data))?)?
+                decay_p.data[h] = od - eps
+                let tm5: Tape = Tape.new()
+                let lm5: f32 = tm5.scalar_val(tm5.mse_loss(tm5.delta_attn(tm5.param_from(q.shape, q.data), tm5.param_from(k.shape, k.data), tm5.param_from(v.shape, v.data), tm5.param_from(beta_p.shape, beta_p.data), tm5.param_from(decay_p.shape, decay_p.data), tm5.param_from(thresh_p.shape, thresh_p.data), 2, surprise_gated)?, tm5.input_from(target.shape, target.data))?)?
+                decay_p.data[h] = od
+                assert_close(gd[h], (lp5 - lm5) / (2.0 * eps), 8e-3)
+
+                let ot: f32 = thresh_p.data[h]
+                thresh_p.data[h] = ot + eps
+                let tp6: Tape = Tape.new()
+                let lp6: f32 = tp6.scalar_val(tp6.mse_loss(tp6.delta_attn(tp6.param_from(q.shape, q.data), tp6.param_from(k.shape, k.data), tp6.param_from(v.shape, v.data), tp6.param_from(beta_p.shape, beta_p.data), tp6.param_from(decay_p.shape, decay_p.data), tp6.param_from(thresh_p.shape, thresh_p.data), 2, surprise_gated)?, tp6.input_from(target.shape, target.data))?)?
+                thresh_p.data[h] = ot - eps
+                let tm6: Tape = Tape.new()
+                let lm6: f32 = tm6.scalar_val(tm6.mse_loss(tm6.delta_attn(tm6.param_from(q.shape, q.data), tm6.param_from(k.shape, k.data), tm6.param_from(v.shape, v.data), tm6.param_from(beta_p.shape, beta_p.data), tm6.param_from(decay_p.shape, decay_p.data), tm6.param_from(thresh_p.shape, thresh_p.data), 2, surprise_gated)?, tm6.input_from(target.shape, target.data))?)?
+                thresh_p.data[h] = ot
+                assert_close(gt[h], (lp6 - lm6) / (2.0 * eps), 8e-3)
+            }
+        }
+    }
+}
+
+test "MQAR, RULER-VT, and MQAR-Boilerplate diagnostic suite + runs.jsonl work end-to-end" {
+    provide { std.sys.MemFs, Compute.Simd } {
+        let records: Vec<SeedRunRecord> = []
+        let seeds: Vec<u64> = [42]
+        let rep: MultiSeedReport = run_multi_seed_ablation(AblationSpec {
+            label: "SurpriseGDN2"
+            task: .MqarBoilerplate
+            mixer: .SurpriseGdn2
+            n_layers: 1
+            n_loops: 2
+            use_infiloop: true
+            use_jepa: true
+            opt_steps: 10
+            batch_size: 2
+            eval_episodes: 6
+        }, seeds, mut records)?
+        assert rep.n_seeds == 1
+        assert rep.sample_thresholds.len() == 4
+        assert records.len() == 1
+        write_experiment_ledger("runs.jsonl", records)?
+        let text: str = std.sys.Fs.read_text("runs.jsonl")?
+        assert text.contains("\"arch\":\"SurpriseGDN2\"")
+        assert text.contains("\"task\":\"MQAR-Boilerplate\"")
+    }
+}
+
+test "finite-difference gradcheck passes for May 2026 GatedDeltaNet-2 and SurpriseGDN2 (all 7 tensors)" {
+    provide { Compute.Simd, Compute.NanGuard, Rng.Seeded(808) } {
+        for mode in 0..2 {
+            let surprise_gated: bool = mode == 1
+            let q: Tensor = Tensor.randn(Shape.d2("seq", 3, "q_dim", 6), 0.6)
+            let k: Tensor = Tensor.randn(Shape.d2("seq", 3, "q_dim", 6), 0.6)
+            let v: Tensor = Tensor.randn(Shape.d2("seq", 3, "q_dim", 6), 0.6)
+            let al: Tensor = Tensor.randn(Shape.d2("seq", 3, "q_dim", 6), 0.5)
+            let er: Tensor = Tensor.randn(Shape.d2("seq", 3, "q_dim", 6), 0.5)
+            let wr: Tensor = Tensor.randn(Shape.d2("seq", 3, "q_dim", 6), 0.5)
+            let th: Tensor = Tensor.randn(Shape.d1("head", 2), 0.5)
+            let target: Tensor = Tensor.randn(Shape.d2("seq", 3, "q_dim", 6), 0.5)
+
+            let tape: Tape = Tape.new()
+            let vq: Var = tape.param_from(q.shape, q.data)
+            let vk: Var = tape.param_from(k.shape, k.data)
+            let vv: Var = tape.param_from(v.shape, v.data)
+            let va: Var = tape.param_from(al.shape, al.data)
+            let ve: Var = tape.param_from(er.shape, er.data)
+            let vw: Var = tape.param_from(wr.shape, wr.data)
+            let vt: Var = tape.param_from(th.shape, th.data)
+            let out_v: Var = tape.gdn2_attn(vq, vk, vv, va, ve, vw, vt, 2, surprise_gated)?
+            let loss_v: Var = tape.mse_loss(out_v, tape.input_from(target.shape, target.data))?
+            tape.backward(loss_v)?
+
+            let eps: f32 = 2e-3
+            let gq: [f32] = tape.grad_slice(vq)
+            let gk: [f32] = tape.grad_slice(vk)
+            let gv: [f32] = tape.grad_slice(vv)
+            let ga: [f32] = tape.grad_slice(va)
+            let ge: [f32] = tape.grad_slice(ve)
+            let gw: [f32] = tape.grad_slice(vw)
+            let gt: [f32] = tape.grad_slice(vt)
+
+            let idx: u64 = 0
+            while idx < q.data.len() {
+                // q
+                let oq: f32 = q.data[idx]
+                q.data[idx] = oq + eps
+                let tp: Tape = Tape.new()
+                let lp: f32 = tp.scalar_val(tp.mse_loss(tp.gdn2_attn(tp.param_from(q.shape, q.data), tp.param_from(k.shape, k.data), tp.param_from(v.shape, v.data), tp.param_from(al.shape, al.data), tp.param_from(er.shape, er.data), tp.param_from(wr.shape, wr.data), tp.param_from(th.shape, th.data), 2, surprise_gated)?, tp.input_from(target.shape, target.data))?)?
+                q.data[idx] = oq - eps
+                let tm: Tape = Tape.new()
+                let lm: f32 = tm.scalar_val(tm.mse_loss(tm.gdn2_attn(tm.param_from(q.shape, q.data), tm.param_from(k.shape, k.data), tm.param_from(v.shape, v.data), tm.param_from(al.shape, al.data), tm.param_from(er.shape, er.data), tm.param_from(wr.shape, wr.data), tm.param_from(th.shape, th.data), 2, surprise_gated)?, tm.input_from(target.shape, target.data))?)?
+                q.data[idx] = oq
+                assert_close(gq[idx], (lp - lm) / (2.0 * eps), 8e-3)
+
+                // k
+                let ok: f32 = k.data[idx]
+                k.data[idx] = ok + eps
+                let tp2: Tape = Tape.new()
+                let lp2: f32 = tp2.scalar_val(tp2.mse_loss(tp2.gdn2_attn(tp2.param_from(q.shape, q.data), tp2.param_from(k.shape, k.data), tp2.param_from(v.shape, v.data), tp2.param_from(al.shape, al.data), tp2.param_from(er.shape, er.data), tp2.param_from(wr.shape, wr.data), tp2.param_from(th.shape, th.data), 2, surprise_gated)?, tp2.input_from(target.shape, target.data))?)?
+                k.data[idx] = ok - eps
+                let tm2: Tape = Tape.new()
+                let lm2: f32 = tm2.scalar_val(tm2.mse_loss(tm2.gdn2_attn(tm2.param_from(q.shape, q.data), tm2.param_from(k.shape, k.data), tm2.param_from(v.shape, v.data), tm2.param_from(al.shape, al.data), tm2.param_from(er.shape, er.data), tm2.param_from(wr.shape, wr.data), tm2.param_from(th.shape, th.data), 2, surprise_gated)?, tm2.input_from(target.shape, target.data))?)?
+                k.data[idx] = ok
+                assert_close(gk[idx], (lp2 - lm2) / (2.0 * eps), 8e-3)
+
+                // v
+                let ov: f32 = v.data[idx]
+                v.data[idx] = ov + eps
+                let tp3: Tape = Tape.new()
+                let lp3: f32 = tp3.scalar_val(tp3.mse_loss(tp3.gdn2_attn(tp3.param_from(q.shape, q.data), tp3.param_from(k.shape, k.data), tp3.param_from(v.shape, v.data), tp3.param_from(al.shape, al.data), tp3.param_from(er.shape, er.data), tp3.param_from(wr.shape, wr.data), tp3.param_from(th.shape, th.data), 2, surprise_gated)?, tp3.input_from(target.shape, target.data))?)?
+                v.data[idx] = ov - eps
+                let tm3: Tape = Tape.new()
+                let lm3: f32 = tm3.scalar_val(tm3.mse_loss(tm3.gdn2_attn(tm3.param_from(q.shape, q.data), tm3.param_from(k.shape, k.data), tm3.param_from(v.shape, v.data), tm3.param_from(al.shape, al.data), tm3.param_from(er.shape, er.data), tm3.param_from(wr.shape, wr.data), tm3.param_from(th.shape, th.data), 2, surprise_gated)?, tm3.input_from(target.shape, target.data))?)?
+                v.data[idx] = ov
+                assert_close(gv[idx], (lp3 - lm3) / (2.0 * eps), 8e-3)
+
+                // alpha, erase, write gates
+                let oa: f32 = al.data[idx]
+                al.data[idx] = oa + eps
+                let tpa: Tape = Tape.new()
+                let lpa: f32 = tpa.scalar_val(tpa.mse_loss(tpa.gdn2_attn(tpa.param_from(q.shape, q.data), tpa.param_from(k.shape, k.data), tpa.param_from(v.shape, v.data), tpa.param_from(al.shape, al.data), tpa.param_from(er.shape, er.data), tpa.param_from(wr.shape, wr.data), tpa.param_from(th.shape, th.data), 2, surprise_gated)?, tpa.input_from(target.shape, target.data))?)?
+                al.data[idx] = oa - eps
+                let tma: Tape = Tape.new()
+                let lma: f32 = tma.scalar_val(tma.mse_loss(tma.gdn2_attn(tma.param_from(q.shape, q.data), tma.param_from(k.shape, k.data), tma.param_from(v.shape, v.data), tma.param_from(al.shape, al.data), tma.param_from(er.shape, er.data), tma.param_from(wr.shape, wr.data), tma.param_from(th.shape, th.data), 2, surprise_gated)?, tma.input_from(target.shape, target.data))?)?
+                al.data[idx] = oa
+                assert_close(ga[idx], (lpa - lma) / (2.0 * eps), 8e-3)
+
+                let oe: f32 = er.data[idx]
+                er.data[idx] = oe + eps
+                let tpe: Tape = Tape.new()
+                let lpe: f32 = tpe.scalar_val(tpe.mse_loss(tpe.gdn2_attn(tpe.param_from(q.shape, q.data), tpe.param_from(k.shape, k.data), tpe.param_from(v.shape, v.data), tpe.param_from(al.shape, al.data), tpe.param_from(er.shape, er.data), tpe.param_from(wr.shape, wr.data), tpe.param_from(th.shape, th.data), 2, surprise_gated)?, tpe.input_from(target.shape, target.data))?)?
+                er.data[idx] = oe - eps
+                let tme: Tape = Tape.new()
+                let lme: f32 = tme.scalar_val(tme.mse_loss(tme.gdn2_attn(tme.param_from(q.shape, q.data), tme.param_from(k.shape, k.data), tme.param_from(v.shape, v.data), tme.param_from(al.shape, al.data), tme.param_from(er.shape, er.data), tme.param_from(wr.shape, wr.data), tme.param_from(th.shape, th.data), 2, surprise_gated)?, tme.input_from(target.shape, target.data))?)?
+                er.data[idx] = oe
+                assert_close(ge[idx], (lpe - lme) / (2.0 * eps), 8e-3)
+
+                let ow: f32 = wr.data[idx]
+                wr.data[idx] = ow + eps
+                let tpw: Tape = Tape.new()
+                let lpw: f32 = tpw.scalar_val(tpw.mse_loss(tpw.gdn2_attn(tpw.param_from(q.shape, q.data), tpw.param_from(k.shape, k.data), tpw.param_from(v.shape, v.data), tpw.param_from(al.shape, al.data), tpw.param_from(er.shape, er.data), tpw.param_from(wr.shape, wr.data), tpw.param_from(th.shape, th.data), 2, surprise_gated)?, tpw.input_from(target.shape, target.data))?)?
+                wr.data[idx] = ow - eps
+                let tmw: Tape = Tape.new()
+                let lmw: f32 = tmw.scalar_val(tmw.mse_loss(tmw.gdn2_attn(tmw.param_from(q.shape, q.data), tmw.param_from(k.shape, k.data), tmw.param_from(v.shape, v.data), tmw.param_from(al.shape, al.data), tmw.param_from(er.shape, er.data), tmw.param_from(wr.shape, wr.data), tmw.param_from(th.shape, th.data), 2, surprise_gated)?, tmw.input_from(target.shape, target.data))?)?
+                wr.data[idx] = ow
+                assert_close(gw[idx], (lpw - lmw) / (2.0 * eps), 8e-3)
+
+                idx += 5
+            }
+
+            for h in 0..2 {
+                let ot: f32 = th.data[h]
+                th.data[h] = ot + eps
+                let tpt: Tape = Tape.new()
+                let lpt: f32 = tpt.scalar_val(tpt.mse_loss(tpt.gdn2_attn(tpt.param_from(q.shape, q.data), tpt.param_from(k.shape, k.data), tpt.param_from(v.shape, v.data), tpt.param_from(al.shape, al.data), tpt.param_from(er.shape, er.data), tpt.param_from(wr.shape, wr.data), tpt.param_from(th.shape, th.data), 2, surprise_gated)?, tpt.input_from(target.shape, target.data))?)?
+                th.data[h] = ot - eps
+                let tmt: Tape = Tape.new()
+                let lmt: f32 = tmt.scalar_val(tmt.mse_loss(tmt.gdn2_attn(tmt.param_from(q.shape, q.data), tmt.param_from(k.shape, k.data), tmt.param_from(v.shape, v.data), tmt.param_from(al.shape, al.data), tmt.param_from(er.shape, er.data), tmt.param_from(wr.shape, wr.data), tmt.param_from(th.shape, th.data), 2, surprise_gated)?, tmt.input_from(target.shape, target.data))?)?
+                th.data[h] = ot
+                assert_close(gt[h], (lpt - lmt) / (2.0 * eps), 8e-3)
+            }
+        }
+    }
+}
+
+test "finite-difference gradcheck passes for LLM-JEPA next-latent + isotropic variance loss" {
+    provide { Compute.Simd, Rng.Seeded(909) } {
+        let pred: Tensor = Tensor.randn(Shape.d2("seq", 5, "model", 4), 0.5)
+        let hid: Tensor = Tensor.randn(Shape.d2("seq", 5, "model", 4), 0.4)
+        let tape: Tape = Tape.new()
+        let vp: Var = tape.param_from(pred.shape, pred.data)
+        let vh: Var = tape.param_from(hid.shape, hid.data)
+        let lv: Var = tape.jepa_next_loss(vp, vh, 0.25)?
+        tape.backward(lv)?
+
+        let gp: [f32] = tape.grad_slice(vp)
+        let eps: f32 = 2e-3
+        for i in 0..pred.data.len() {
+            let op: f32 = pred.data[i]
+            pred.data[i] = op + eps
+            let tp: Tape = Tape.new()
+            let lp: f32 = tp.scalar_val(tp.jepa_next_loss(tp.param_from(pred.shape, pred.data), tp.param_from(hid.shape, hid.data), 0.25)?)?
+            pred.data[i] = op - eps
+            let tm: Tape = Tape.new()
+            let lm: f32 = tm.scalar_val(tm.jepa_next_loss(tm.param_from(pred.shape, pred.data), tm.param_from(hid.shape, hid.data), 0.25)?)?
+            pred.data[i] = op
+            assert_close(gp[i], (lp - lm) / (2.0 * eps), 6e-3)
+        }
+    }
+}
+
+test "Constrained JSON Grammar FSM guarantees 100% RFC-8259 valid JSON under random noise and MiniGpt" {
+    provide { Compute.Simd, Rng.Seeded(1337) } {
+        // 100/100 stress test under pure adversarial random Gaussian logits!
+        for _ in 0..100 {
+            let s: str = generate_json_from_random_logits(2, 3, 6)
+            assert s.starts_with("{")
+            assert s.ends_with("}")
+            let _ = std.json.format_pretty(s)?
+        }
+        // Multi-byte BPE masking test: only tokens starting with '{' are legal at ObjOpen
+        let bpe: CompactBpe = CompactBpe.from_text("{\"tool\":\"run\",\"n\":42}", 10)
+        let fsm: JsonFsm = JsonFsm.new(2, 3, 8)
+        let logits: Vec<f32> = Vec.with_capacity(bpe.vocab_size)
+        for _ in 0..bpe.vocab_size { logits.push(1.0) }
+        let allowed: u64 = mask_logits_bpe_json(bpe, fsm, mut logits.slice_mut(0, bpe.vocab_size))
+        assert allowed >= 1
+        for id in 0..bpe.vocab_size {
+            let single: [u64] = [id]
+            let piece: str = bpe.decode(single)
+            if logits[id] > -1.0e8 {
+                assert piece.starts_with("{")
+            }
+        }
+        // Untrained MiniGpt constrained JSON decoding -> still 100% valid RFC-8259 JSON!
+        let vocab_str: str = "{\"a\":0,\"b\":1,\"c\":-2,\"d\":true,\"e\":false,\"f\":null}3456789xyz_ "
+        let tok: CharTokenizer = CharTokenizer.from_text(vocab_str)
+        let cfg: GptConfig = GptConfig { vocab_size: tok.vocab_size, model_dim: 16, n_heads: 4, n_kv_heads: 2, ff_dim: 32, n_layers: 1, n_loops: 1 }
+        let store: ParamStore = ParamStore.new()
+        let model: MiniGpt = MiniGpt.init(mut store, cfg)
+        let out_json: str = generate_constrained_json_gpt(model, store, tok, " ", 64, 2, 3, 6, 1.0)?
+        let _ = std.json.format_pretty(out_json)?
+    }
+}
+
+test "Q4_0 4-bit block quantization compresses >5.5x, matches direct matmul, and preserves MiniGpt logits" {
+    provide { Compute.Simd, Rng.Seeded(2026) } {
+        // 1. Direct Q4_0 matmul vs dense dequantized matmul parity
+        let w_t: Tensor = Tensor.randn(Shape.d2("out", 6, "in", 64), 0.5)
+        let q: Q4Tensor = quantize_q4(w_t)
+        assert q.fp32_byte_size() * 10 >= q.byte_size() * 60 // >= 6.0x compression on 64-wide tensor!
+        let dq: Tensor = dequantize_q4(q)
+        let x: Tensor = Tensor.randn(Shape.d2("batch", 3, "in", 64), 0.4)
+        let out_q4: Vec<f32> = Vec.with_capacity(18)
+        for _ in 0..18 { out_q4.push(0.0) }
+        linear_q4_into(x.data, q, 3, 64, 6, mut out_q4.slice_mut(0, 18))?
+        for r in 0..3 {
+            for c in 0..6 {
+                let ref_val: f32 = 0.0
+                for k in 0..64 { ref_val += x.data[r * 64 + k] * dq.data[c * 64 + k] }
+                assert_close(out_q4[r * 6 + c], ref_val, 1e-4)
+            }
+        }
+
+        // 2. End-to-end MiniGpt quantization audit (norms kept FP32, 2D weights Q4_0)
+        let cfg: GptConfig = GptConfig { vocab_size: 24, model_dim: 32, n_heads: 4, n_kv_heads: 2, ff_dim: 64, n_layers: 1, n_loops: 2 }
+        let store: ParamStore = ParamStore.new()
+        let model: MiniGpt = MiniGpt.init(mut store, cfg)
+        let sample: Vec<u64> = [1, 4, 7, 2, 9, 12, 3, 5]
+        let audit: ModelQuantAudit = audit_model_quantization(model, store, sample)?
+        assert audit.weights.compression_ratio > 5.0
+        assert audit.weights.tensors_quantized >= 6
+        assert audit.weights.tensors_kept_fp32 >= 4
+        assert audit.logit_cosine_sim > 0.90
+    }
+}

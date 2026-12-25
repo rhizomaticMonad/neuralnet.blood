@@ -1,0 +1,962 @@
+#!/usr/bin/env python3
+"""
+neuralnet.blood -> Google Colab Ultra (A100 / L4) 2026 Championship Scaling Harness
+===================================================================================
+
+Exact PyTorch/CUDA mirror of the 6 architectures verified in `neuralnet.blood`:
+  1. causal_gqa                   : Pre-Norm SwiGLU + QK-Norm + RoPE + Causal GQA
+  2. causal_gqa_jepa              : Causal GQA + LLM-JEPA / LeWM next-latent loss
+  3. gdn2                         : May 2026 Gated DeltaNet-2 (arXiv:2605.22791)
+  4. surprise_gdn2                : Our decoupled SurpriseGDN2 (surprise-crystallized decay)
+  5. gdn2_infiloop_jepa           : Matched control (GDN2 + Oct 2026 InfiLoop + LLM-JEPA)
+  6. surprise_gdn2_infiloop_jepa  : Full 2026 stack (SurpriseGDN2 + InfiLoop + LLM-JEPA)
+
+Across 3 held-out diagnostic tasks (zero memorization):
+  - mqar_noise       : Multi-Query Associative Recall + random distractor haystack
+  - ruler_vt         : Dynamic Variable Tracking with surgical overwrites + distractors
+  - mqar_boilerplate : Multi-Query Associative Recall + long repetitive boilerplate haystack
+
+Preemption-proof by design:
+  - WSD (Warmup-Stable-Decay) learning rate schedule
+  - Atomic .safetensors checkpoints + JSON resume state (Google Drive safe)
+  - Private local JSONL experiment ledger (zero WandB / zero paid SaaS)
+  - Automatic Q4_0 post-training quantization drift audit + PNG summary plots
+
+Usage on Google Colab A100:
+  python3 colab/scale_a100.py --scale nano --out-dir /content/drive/MyDrive/neuralnet_runs
+  python3 colab/scale_a100.py --scale small --seeds 101 202 303 --out-dir /content/drive/MyDrive/neuralnet_runs
+  python3 colab/scale_a100.py --scale medium --tasks mqar_boilerplate ruler_vt --resume --out-dir /content/drive/MyDrive/neuralnet_runs
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+try:
+    from safetensors.torch import load_file as load_safetensors
+    from safetensors.torch import save_file as save_safetensors
+
+    HAS_SAFETENSORS = True
+except ImportError:
+    HAS_SAFETENSORS = False
+
+
+# =============================================================================
+# 1. Scaling Presets & Configuration
+# =============================================================================
+
+
+@dataclass
+class ScalePreset:
+    name: str
+    vocab_size: int
+    n_keys: int
+    n_vals: int
+    n_bindings: int
+    haystack_noise: int
+    haystack_boilerplate: int
+    model_dim: int
+    n_heads: int
+    n_kv_heads: int
+    ff_dim: int
+    base_layers: int
+    batch_size: int
+    steps: int
+    eval_batches: int
+    lr: float
+
+
+PRESETS: Dict[str, ScalePreset] = {
+    # ~15K-30K params: 1-2 minute sanity check mirroring neuralnet.blood locally
+    "nano": ScalePreset(
+        name="nano",
+        vocab_size=32,
+        n_keys=8,
+        n_vals=8,
+        n_bindings=4,
+        haystack_noise=24,
+        haystack_boilerplate=48,
+        model_dim=32,
+        n_heads=4,
+        n_kv_heads=4,
+        ff_dim=64,
+        base_layers=2,
+        batch_size=32,
+        steps=500,
+        eval_batches=16,
+        lr=1.5e-2,
+    ),
+    # ~1.5M-3.0M params, 256-512 ctx: crisp A100 multi-seed scaling separation (~10-15 min)
+    "small": ScalePreset(
+        name="small",
+        vocab_size=128,
+        n_keys=32,
+        n_vals=32,
+        n_bindings=8,
+        haystack_noise=128,
+        haystack_boilerplate=384,
+        model_dim=192,
+        n_heads=6,
+        n_kv_heads=6,
+        ff_dim=512,
+        base_layers=4,
+        batch_size=32,
+        steps=1500,
+        eval_batches=24,
+        lr=4.0e-3,
+    ),
+    # ~12M-20M params, 1024-2048 ctx: publication-grade A100 long-context run (~45-90 min)
+    "medium": ScalePreset(
+        name="medium",
+        vocab_size=256,
+        n_keys=64,
+        n_vals=64,
+        n_bindings=12,
+        haystack_noise=512,
+        haystack_boilerplate=1536,
+        model_dim=384,
+        n_heads=8,
+        n_kv_heads=8,
+        ff_dim=1024,
+        base_layers=6,
+        batch_size=16,
+        steps=3000,
+        eval_batches=24,
+        lr=2.5e-3,
+    ),
+}
+
+
+@dataclass
+class ModelConfig:
+    vocab_size: int
+    model_dim: int
+    n_heads: int
+    n_kv_heads: int
+    ff_dim: int
+    n_layers: int
+    n_loops: int = 1
+    mixer: str = "causal_gqa"  # causal_gqa | gdn2 | surprise_gdn2
+    use_infiloop: bool = False
+    use_jepa: bool = False
+    rope_theta: float = 10000.0
+    rms_eps: float = 1e-6
+
+
+# =============================================================================
+# 2. Core 2026 Building Blocks (Exact Mirror of neuralnet.blood)
+# =============================================================================
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(dim))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        norm = x.float().pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
+        return (x.float() * norm).to(x.dtype) * self.weight
+
+
+def apply_rope(x: torch.Tensor, theta: float = 10000.0) -> torch.Tensor:
+    """Apply rotary position embeddings to [B, H, T, D]."""
+    _, _, t, d = x.shape
+    half = d // 2
+    freqs = 1.0 / (
+        theta ** (torch.arange(0, half, device=x.device, dtype=torch.float32) / half)
+    )
+    pos = torch.arange(t, device=x.device, dtype=torch.float32)
+    angles = torch.outer(pos, freqs)  # [T, D/2]
+    cos = angles.cos().unsqueeze(0).unsqueeze(0)
+    sin = angles.sin().unsqueeze(0).unsqueeze(0)
+    x_f = x.float()
+    x1, x2 = x_f[..., :half], x_f[..., half:]
+    out = torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
+    return out.to(x.dtype)
+
+
+class SwiGLU(nn.Module):
+    def __init__(self, dim: int, ff_dim: int):
+        super().__init__()
+        self.w_gate = nn.Linear(dim, ff_dim, bias=False)
+        self.w_up = nn.Linear(dim, ff_dim, bias=False)
+        self.w_down = nn.Linear(ff_dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+
+
+def gdn2_recurrence(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    alpha_raw: torch.Tensor,
+    erase_raw: torch.Tensor,
+    write_raw: torch.Tensor,
+    thresh_param: Optional[torch.Tensor],
+    use_surprise: bool,
+) -> torch.Tensor:
+    """
+    May 2026 Gated DeltaNet-2 (arXiv:2605.22791) & our decoupled SurpriseGDN2.
+
+    Shapes:
+      q, k, v, alpha_raw, erase_raw, write_raw: [B, H, T, D]
+      thresh_param: [H] (only used when use_surprise=True)
+
+    Recurrence per step t:
+      a_raw  = sigmoid(alpha_raw_t)               # base channel-wise retention
+      b_t    = 2 * sigmoid(erase_raw_t)           # channel-wise erase (allows sign flip!)
+      w_t    = sigmoid(write_raw_t)               # channel-wise write
+      k_hat  = k_t / (||k_t||_2 + eps)
+      if use_surprise:
+        pred     = S_{t-1}^T @ k_hat              # predictive coding readout
+        surprise = ||v_t - pred||^2 / D
+        g_t      = sigmoid(6 * (surprise - sigmoid(thresh_h)))
+        a_eff    = 1 - g_t * (1 - a_raw)          # crystallize when boring; forget only when surprised!
+      else:
+        a_eff    = a_raw
+      S_dec  = S_{t-1} * a_eff[:, :, None, :]     # column-wise (value-channel) decay
+      old_v  = (S_dec * k_hat[:, :, :, None]).sum(dim=-2)  # S_dec^T @ k_hat
+      delta  = w_t * v_t - b_t * old_v            # decoupled erase & write!
+      S_t    = S_dec + k_hat[:, :, :, None] * delta[:, :, None, :]
+      y_t    = (S_t * q_t[:, :, :, None]).sum(dim=-2)      # S_t^T @ q_t
+    """
+    bsz, n_heads, seq_len, d = q.shape
+    dtype = q.dtype
+    qf = q.float()
+    kf = F.normalize(k.float(), p=2, dim=-1, eps=1e-6)
+    vf = v.float()
+    af = torch.sigmoid(alpha_raw.float())
+    bf = 2.0 * torch.sigmoid(erase_raw.float())
+    wf = torch.sigmoid(write_raw.float())
+
+    if use_surprise:
+        assert thresh_param is not None
+        tau = torch.sigmoid(thresh_param.float()).view(1, n_heads, 1)  # [1, H, 1]
+    else:
+        tau = None
+
+    state = torch.zeros(bsz, n_heads, d, d, device=q.device, dtype=torch.float32)
+    outputs: List[torch.Tensor] = []
+
+    for t in range(seq_len):
+        kt = kf[:, :, t, :]  # [B, H, D]
+        vt = vf[:, :, t, :]  # [B, H, D]
+        qt = qf[:, :, t, :]  # [B, H, D]
+        at = af[:, :, t, :]  # [B, H, D]
+        bt = bf[:, :, t, :]  # [B, H, D]
+        wt = wf[:, :, t, :]  # [B, H, D]
+
+        if use_surprise and tau is not None:
+            pred = torch.einsum("bhkd,bhk->bhd", state, kt)
+            surprise = (vt - pred).pow(2).mean(dim=-1, keepdim=True)  # [B, H, 1]
+            g_t = torch.sigmoid(6.0 * (surprise - tau))  # [B, H, 1]
+            a_eff = 1.0 - g_t * (1.0 - at)  # [B, H, D]
+        else:
+            a_eff = at
+
+        s_dec = state * a_eff.unsqueeze(-2)  # [B, H, D_k, D_v]
+        old_v = torch.einsum("bhkd,bhk->bhd", s_dec, kt)  # [B, H, D_v]
+        delta = wt * vt - bt * old_v  # [B, H, D_v]
+        state = s_dec + torch.einsum("bhk,bhd->bhkd", kt, delta)
+        yt = torch.einsum("bhkd,bhk->bhd", state, qt)
+        outputs.append(yt)
+
+    return torch.stack(outputs, dim=2).to(dtype)
+
+
+class TransformerBlock(nn.Module):
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.n_heads = cfg.n_heads
+        self.head_dim = cfg.model_dim // cfg.n_heads
+        self.is_linear = cfg.mixer in ("gdn2", "surprise_gdn2")
+        self.n_kv_heads = cfg.n_heads if self.is_linear else cfg.n_kv_heads
+        kv_dim = self.n_kv_heads * self.head_dim
+
+        self.attn_norm = RMSNorm(cfg.model_dim, cfg.rms_eps)
+        self.wq = nn.Linear(cfg.model_dim, cfg.model_dim, bias=False)
+        self.wk = nn.Linear(cfg.model_dim, kv_dim, bias=False)
+        self.wv = nn.Linear(cfg.model_dim, kv_dim, bias=False)
+        self.wo = nn.Linear(cfg.model_dim, cfg.model_dim, bias=False)
+        self.q_norm = RMSNorm(self.head_dim, cfg.rms_eps)
+        self.k_norm = RMSNorm(self.head_dim, cfg.rms_eps)
+
+        if self.is_linear:
+            self.w_alpha = nn.Linear(cfg.model_dim, cfg.model_dim, bias=True)
+            nn.init.constant_(self.w_alpha.bias, 2.0)  # High retention init (~0.88)
+            self.w_erase = nn.Linear(cfg.model_dim, cfg.model_dim, bias=True)
+            self.w_write = nn.Linear(cfg.model_dim, cfg.model_dim, bias=True)
+        if cfg.mixer == "surprise_gdn2":
+            init_th = torch.linspace(-1.2, 0.8, cfg.n_heads)
+            self.delta_thresh = nn.Parameter(init_th)
+        else:
+            self.delta_thresh = None
+
+        self.ffn_norm = RMSNorm(cfg.model_dim, cfg.rms_eps)
+        self.ffn = SwiGLU(cfg.model_dim, cfg.ff_dim)
+
+    def forward(self, x: torch.Tensor, residual_scale: float = 1.0) -> torch.Tensor:
+        bsz, seq_len, dim = x.shape
+        h = self.attn_norm(x)
+        q = self.wq(h).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+        k = self.wk(h).view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        v = self.wv(h).view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+
+        q = self.q_norm(q)
+        k = self.k_norm(k)
+
+        if self.cfg.mixer == "causal_gqa":
+            q = apply_rope(q, self.cfg.rope_theta)
+            k = apply_rope(k, self.cfg.rope_theta)
+            if self.n_kv_heads != self.n_heads:
+                rep = self.n_heads // self.n_kv_heads
+                k = k.repeat_interleave(rep, dim=1)
+                v = v.repeat_interleave(rep, dim=1)
+            attn_out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        else:
+            a_raw = (
+                self.w_alpha(h)
+                .view(bsz, seq_len, self.n_heads, self.head_dim)
+                .transpose(1, 2)
+            )
+            e_raw = (
+                self.w_erase(h)
+                .view(bsz, seq_len, self.n_heads, self.head_dim)
+                .transpose(1, 2)
+            )
+            w_raw = (
+                self.w_write(h)
+                .view(bsz, seq_len, self.n_heads, self.head_dim)
+                .transpose(1, 2)
+            )
+            attn_out = gdn2_recurrence(
+                q,
+                k,
+                v,
+                a_raw,
+                e_raw,
+                w_raw,
+                self.delta_thresh,
+                use_surprise=(self.cfg.mixer == "surprise_gdn2"),
+            )
+
+        attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, dim)
+        x = x + residual_scale * self.wo(attn_out)
+        x = x + residual_scale * self.ffn(self.ffn_norm(x))
+        return x
+
+
+class FrontierModel(nn.Module):
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.model_dim)
+        self.blocks = nn.ModuleList([TransformerBlock(cfg) for _ in range(cfg.n_layers)])
+        self.out_norm = RMSNorm(cfg.model_dim, cfg.rms_eps)
+        self.lm_head = nn.Linear(cfg.model_dim, cfg.vocab_size, bias=False)
+
+        # Oct 2026 InfiLoop streaming attention residual (arXiv:2610.11570)
+        if cfg.use_infiloop:
+            self.loop_scorer = nn.Linear(cfg.model_dim, 1, bias=False)
+            self.loop_beta = nn.Parameter(torch.tensor(0.5))
+        else:
+            self.loop_scorer = None
+            self.loop_beta = None
+
+        # LLM-JEPA / LeWorldModel next-latent predictor (arXiv:2509.14252, 2603.19312)
+        if cfg.use_jepa:
+            self.jepa_pred = nn.Linear(cfg.model_dim, cfg.model_dim, bias=False)
+        else:
+            self.jepa_pred = None
+
+    def forward_hidden(self, tokens: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        x = self.tok_emb(tokens)
+        total_depth = max(1, self.cfg.n_layers * self.cfg.n_loops)
+        res_scale = 1.0 / math.sqrt(float(total_depth))
+
+        if self.cfg.use_infiloop and self.loop_scorer is not None:
+            beta = torch.sigmoid(self.loop_beta)
+            h_prev = x
+            denom = torch.ones_like(x[..., :1])
+            for _ in range(self.cfg.n_loops):
+                z = h_prev
+                for blk in self.blocks:
+                    z = blk(z, residual_scale=res_scale)
+                score = self.loop_scorer(z).clamp(-6.0, 6.0)
+                e_t = torch.exp(score)
+                denom_new = beta * denom + e_t
+                gamma_t = e_t / (denom_new + 1e-6)
+                h_prev = h_prev + gamma_t * (z - h_prev)
+                denom = denom_new
+            h = self.out_norm(h_prev)
+        else:
+            h = x
+            for _ in range(self.cfg.n_loops):
+                for blk in self.blocks:
+                    h = blk(h, residual_scale=res_scale)
+            h = self.out_norm(h)
+
+        logits = self.lm_head(h)
+        return logits, h
+
+    def jepa_loss(self, hidden: torch.Tensor) -> Optional[torch.Tensor]:
+        if self.jepa_pred is None or hidden.shape[1] < 2:
+            return None
+        pred = self.jepa_pred(hidden[:, :-1, :]).float()
+        target = hidden[:, 1:, :].detach().float()
+        mse = F.mse_loss(pred, target)
+        # Anti-collapse isotropic std floor (LeWorldModel / VICReg style)
+        std = pred.var(dim=1, unbiased=False).add(1e-4).sqrt()
+        var_pen = F.relu(0.5 - std).pow(2).mean()
+        return mse + 0.25 * var_pen
+
+    def learned_thresholds(self) -> List[float]:
+        for blk in reversed(self.blocks):
+            if blk.delta_thresh is not None:
+                return [round(float(v), 3) for v in torch.sigmoid(blk.delta_thresh).detach().cpu().tolist()]
+        return []
+
+
+# =============================================================================
+# 3. Diagnostic Task Generators (Strictly Held-Out, Zero Memorization)
+# =============================================================================
+
+
+def sample_batch(
+    task: str,
+    preset: ScalePreset,
+    batch_size: int,
+    rng: torch.Generator,
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Token layout:
+      [0 .. n_keys-1]                  : keys
+      [n_keys .. n_keys+n_vals-1]      : values
+      [n_keys+n_vals .. vocab_size-3]  : distractor / boilerplate pool
+      vocab_size - 2                   : TOK_BIND ('=')
+      vocab_size - 1                   : TOK_QUERY ('?')
+    """
+    nk = preset.n_keys
+    nv = preset.n_vals
+    nb = preset.n_bindings
+    tok_bind = preset.vocab_size - 2
+    tok_query = preset.vocab_size - 1
+    noise_lo = nk + nv
+    noise_hi = tok_bind
+    assert noise_hi - noise_lo >= 4, "Need at least 4 distractor tokens"
+
+    seqs: List[List[int]] = []
+    masks: List[List[float]] = []
+
+    for _ in range(batch_size):
+        keys = torch.randperm(nk, generator=rng)[:nb].tolist()
+        vals = (nk + torch.randint(0, nv, (nb,), generator=rng)).tolist()
+        seq: List[int] = []
+        flag: List[float] = []
+
+        # Write phase
+        for k, v in zip(keys, vals):
+            seq.extend([k, tok_bind, v])
+            flag.extend([0.0, 0.0, 0.0])
+
+        if task == "mqar_noise":
+            hay = torch.randint(noise_lo, noise_hi, (preset.haystack_noise,), generator=rng).tolist()
+            seq.extend(hay)
+            flag.extend([0.0] * len(hay))
+            q_ord = torch.randperm(nb, generator=rng).tolist()
+            for qi in q_ord:
+                seq.extend([tok_query, keys[qi], vals[qi]])
+                flag.extend([0.0, 0.0, 1.0])
+
+        elif task == "mqar_boilerplate":
+            # Repetitive predictable 4-token boilerplate cycle (random phase offset per episode)
+            phase = int(torch.randint(0, 4, (1,), generator=rng).item())
+            hay = [noise_lo + ((step + phase) % 4) for step in range(preset.haystack_boilerplate)]
+            seq.extend(hay)
+            flag.extend([0.0] * len(hay))
+            q_ord = torch.randperm(nb, generator=rng).tolist()
+            for qi in q_ord:
+                seq.extend([tok_query, keys[qi], vals[qi]])
+                flag.extend([0.0, 0.0, 1.0])
+
+        elif task == "ruler_vt":
+            half = max(4, preset.haystack_noise // 2)
+            hay1 = torch.randint(noise_lo, noise_hi, (half,), generator=rng).tolist()
+            seq.extend(hay1)
+            flag.extend([0.0] * len(hay1))
+
+            # Surgically overwrite 2 variables (or 1 if nb < 3) to strictly new values
+            n_mut = 2 if nb >= 4 else 1
+            mut_indices = torch.randperm(nb, generator=rng)[:n_mut].tolist()
+            for mi in mut_indices:
+                old_v = vals[mi]
+                delta = int(torch.randint(1, nv, (1,), generator=rng).item())
+                new_v = nk + ((old_v - nk + delta) % nv)
+                vals[mi] = new_v
+                seq.extend([keys[mi], tok_bind, new_v])
+                flag.extend([0.0, 0.0, 0.0])
+
+            hay2 = torch.randint(noise_lo, noise_hi, (half,), generator=rng).tolist()
+            seq.extend(hay2)
+            flag.extend([0.0] * len(hay2))
+
+            # Query BOTH overwritten variables and unchanged variables in shuffled order
+            q_ord = torch.randperm(nb, generator=rng).tolist()
+            for qi in q_ord:
+                seq.extend([tok_query, keys[qi], vals[qi]])
+                flag.extend([0.0, 0.0, 1.0])
+        else:
+            raise ValueError(f"Unknown task: {task}")
+
+        seqs.append(seq)
+        masks.append(flag)
+
+    seq_t = torch.tensor(seqs, dtype=torch.long, device=device)
+    flag_t = torch.tensor(masks, dtype=torch.float32, device=device)
+    inp = seq_t[:, :-1]
+    tgt = seq_t[:, 1:]
+    mask = flag_t[:, 1:]
+    return inp, tgt, mask
+
+
+# =============================================================================
+# 4. WSD Schedule, Q4_0 Quantization Audit, & Atomic Checkpointing
+# =============================================================================
+
+
+def wsd_lr(step: int, total_steps: int, base_lr: float, min_lr_ratio: float = 0.08) -> float:
+    warmup = max(20, int(0.06 * total_steps))
+    decay = max(40, int(0.18 * total_steps))
+    stable_end = max(warmup, total_steps - decay)
+    min_lr = base_lr * min_lr_ratio
+    if step <= warmup:
+        return base_lr * (step / warmup)
+    if step <= stable_end:
+        return base_lr
+    prog = min(1.0, (step - stable_end) / max(1, decay))
+    return min_lr + 0.5 * (base_lr - min_lr) * (1.0 + math.cos(math.pi * prog))
+
+
+@torch.no_grad()
+def simulate_q4_0_tensor(w: torch.Tensor, block_size: int = 32) -> torch.Tensor:
+    """Symmetric block-32 4-bit quantization (exact mirror of neuralnet.blood/quant.blood)."""
+    orig_shape = w.shape
+    flat = w.float().reshape(-1)
+    pad = (block_size - (flat.numel() % block_size)) % block_size
+    if pad > 0:
+        flat = F.pad(flat, (0, pad))
+    blocks = flat.view(-1, block_size)
+    scales = blocks.abs().amax(dim=-1, keepdim=True) / 7.0
+    inv_scales = torch.where(scales > 1e-12, 1.0 / scales, torch.zeros_like(scales))
+    q = torch.clamp(torch.round(blocks * inv_scales), -7.0, 7.0)
+    deq = (q * scales).reshape(-1)[: w.numel()].view(orig_shape)
+    return deq.to(w.dtype)
+
+
+@torch.no_grad()
+def evaluate_model(
+    model: FrontierModel,
+    task: str,
+    preset: ScalePreset,
+    seed: int,
+    device: torch.device,
+    use_bf16: bool,
+) -> float:
+    model.eval()
+    eval_rng = torch.Generator().manual_seed(seed + 99991)
+    correct = 0
+    total = 0
+    for _ in range(preset.eval_batches):
+        inp, tgt, mask = sample_batch(task, preset, preset.batch_size, eval_rng, device)
+        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+            logits, _ = model.forward_hidden(inp)
+        preds = logits.argmax(dim=-1)
+        active = mask > 0.5
+        correct += int(((preds == tgt) & active).sum().item())
+        total += int(active.sum().item())
+    model.train()
+    return correct / max(1, total)
+
+
+@torch.no_grad()
+def evaluate_q4_drift(
+    model: FrontierModel,
+    task: str,
+    preset: ScalePreset,
+    seed: int,
+    device: torch.device,
+    use_bf16: bool,
+) -> Tuple[float, float]:
+    """Quantize all 2D weight matrices to Q4_0, evaluate held-out accuracy, and restore weights."""
+    saved: Dict[str, torch.Tensor] = {}
+    fp32_bytes = 0
+    q4_bytes = 0
+    for name, p in model.named_parameters():
+        fp32_bytes += p.numel() * 4
+        if p.ndim == 2 and p.numel() >= 64:
+            saved[name] = p.data.clone()
+            p.data.copy_(simulate_q4_0_tensor(p.data))
+            n_blocks = (p.numel() + 31) // 32
+            q4_bytes += n_blocks * 20  # 4B scale + 16B nibbles
+        else:
+            q4_bytes += p.numel() * 4
+    q4_acc = evaluate_model(model, task, preset, seed, device, use_bf16)
+    for name, orig in saved.items():
+        dict(model.named_parameters())[name].data.copy_(orig)
+    comp_ratio = fp32_bytes / max(1, q4_bytes)
+    return q4_acc, comp_ratio
+
+
+def atomic_save_checkpoint(
+    ckpt_dir: Path,
+    model: FrontierModel,
+    opt: torch.optim.Optimizer,
+    step: int,
+    history: List[Dict[str, float]],
+) -> None:
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    if HAS_SAFETENSORS:
+        w_tmp = ckpt_dir / "model.safetensors.tmp"
+        w_dst = ckpt_dir / "model.safetensors"
+        save_safetensors({k: v.detach().cpu().contiguous() for k, v in model.state_dict().items()}, str(w_tmp))
+        os.replace(w_tmp, w_dst)
+    state_tmp = ckpt_dir / "train_state.pt.tmp"
+    state_dst = ckpt_dir / "train_state.pt"
+    torch.save(
+        {
+            "step": step,
+            "model": None if HAS_SAFETENSORS else model.state_dict(),
+            "opt": opt.state_dict(),
+            "history": history,
+        },
+        state_tmp,
+    )
+    os.replace(state_tmp, state_dst)
+
+
+def try_resume_checkpoint(
+    ckpt_dir: Path,
+    model: FrontierModel,
+    opt: torch.optim.Optimizer,
+    device: torch.device,
+) -> Tuple[int, List[Dict[str, float]]]:
+    state_path = ckpt_dir / "train_state.pt"
+    if not state_path.exists():
+        return 0, []
+    blob = torch.load(state_path, map_location=device, weights_only=False)
+    w_path = ckpt_dir / "model.safetensors"
+    if HAS_SAFETENSORS and w_path.exists():
+        model.load_state_dict(load_safetensors(str(w_path), device=str(device)))
+    elif blob.get("model") is not None:
+        model.load_state_dict(blob["model"])
+    opt.load_state_dict(blob["opt"])
+    return int(blob["step"]), list(blob.get("history", []))
+
+
+# =============================================================================
+# 5. Championship Runner & Plotting
+# =============================================================================
+
+
+def build_arch_suite(preset: ScalePreset) -> List[Tuple[str, ModelConfig]]:
+    half_layers = max(1, preset.base_layers // 2)
+    return [
+        (
+            "causal_gqa",
+            ModelConfig(
+                vocab_size=preset.vocab_size,
+                model_dim=preset.model_dim,
+                n_heads=preset.n_heads,
+                n_kv_heads=preset.n_kv_heads,
+                ff_dim=preset.ff_dim,
+                n_layers=preset.base_layers,
+                n_loops=1,
+                mixer="causal_gqa",
+            ),
+        ),
+        (
+            "causal_gqa_jepa",
+            ModelConfig(
+                vocab_size=preset.vocab_size,
+                model_dim=preset.model_dim,
+                n_heads=preset.n_heads,
+                n_kv_heads=preset.n_kv_heads,
+                ff_dim=preset.ff_dim,
+                n_layers=preset.base_layers,
+                n_loops=1,
+                mixer="causal_gqa",
+                use_jepa=True,
+            ),
+        ),
+        (
+            "gdn2",
+            ModelConfig(
+                vocab_size=preset.vocab_size,
+                model_dim=preset.model_dim,
+                n_heads=preset.n_heads,
+                n_kv_heads=preset.n_heads,
+                ff_dim=preset.ff_dim,
+                n_layers=preset.base_layers,
+                n_loops=1,
+                mixer="gdn2",
+            ),
+        ),
+        (
+            "surprise_gdn2",
+            ModelConfig(
+                vocab_size=preset.vocab_size,
+                model_dim=preset.model_dim,
+                n_heads=preset.n_heads,
+                n_kv_heads=preset.n_heads,
+                ff_dim=preset.ff_dim,
+                n_layers=preset.base_layers,
+                n_loops=1,
+                mixer="surprise_gdn2",
+            ),
+        ),
+        (
+            "gdn2_infiloop_jepa",
+            ModelConfig(
+                vocab_size=preset.vocab_size,
+                model_dim=preset.model_dim,
+                n_heads=preset.n_heads,
+                n_kv_heads=preset.n_heads,
+                ff_dim=preset.ff_dim,
+                n_layers=half_layers,
+                n_loops=2,
+                mixer="gdn2",
+                use_infiloop=True,
+                use_jepa=True,
+            ),
+        ),
+        (
+            "surprise_gdn2_infiloop_jepa",
+            ModelConfig(
+                vocab_size=preset.vocab_size,
+                model_dim=preset.model_dim,
+                n_heads=preset.n_heads,
+                n_kv_heads=preset.n_heads,
+                ff_dim=preset.ff_dim,
+                n_layers=half_layers,
+                n_loops=2,
+                mixer="surprise_gdn2",
+                use_infiloop=True,
+                use_jepa=True,
+            ),
+        ),
+    ]
+
+
+def train_one_run(
+    arch_name: str,
+    cfg: ModelConfig,
+    task: str,
+    preset: ScalePreset,
+    seed: int,
+    out_dir: Path,
+    device: torch.device,
+    use_bf16: bool,
+    resume: bool,
+    save_every: int,
+) -> Dict[str, object]:
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    model = FrontierModel(cfg).to(device)
+    n_params = sum(p.numel() for p in model.parameters())
+    opt = torch.optim.AdamW(model.parameters(), lr=preset.lr, weight_decay=0.01)
+
+    ckpt_dir = out_dir / "checkpoints" / preset.name / task / f"{arch_name}_seed{seed}"
+    start_step = 0
+    history: List[Dict[str, float]] = []
+    if resume:
+        start_step, history = try_resume_checkpoint(ckpt_dir, model, opt, device)
+        if start_step > 0:
+            print(f"    [resume] {arch_name} seed={seed} resumed at step {start_step}/{preset.steps}")
+
+    train_rng = torch.Generator().manual_seed(seed + start_step * 7919)
+    t0 = time.perf_counter()
+    last_loss = 0.0
+
+    for step in range(start_step + 1, preset.steps + 1):
+        lr_now = wsd_lr(step, preset.steps, preset.lr)
+        for pg in opt.param_groups:
+            pg["lr"] = lr_now
+
+        inp, tgt, mask = sample_batch(task, preset, preset.batch_size, train_rng, device)
+        opt.zero_grad(set_to_none=True)
+
+        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+            logits, hid = model.forward_hidden(inp)
+            ce_per_tok = F.cross_entropy(
+                logits.reshape(-1, cfg.vocab_size),
+                tgt.reshape(-1),
+                reduction="none",
+            ).view_as(mask)
+            ce_loss = (ce_per_tok * mask).sum() / mask.sum().clamp_min(1.0)
+            jl = model.jepa_loss(hid)
+            total_loss = ce_loss + 0.15 * jl if jl is not None else ce_loss
+
+        total_loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.5)
+        opt.step()
+        last_loss = float(ce_loss.item())
+
+        if step % max(50, preset.steps // 10) == 0 or step == preset.steps:
+            acc = evaluate_model(model, task, preset, seed, device, use_bf16)
+            history.append({"step": step, "loss": round(last_loss, 4), "eval_acc": round(acc, 4)})
+
+        if save_every > 0 and (step % save_every == 0 or step == preset.steps):
+            atomic_save_checkpoint(ckpt_dir, model, opt, step, history)
+
+    wall_s = time.perf_counter() - t0
+    final_acc = evaluate_model(model, task, preset, seed, device, use_bf16)
+    q4_acc, q4_ratio = evaluate_q4_drift(model, task, preset, seed, device, use_bf16)
+
+    rec: Dict[str, object] = {
+        "scale": preset.name,
+        "task": task,
+        "arch": arch_name,
+        "seed": seed,
+        "params": n_params,
+        "steps": preset.steps,
+        "eval_acc": round(final_acc, 4),
+        "q4_eval_acc": round(q4_acc, 4),
+        "q4_compression": round(q4_ratio, 2),
+        "final_loss": round(last_loss, 4),
+        "wall_s": round(wall_s, 2),
+        "learned_tau_h": model.learned_thresholds(),
+        "history": history,
+    }
+    return rec
+
+
+def maybe_plot_summary(records: List[Dict[str, object]], out_dir: Path, scale_name: str) -> None:
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return
+
+    tasks = sorted({str(r["task"]) for r in records})
+    archs = list(dict.fromkeys(str(r["arch"]) for r in records))
+    fig, axes = plt.subplots(1, len(tasks), figsize=(6 * len(tasks), 5), squeeze=False)
+    for col, task in enumerate(tasks):
+        ax = axes[0, col]
+        means, stds = [], []
+        for arch in archs:
+            vals = [float(r["eval_acc"]) * 100.0 for r in records if r["task"] == task and r["arch"] == arch]
+            m = sum(vals) / max(1, len(vals))
+            s = math.sqrt(sum((v - m) ** 2 for v in vals) / max(1, len(vals)))
+            means.append(m)
+            stds.append(s)
+        ax.barh(archs, means, xerr=stds, capsize=4, color="#3b82f6", alpha=0.88)
+        ax.set_xlim(0, 105)
+        ax.set_xlabel("Held-Out Accuracy (%)")
+        ax.set_title(f"{task} ({scale_name})")
+        ax.grid(axis="x", alpha=0.3)
+    plt.tight_layout()
+    plot_path = out_dir / f"championship_{scale_name}.png"
+    plt.savefig(plot_path, dpi=150)
+    plt.close(fig)
+    print(f"Saved summary plot -> {plot_path}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="neuralnet.blood A100 2026 Championship Scaling Harness")
+    parser.add_argument("--scale", choices=list(PRESETS.keys()), default="small")
+    parser.add_argument(
+        "--tasks",
+        nargs="+",
+        default=["mqar_noise", "ruler_vt", "mqar_boilerplate"],
+        choices=["mqar_noise", "ruler_vt", "mqar_boilerplate"],
+    )
+    parser.add_argument("--archs", nargs="+", default=None, help="Subset of architectures to run")
+    parser.add_argument("--seeds", nargs="+", type=int, default=[101, 202, 303])
+    parser.add_argument("--steps", type=int, default=None, help="Override preset steps")
+    parser.add_argument("--save-every", type=int, default=250)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--out-dir", type=Path, default=Path("colab_runs"))
+    args = parser.parse_args()
+
+    preset = PRESETS[args.scale]
+    if args.steps is not None:
+        preset = ScalePreset(**{**asdict(preset), "steps": args.steps})
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    ledger_path = args.out_dir / f"runs_{preset.name}.jsonl"
+
+    print(f"=== neuralnet.blood -> Colab Ultra Scaling Harness ({preset.name}) ===")
+    print(
+        f"Device: {device} ({torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'}) "
+        f"| bf16={use_bf16} | safetensors={HAS_SAFETENSORS}"
+    )
+    print(f"Tasks: {args.tasks} | Seeds: {args.seeds} | Steps: {preset.steps} x batch={preset.batch_size}\n")
+
+    suite = build_arch_suite(preset)
+    if args.archs:
+        wanted = set(args.archs)
+        suite = [(n, c) for n, c in suite if n in wanted]
+
+    all_records: List[Dict[str, object]] = []
+    for task in args.tasks:
+        print(f"--- Task: {task} ---")
+        print(f"  {'architecture':30s} | {'params':>9s} | {'FP/BF16 acc':>15s} | {'Q4_0 acc':>9s} | {'wall_s':>7s} | learned tau_h")
+        print(f"  {'-'*30}-+-{'-'*9}-+-{'-'*15}-+-{'-'*9}-+-{'-'*7}-+-{'-'*20}")
+        for arch_name, cfg in suite:
+            seed_recs: List[Dict[str, object]] = []
+            for seed in args.seeds:
+                rec = train_one_run(
+                    arch_name=arch_name,
+                    cfg=cfg,
+                    task=task,
+                    preset=preset,
+                    seed=seed,
+                    out_dir=args.out_dir,
+                    device=device,
+                    use_bf16=use_bf16,
+                    resume=args.resume,
+                    save_every=args.save_every,
+                )
+                seed_recs.append(rec)
+                all_records.append(rec)
+                with ledger_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec) + "\n")
+
+            accs = [float(r["eval_acc"]) * 100.0 for r in seed_recs]
+            q4s = [float(r["q4_eval_acc"]) * 100.0 for r in seed_recs]
+            ws = [float(r["wall_s"]) for r in seed_recs]
+            m_acc = sum(accs) / len(accs)
+            s_acc = math.sqrt(sum((a - m_acc) ** 2 for a in accs) / len(accs))
+            m_q4 = sum(q4s) / len(q4s)
+            m_w = sum(ws) / len(ws)
+            taus = seed_recs[0]["learned_tau_h"]
+            print(
+                f"  {arch_name:30s} | {int(seed_recs[0]['params']):9d} | "
+                f"{m_acc:5.1f}% +/- {s_acc:4.1f}% | {m_q4:7.1f}%  | {m_w:6.1f}s | {taus}"
+            )
+        print()
+
+    maybe_plot_summary(all_records, args.out_dir, preset.name)
+    print(f"Done! Private experiment ledger written to {ledger_path}")
+
+
+if __name__ == "__main__":
+    main()

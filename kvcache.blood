@@ -1,0 +1,385 @@
+namespace neuralnet
+
+/// Saved snapshot of a processed KV prefix (inspired by oMLX prefix caching).
+/// Lets you prefill a system prompt or context ONCE and branch multiple generations
+/// or GRPO rollouts from the exact same cached state without re-prefilling.
+pub struct KvSnapshot {
+    pub seq_len: u64
+    pub prev_tok: u64
+    pub k_data: Vec<f32>
+    pub v_data: Vec<f32>
+}
+
+/// Zero-allocation incremental KV-Cache supporting BOTH:
+/// - Grouped-Query Attention (`n_kv_heads <= n_heads`)
+/// - Looped Recursive Reasoning Cores (`n_loops > 1`, storing `n_loops * n_layers` KV slots!)
+pub struct KvCache {
+    pub max_seq: u64
+    pub seq_len: u64
+    pub prev_tok: u64
+    pub n_slots: u64
+    pub kv_dim: u64
+    pub k_cache: Vec<f32>
+    pub v_cache: Vec<f32>
+    priv x0: Vec<f32>
+    priv h: Vec<f32>
+    priv norm_buf: Vec<f32>
+    priv q_buf: Vec<f32>
+    priv k_buf: Vec<f32>
+    priv v_buf: Vec<f32>
+    priv attn_buf: Vec<f32>
+    priv proj_buf: Vec<f32>
+    priv gate_buf: Vec<f32>
+    priv up_buf: Vec<f32>
+    priv ffn_buf: Vec<f32>
+    priv logits: Vec<f32>
+    priv scores: Vec<f32>
+}
+
+priv fn alloc_zero_vec(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(0.0) }
+    v
+}
+
+pub fn KvCache.new(cfg: GptConfig, max_seq: u64, loop_override: u64) -> KvCache {
+    let loops: u64 = if loop_override > 0 { loop_override } else { cfg.n_loops }
+    let n_slots: u64 = loops * cfg.n_layers
+    let head_dim: u64 = cfg.model_dim / cfg.n_heads
+    let kv_dim: u64 = cfg.n_kv_heads * head_dim
+    let total_kv: u64 = n_slots * max_seq * kv_dim
+    KvCache {
+        max_seq
+        seq_len: 0
+        prev_tok: 0x517C_C1B7_2722_0A95
+        n_slots
+        kv_dim
+        k_cache: alloc_zero_vec(total_kv)
+        v_cache: alloc_zero_vec(total_kv)
+        x0: alloc_zero_vec(cfg.model_dim)
+        h: alloc_zero_vec(cfg.model_dim)
+        norm_buf: alloc_zero_vec(cfg.model_dim)
+        q_buf: alloc_zero_vec(cfg.model_dim)
+        k_buf: alloc_zero_vec(kv_dim)
+        v_buf: alloc_zero_vec(kv_dim)
+        attn_buf: alloc_zero_vec(cfg.model_dim)
+        proj_buf: alloc_zero_vec(cfg.model_dim)
+        gate_buf: alloc_zero_vec(cfg.ff_dim)
+        up_buf: alloc_zero_vec(cfg.ff_dim)
+        ffn_buf: alloc_zero_vec(cfg.model_dim)
+        logits: alloc_zero_vec(cfg.vocab_size)
+        scores: alloc_zero_vec(max_seq)
+    }
+}
+
+/// O(1) reset to empty sequence (keeps 100% of allocated KV buffers).
+pub fn KvCache.clear(mut c: KvCache) {
+    c.seq_len = 0
+    c.prev_tok = 0x517C_C1B7_2722_0A95
+}
+
+/// O(1) rewind to an earlier prefix length—zero copies, zero recomputation!
+pub fn KvCache.rewind(mut c: KvCache, prefix_len: u64, prev_tok: u64) {
+    if prefix_len < c.seq_len {
+        c.seq_len = prefix_len
+        c.prev_tok = prev_tok
+    }
+}
+
+/// Save a portable snapshot of the current prefix KV state.
+pub fn KvCache.snapshot(c: KvCache) -> KvSnapshot {
+    let per_slot_live: u64 = c.seq_len * c.kv_dim
+    let k_data: Vec<f32> = Vec.with_capacity(c.n_slots * per_slot_live)
+    let v_data: Vec<f32> = Vec.with_capacity(c.n_slots * per_slot_live)
+    let slot_stride: u64 = c.max_seq * c.kv_dim
+    for s in 0..c.n_slots {
+        let base: u64 = s * slot_stride
+        for i in 0..per_slot_live {
+            k_data.push(c.k_cache[base + i])
+            v_data.push(c.v_cache[base + i])
+        }
+    }
+    KvSnapshot { seq_len: c.seq_len, prev_tok: c.prev_tok, k_data: move k_data, v_data: move v_data }
+}
+
+/// Restore a saved prefix snapshot into `c`.
+pub fn KvCache.restore(mut c: KvCache, snap: KvSnapshot) fails { TensorError } {
+    if snap.seq_len > c.max_seq {
+        fail TensorError.InvalidIndex { op: "KvCache.restore", index: snap.seq_len, limit: c.max_seq }
+    }
+    let per_slot_live: u64 = snap.seq_len * c.kv_dim
+    let slot_stride: u64 = c.max_seq * c.kv_dim
+    for s in 0..c.n_slots {
+        let dst: u64 = s * slot_stride
+        let src: u64 = s * per_slot_live
+        for i in 0..per_slot_live {
+            c.k_cache[dst + i] = snap.k_data[src + i]
+            c.v_cache[dst + i] = snap.v_data[src + i]
+        }
+    }
+    c.seq_len = snap.seq_len
+    c.prev_tok = snap.prev_tok
+}
+
+pub fn KvCache.logits_view(c: KvCache) -> [f32] from { c } {
+    c.logits.view_of()
+}
+
+priv fn apply_rope_single_pos(mut buf: [f32], n_heads: u64, head_dim: u64, pos: u64, base_theta: f32) {
+    let half: u64 = head_dim / 2
+    let pos_f: f64 = pos.to_f64()
+    let base_f64: f64 = base_theta.to_f64()
+    let hd_f64: f64 = head_dim.to_f64()
+    for h in 0..n_heads {
+        let h_off: u64 = h * head_dim
+        for p in 0..half {
+            let freq: f64 = 1.0 / std.f64.pow(base_f64, (2 * p).to_f64() / hd_f64)
+            let angle: f64 = pos_f * freq
+            let c: f32 = std.f64.cos(angle).to_f32()
+            let s: f32 = std.f64.sin(angle).to_f32()
+            let i0: u64 = h_off + 2 * p
+            let i1: u64 = i0 + 1
+            let x0: f32 = buf[i0]
+            let x1: f32 = buf[i1]
+            buf[i0] = x0 * c - x1 * s
+            buf[i1] = x0 * s + x1 * c
+        }
+    }
+}
+
+/// Process ONE token incrementally through `model` at position `cache.seq_len` (zero heap allocs!).
+/// Updates `cache` in-place and writes next-token logits into `cache.logits_view()`.
+pub fn MiniGpt.step_cached(
+    model: MiniGpt
+    store: ParamStore
+    mut cache: KvCache
+    token_id: u64
+    loop_override: u64
+) needs { Compute } fails { TensorError } {
+    let pos: u64 = cache.seq_len
+    if pos >= cache.max_seq {
+        fail TensorError.InvalidIndex { op: "KvCache.step", index: pos, limit: cache.max_seq }
+    }
+    if token_id >= model.cfg.vocab_size {
+        fail TensorError.InvalidIndex { op: "KvCache.token", index: token_id, limit: model.cfg.vocab_size }
+    }
+    let loops: u64 = if loop_override > 0 { loop_override } else { model.cfg.n_loops }
+    let d: u64 = model.cfg.model_dim
+    let ff: u64 = model.cfg.ff_dim
+    let n_heads: u64 = model.cfg.n_heads
+    let n_kv: u64 = model.cfg.n_kv_heads
+    let head_dim: u64 = d / n_heads
+    let kv_dim: u64 = n_kv * head_dim
+    let group_size: u64 = n_heads / n_kv
+    let attn_scale: f32 = 1.0 / std.f32.sqrt(head_dim.to_f32())
+    let res_scale: f32 = if loops > 1 { 1.0 / std.f32.sqrt(loops.to_f32()) } else { 1.0 }
+
+    // 1. Embedding lookup (+ optional DeepSeek Engram O(1) bigram memory)
+    let emb_src: [f32] = store.params[model.tok_emb.id].data.data
+    let emb_off: u64 = token_id * d
+    for j in 0..d {
+        let v: f32 = emb_src[emb_off + j]
+        cache.x0[j] = v
+        cache.h[j] = v
+    }
+    if model.engram is .Some(mem) {
+        let slot_id: u64 = engram_bigram_slot(cache.prev_tok, token_id, mem.n_slots)
+        let eng_src: [f32] = store.params[mem.table.id].data.data
+        let eng_off: u64 = slot_id * d
+        for j in 0..d {
+            let delta: f32 = eng_src[eng_off + j] * mem.gate_scale
+            cache.x0[j] += delta
+            cache.h[j] += delta
+        }
+    }
+    cache.prev_tok = token_id
+
+    let slot_stride: u64 = cache.max_seq * kv_dim
+
+    // 2. Looped Recursive Reasoning Core + Transformer layers
+    for loop_idx in 0..loops {
+        if loop_idx > 0 {
+            for j in 0..d { cache.h[j] += 0.25 * cache.x0[j] }
+        }
+        if model.loop_emb is .Some(le_id) {
+            let le_slot: u64 = if loop_idx < model.cfg.n_loops { loop_idx } else { model.cfg.n_loops - 1 }
+            let le_src: [f32] = store.params[le_id.id].data.data
+            let le_off: u64 = le_slot * d
+            for j in 0..d { cache.h[j] += le_src[le_off + j] }
+        }
+
+        for l in 0..model.blocks.len() {
+            let slot: u64 = loop_idx * model.blocks.len() + l
+            let slot_base: u64 = slot * slot_stride
+
+            // Pre-Norm RMSNorm
+            Compute.rms_norm_into(
+                cache.h.view_of()[0..d],
+                store.params[model.blocks[l].attn_norm.weight.id].data.data,
+                1, d, model.blocks[l].rms_eps,
+                mut cache.norm_buf.slice_mut(0, d)
+            )?
+            // Q, K, V projections
+            Compute.matmul_into(
+                cache.norm_buf.view_of()[0..d],
+                store.params[model.blocks[l].wq.weight.id].data.data,
+                1, d, d,
+                mut cache.q_buf.slice_mut(0, d)
+            )?
+            Compute.matmul_into(
+                cache.norm_buf.view_of()[0..d],
+                store.params[model.blocks[l].wk.weight.id].data.data,
+                1, d, kv_dim,
+                mut cache.k_buf.slice_mut(0, kv_dim)
+            )?
+            Compute.matmul_into(
+                cache.norm_buf.view_of()[0..d],
+                store.params[model.blocks[l].wv.weight.id].data.data,
+                1, d, kv_dim,
+                mut cache.v_buf.slice_mut(0, kv_dim)
+            )?
+            // Per-Head QK-Norm
+            Compute.rms_norm_into(
+                cache.q_buf.view_of()[0..d],
+                store.params[model.blocks[l].q_norm.id].data.data,
+                n_heads, head_dim, model.blocks[l].rms_eps,
+                mut cache.attn_buf.slice_mut(0, d)
+            )?
+            for j in 0..d { cache.q_buf[j] = cache.attn_buf[j] }
+            Compute.rms_norm_into(
+                cache.k_buf.view_of()[0..kv_dim],
+                store.params[model.blocks[l].k_norm.id].data.data,
+                n_kv, head_dim, model.blocks[l].rms_eps,
+                mut cache.attn_buf.slice_mut(0, kv_dim)
+            )?
+            for j in 0..kv_dim { cache.k_buf[j] = cache.attn_buf[j] }
+
+            // RoPE at exact position `pos`
+            apply_rope_single_pos(mut cache.q_buf.slice_mut(0, d), n_heads, head_dim, pos, model.blocks[l].rope_theta)
+            apply_rope_single_pos(mut cache.k_buf.slice_mut(0, kv_dim), n_kv, head_dim, pos, model.blocks[l].rope_theta)
+
+            // Append K and V into KV-cache at `pos`
+            let kv_pos_off: u64 = slot_base + pos * kv_dim
+            for j in 0..kv_dim {
+                cache.k_cache[kv_pos_off + j] = cache.k_buf[j]
+                cache.v_cache[kv_pos_off + j] = cache.v_buf[j]
+            }
+
+            // Incremental Causal GQA against cached 0..=pos
+            for j in 0..d { cache.attn_buf[j] = 0.0 }
+            for h_idx in 0..n_heads {
+                let kvh: u64 = h_idx / group_size
+                let qh_off: u64 = h_idx * head_dim
+                let kvh_off: u64 = kvh * head_dim
+                let max_s: f32 = std.f32.NEG_INFINITY
+                for t_idx in 0..=pos {
+                    let kj: u64 = slot_base + t_idx * kv_dim + kvh_off
+                    let dot: f32 = 0.0
+                    for dm in 0..head_dim {
+                        dot += cache.q_buf[qh_off + dm] * cache.k_cache[kj + dm]
+                    }
+                    let sc: f32 = dot * attn_scale
+                    cache.scores[t_idx] = sc
+                    if sc > max_s { max_s = sc }
+                }
+                let sum_exp: f64 = 0.0
+                for t_idx in 0..=pos {
+                    let e: f64 = std.f64.exp((cache.scores[t_idx] - max_s).to_f64())
+                    cache.scores[t_idx] = e.to_f32()
+                    sum_exp += e
+                }
+                let inv_sum: f32 = (1.0 / sum_exp).to_f32()
+                for t_idx in 0..=pos {
+                    let p: f32 = cache.scores[t_idx] * inv_sum
+                    let vj: u64 = slot_base + t_idx * kv_dim + kvh_off
+                    for dm in 0..head_dim {
+                        cache.attn_buf[qh_off + dm] += p * cache.v_cache[vj + dm]
+                    }
+                }
+            }
+
+            // Output projection + residual
+            Compute.matmul_into(
+                cache.attn_buf.view_of()[0..d],
+                store.params[model.blocks[l].wo.weight.id].data.data,
+                1, d, d,
+                mut cache.proj_buf.slice_mut(0, d)
+            )?
+            for j in 0..d { cache.h[j] += res_scale * cache.proj_buf[j] }
+
+            // Pre-Norm RMSNorm -> SwiGLU FFN -> residual
+            Compute.rms_norm_into(
+                cache.h.view_of()[0..d],
+                store.params[model.blocks[l].ffn_norm.weight.id].data.data,
+                1, d, model.blocks[l].rms_eps,
+                mut cache.norm_buf.slice_mut(0, d)
+            )?
+            Compute.matmul_into(
+                cache.norm_buf.view_of()[0..d],
+                store.params[model.blocks[l].ffn.gate.weight.id].data.data,
+                1, d, ff,
+                mut cache.gate_buf.slice_mut(0, ff)
+            )?
+            Compute.matmul_into(
+                cache.norm_buf.view_of()[0..d],
+                store.params[model.blocks[l].ffn.up.weight.id].data.data,
+                1, d, ff,
+                mut cache.up_buf.slice_mut(0, ff)
+            )?
+            for j in 0..ff {
+                let gv: f32 = cache.gate_buf[j]
+                let sig: f32 = 1.0 / (1.0 + std.f32.exp(-gv))
+                cache.gate_buf[j] = (gv * sig) * cache.up_buf[j]
+            }
+            Compute.matmul_into(
+                cache.gate_buf.view_of()[0..ff],
+                store.params[model.blocks[l].ffn.down.weight.id].data.data,
+                1, ff, d,
+                mut cache.ffn_buf.slice_mut(0, d)
+            )?
+            for j in 0..d { cache.h[j] += res_scale * cache.ffn_buf[j] }
+        }
+    }
+
+    // 3. Final RMSNorm + LM Head
+    Compute.rms_norm_into(
+        cache.h.view_of()[0..d],
+        store.params[model.final_norm.weight.id].data.data,
+        1, d, model.cfg.rms_eps,
+        mut cache.norm_buf.slice_mut(0, d)
+    )?
+    Compute.matmul_into(
+        cache.norm_buf.view_of()[0..d],
+        store.params[model.lm_head.weight.id].data.data,
+        1, d, model.cfg.vocab_size,
+        mut cache.logits.slice_mut(0, model.cfg.vocab_size)
+    )?
+    cache.seq_len += 1
+}
+
+/// Fast KV-cached autoregressive generation (prefills prompt ONCE, then O(1)-layer decode per token!).
+pub fn MiniGpt.generate_cached(
+    model: MiniGpt
+    store: ParamStore
+    mut cache: KvCache
+    tok: CharTokenizer
+    prompt: str
+    max_new_tokens: u64
+    temperature: f32
+    top_k: u64
+    loop_override: u64
+) -> str needs { Compute, Rng } fails { TensorError } {
+    let ids: Vec<u64> = tok.encode(prompt)
+    if ids.is_empty() { return "" }
+    cache.clear()
+    for i in 0..ids.len() {
+        model.step_cached(store, mut cache, ids[i], loop_override)?
+    }
+    for _ in 0..max_new_tokens {
+        if cache.seq_len >= cache.max_seq { break }
+        let next_id: u64 = sample_next_token_pub(cache.logits_view(), temperature, top_k)
+        ids.push(next_id)
+        model.step_cached(store, mut cache, next_id, loop_override)?
+    }
+    tok.decode(ids)
+}

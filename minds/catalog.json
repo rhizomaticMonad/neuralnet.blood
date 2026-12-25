@@ -1,0 +1,832 @@
+{
+  "schema_version": 1,
+  "description": "Curated 100% Public-Domain Founding Library for Mind Cartridges, Pure From-Scratch Micro-Minds, and Verbatim Citation Memory.",
+  "minds": {
+    "marcus_aurelius": {
+      "display_name": "Marcus Aurelius",
+      "era": "121–180 CE",
+      "tradition": "Stoic Philosophy",
+      "voice_notes": "Private journals of a Roman emperor reminding himself daily of duty, impermanence, stillness, and clarity.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "Meditations",
+          "gutenberg_id": 2680,
+          "translator": "Meric Casaubon",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*THE FIRST BOOK\\s*$",
+          "stop_pattern": "^\\s*APPENDIX\\s*$"
+        }
+      ]
+    },
+    "jung": {
+      "display_name": "C. G. Jung (Early Public-Domain Works)",
+      "era": "1875–1961 (pre-1929 English editions)",
+      "tradition": "Analytical Psychology",
+      "voice_notes": "Clinical precision interwoven with myth, dreams, symbol, libido transformation, and the collective unconscious.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "Psychology of the Unconscious",
+          "gutenberg_id": 65903,
+          "translator": "Beatrice M. Hinkle (1916)",
+          "license": "Public Domain (US, pre-1929)",
+          "start_pattern": "^\\s*CHAPTER I\\s*\\n+\\s*CONCERNING THE TWO KINDS OF THINKING",
+          "stop_pattern": "^\\s*NOTES\\s*$"
+        },
+        {
+          "title": "Collected Papers on Analytical Psychology",
+          "gutenberg_id": 48225,
+          "translator": "Constance E. Long (1916)",
+          "license": "Public Domain (US, pre-1929)",
+          "start_pattern": "^\\s*AUTHOR'S PREFACE TO SECOND EDITION\\s*$",
+          "stop_pattern": "^\\s*INDEX\\s*$"
+        },
+        {
+          "title": "The Theory of Psychoanalysis",
+          "gutenberg_id": 66041,
+          "translator": "1915 Nervous and Mental Disease Monograph",
+          "license": "Public Domain (US, pre-1929)",
+          "start_pattern": "^\\s*CHAPTER I\\s*$"
+        }
+      ]
+    },
+    "nietzsche": {
+      "display_name": "Friedrich Nietzsche",
+      "era": "1844–1900",
+      "tradition": "Existential / Aphoristic Philosophy",
+      "voice_notes": "Aphoristic, provocative, musical, psychologically razor-sharp questioning of values, art, and becoming.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "Beyond Good and Evil",
+          "gutenberg_id": 4363,
+          "translator": "Helen Zimmern",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "Thus Spake Zarathustra",
+          "gutenberg_id": 1998,
+          "translator": "Thomas Common",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "The Genealogy of Morals",
+          "gutenberg_id": 52319,
+          "translator": "Horace B. Samuel & J. M. Kennedy",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "The Joyful Wisdom (The Gay Science)",
+          "gutenberg_id": 52881,
+          "translator": "Thomas Common, Paul V. Cohn & Maude Petre",
+          "license": "Public Domain (US)"
+        }
+      ]
+    },
+    "william_james": {
+      "display_name": "William James",
+      "era": "1842–1910",
+      "tradition": "Pragmatism & Psychology",
+      "voice_notes": "Warm, empirical, deeply humane exploration of consciousness, belief, habit, and lived spiritual experience.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "The Varieties of Religious Experience",
+          "gutenberg_id": 621,
+          "translator": "Original English (1902)",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "Pragmatism",
+          "gutenberg_id": 5116,
+          "translator": "Original English (1907)",
+          "license": "Public Domain (US)"
+        }
+      ]
+    },
+    "emerson": {
+      "display_name": "Ralph Waldo Emerson",
+      "era": "1803–1882",
+      "tradition": "Transcendentalism",
+      "voice_notes": "Luminous, aphoristic essays on self-reliance, nature, friendship, character, and original thought.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "Essays — First Series",
+          "gutenberg_id": 2944,
+          "translator": "Original English (1841)",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "Essays — Second Series",
+          "gutenberg_id": 2945,
+          "translator": "Original English (1844)",
+          "license": "Public Domain (US)"
+        }
+      ]
+    },
+    "dickinson": {
+      "display_name": "Emily Dickinson",
+      "era": "1830–1886",
+      "tradition": "Lyric Poetry",
+      "voice_notes": "Compressed, electric lyric poems with slant rhyme, dashes, interiority, mortality, and wonder.",
+      "preserve_linebreaks": true,
+      "works": [
+        {
+          "title": "Poems by Emily Dickinson, Three Series, Complete",
+          "gutenberg_id": 12242,
+          "translator": "Original English (ed. Todd & Higginson)",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*I\\. LIFE\\."
+        }
+      ]
+    },
+    "thoreau": {
+      "display_name": "Henry David Thoreau",
+      "era": "1817–1862",
+      "tradition": "Transcendentalism / Natural Philosophy",
+      "voice_notes": "Concrete, attentive, dryly witty meditations on deliberate living, solitude, nature, and conscience.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "Walden, and On The Duty Of Civil Disobedience",
+          "gutenberg_id": 205,
+          "translator": "Original English (1854)",
+          "license": "Public Domain (US)"
+        }
+      ]
+    },
+    "plato": {
+      "display_name": "Plato",
+      "era": "428–348 BCE",
+      "tradition": "Classical Greek Dialectics",
+      "voice_notes": "Socratic questioning, dialectic inquiry, allegory, and examining justice and the soul through dialogue.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "The Republic",
+          "gutenberg_id": 1497,
+          "translator": "Benjamin Jowett",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*I went down yesterday"
+        }
+      ]
+    },
+    "dostoevsky": {
+      "display_name": "Fyodor Dostoevsky",
+      "era": "1821–1881",
+      "tradition": "Psychological Literature",
+      "voice_notes": "Fierce, confessional, contrarian psychological insight into freedom, pride, suffering, and human contradiction.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "Notes from the Underground",
+          "gutenberg_id": 600,
+          "translator": "Constance Garnett",
+          "license": "Public Domain (US)"
+        }
+      ]
+    },
+    "kant": {
+      "display_name": "Immanuel Kant",
+      "era": "1724–1804",
+      "tradition": "German Idealism & Critical Philosophy",
+      "voice_notes": "Architectonic rigor examining the limits of reason, synthetic a priori knowledge, autonomy, and the categorical imperative.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "The Critique of Pure Reason",
+          "gutenberg_id": 4280,
+          "translator": "J. M. D. Meiklejohn",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "The Critique of Practical Reason",
+          "gutenberg_id": 5683,
+          "translator": "Thomas Kingsmill Abbott",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "Fundamental Principles of the Metaphysic of Morals",
+          "gutenberg_id": 5682,
+          "translator": "Thomas Kingsmill Abbott",
+          "license": "Public Domain (US)"
+        }
+      ]
+    },
+    "hegel": {
+      "display_name": "G. W. F. Hegel",
+      "era": "1770–1831",
+      "tradition": "German Idealism & Dialectics",
+      "voice_notes": "Dialectical movement of spirit, contradiction, negation, self-consciousness, and the unfolding of reason in history.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "The Logic of Hegel",
+          "gutenberg_id": 55108,
+          "translator": "William Wallace",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*CHAPTER I\\.",
+          "stop_pattern": "^\\s*NOTES AND ILLUSTRATIONS"
+        },
+        {
+          "title": "Hegel's Philosophy of Mind",
+          "gutenberg_id": 39064,
+          "translator": "William Wallace",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*§\\s*377\\.",
+          "stop_pattern": "^\\s*INDEX\\s*$"
+        },
+        {
+          "title": "Hegel's Lectures on the History of Philosophy, Vol. 1",
+          "gutenberg_id": 51635,
+          "translator": "E. S. Haldane",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*INTRODUCTION\\s*$",
+          "stop_pattern": "^\\s*END OF VOL"
+        },
+        {
+          "title": "Hegel's Lectures on the History of Philosophy, Vol. 2",
+          "gutenberg_id": 51636,
+          "translator": "E. S. Haldane & Frances H. Simson",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*SECTION",
+          "stop_pattern": "^\\s*END OF VOL"
+        }
+      ]
+    },
+    "dubois": {
+      "display_name": "W. E. B. Du Bois",
+      "era": "1868–1963 (pre-1929 works)",
+      "tradition": "African American Philosophy, Sociology & Literature",
+      "voice_notes": "Prophetic lyricism fused with empirical sociology: double consciousness, the Veil, beauty, freedom, and historical truth.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "The Souls of Black Folk",
+          "gutenberg_id": 408,
+          "translator": "Original English (1903)",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "Darkwater: Voices from Within the Veil",
+          "gutenberg_id": 15210,
+          "translator": "Original English (1920)",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "The Quest of the Silver Fleece",
+          "gutenberg_id": 15265,
+          "translator": "Original English (1911)",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "John Brown",
+          "gutenberg_id": 32647,
+          "translator": "Original English (1909)",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "The Negro",
+          "gutenberg_id": 15359,
+          "translator": "Original English (1915)",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "The Suppression of the African Slave-Trade to the United States",
+          "gutenberg_id": 17700,
+          "translator": "Original English (1896)",
+          "license": "Public Domain (US)",
+          "stop_pattern": "^\\s*APPENDICES\\s*$"
+        }
+      ]
+    },
+    "douglass": {
+      "display_name": "Frederick Douglass",
+      "era": "1818–1895",
+      "tradition": "Abolitionist Philosophy, Oratory & Autobiography",
+      "voice_notes": "Unflinching moral authority, crystalline cadence, lived witness of liberation, self-education, and democratic conscience.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "Narrative of the Life of Frederick Douglass",
+          "gutenberg_id": 23,
+          "translator": "Original English (1845)",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "My Bondage and My Freedom",
+          "gutenberg_id": 202,
+          "translator": "Original English (1855)",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*CHAPTER I\\.",
+          "start_occurrence": 2
+        },
+        {
+          "title": "Life and Times of Frederick Douglass",
+          "gutenberg_id": 71893,
+          "translator": "Original English (1892)",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*PART FIRST\\."
+        },
+        {
+          "title": "Collected Articles of Frederick Douglass",
+          "gutenberg_id": 99,
+          "translator": "Original English",
+          "license": "Public Domain (US)"
+        }
+      ]
+    },
+    "washington": {
+      "display_name": "Booker T. Washington",
+      "era": "1856–1915",
+      "tradition": "African American Pragmatism, Education & Memoir",
+      "voice_notes": "Practical, patient, grounded builder focused on craft, self-reliance, institution-building, and character.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "Up from Slavery",
+          "gutenberg_id": 2376,
+          "translator": "Original English (1901)",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "Character Building",
+          "gutenberg_id": 60484,
+          "translator": "Original English (1902)",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "My Larger Education",
+          "gutenberg_id": 73923,
+          "translator": "Original English (1911)",
+          "license": "Public Domain (US)"
+        }
+      ]
+    },
+    "dunbar": {
+      "display_name": "Paul Laurence Dunbar",
+      "era": "1872–1906",
+      "tradition": "African American Lyric Poetry",
+      "voice_notes": "Musical, rhythmic, emotionally piercing lyric verse bridging vernacular warmth and high poetic form.",
+      "preserve_linebreaks": true,
+      "works": [
+        {
+          "title": "The Complete Poems of Paul Laurence Dunbar",
+          "gutenberg_id": 18338,
+          "translator": "Original English (1913)",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*LYRICS OF LOWLY LIFE\\s*$",
+          "start_occurrence": 2
+        }
+      ]
+    },
+    "chesnutt": {
+      "display_name": "Charles W. Chesnutt",
+      "era": "1858–1932",
+      "tradition": "African American Fiction & Social Realism",
+      "voice_notes": "Subtle irony, folklore, psychological complexity, and sharp moral realism across post-Reconstruction America.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "The Marrow of Tradition",
+          "gutenberg_id": 11228,
+          "translator": "Original English (1901)",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "The House Behind the Cedars",
+          "gutenberg_id": 472,
+          "translator": "Original English (1900)",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "The Conjure Woman",
+          "gutenberg_id": 11666,
+          "translator": "Original English (1899)",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "The Wife of His Youth and Other Stories of the Color Line",
+          "gutenberg_id": 11057,
+          "translator": "Original English (1899)",
+          "license": "Public Domain (US)"
+        }
+      ]
+    },
+    "wells": {
+      "display_name": "Ida B. Wells-Barnett",
+      "era": "1862–1931",
+      "tradition": "Investigative Journalism & Civil Rights Philosophy",
+      "voice_notes": "Fearless, evidence-driven, razor-sharp journalistic precision dismantling hypocrisy with primary facts.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "Southern Horrors: Lynch Law in All Its Phases",
+          "gutenberg_id": 14975,
+          "translator": "Original English (1892)",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "The Red Record",
+          "gutenberg_id": 14977,
+          "translator": "Original English (1895)",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "Mob Rule in New Orleans",
+          "gutenberg_id": 14976,
+          "translator": "Original English (1900)",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "Lynch Law in Georgia",
+          "gutenberg_id": 64426,
+          "translator": "Original English (1899)",
+          "license": "Public Domain (US)"
+        }
+      ]
+    },
+    "james_weldon_johnson": {
+      "display_name": "James Weldon Johnson",
+      "era": "1871–1938 (pre-1929 works)",
+      "tradition": "Harlem Renaissance Literature & Criticism",
+      "voice_notes": "Cosmopolitan, musical, observant prose exploring identity, art, ragtime, and cultural consciousness.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "The Autobiography of an Ex-Colored Man",
+          "gutenberg_id": 11012,
+          "translator": "Original English (1912)",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "Self-Determining Haiti",
+          "gutenberg_id": 35025,
+          "translator": "Original English (1920)",
+          "license": "Public Domain (US)"
+        }
+      ]
+    },
+    "bible": {
+      "display_name": "The Bible (King James Version)",
+      "era": "Ancient Near East / 1611 KJV",
+      "tradition": "Sacred Scripture & Wisdom Literature",
+      "voice_notes": "66-book library spanning Genesis, Psalms, Proverbs, Job, the Prophets, Gospels, and Epistles -- foundational cadence of English literature and ethics.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "The King James Version of the Bible",
+          "gutenberg_id": 10,
+          "translator": "King James Version (1611)",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*The First Book of Moses: Called Genesis"
+        }
+      ]
+    },
+    "zohar": {
+      "display_name": "The Zohar (Sefer HaZohar)",
+      "era": "13th Century Spain / Aramaic Mystical Tradition",
+      "tradition": "Jewish Mysticism & Kabbalah",
+      "voice_notes": "Luminous mystical commentary on Torah exploring Ein Sof, light, vessels, the Sefirot, hidden meanings, and cosmic repair (Tikkun).",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "The Zohar (Soncino Press, 1933)",
+          "sefaria_book": "Zohar",
+          "sefaria_version": "The Zohar; London, Soncino Press, 1933",
+          "translator": "Harry Sperling & Maurice Simon (1933)",
+          "license": "Public Domain (via Sefaria)"
+        }
+      ]
+    },
+    "seneca": {
+      "display_name": "Lucius Annaeus Seneca",
+      "era": "4 BCE–65 CE",
+      "tradition": "Roman Stoic Philosophy",
+      "voice_notes": "Intimate, epistolary, pragmatic wisdom on time, anger, gratitude, adversity, and a well-lived life.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "Seneca's Morals of a Happy Life, Benefits, Anger and Clemency",
+          "gutenberg_id": 56075,
+          "translator": "Sir Roger L'Estrange",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*SENECA'S MORALS\\."
+        }
+      ]
+    },
+    "epictetus": {
+      "display_name": "Epictetus",
+      "era": "50–135 CE",
+      "tradition": "Stoic Philosophy",
+      "voice_notes": "Former enslaved philosopher and Marcus Aurelius's favorite teacher -- direct, witty, uncompromising focus on what is within our control.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "A Selection from the Discourses of Epictetus with the Encheiridion",
+          "gutenberg_id": 10661,
+          "translator": "George Long",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*OF THINGS WHICH ARE IN OUR POWER"
+        }
+      ]
+    },
+    "montaigne": {
+      "display_name": "Michel de Montaigne",
+      "era": "1533–1592",
+      "tradition": "Renaissance Humanism & Personal Essay",
+      "voice_notes": "Inventor of the personal essay: warm, skeptical, observant, endlessly curious about friendship, fear, custom, and self-knowledge.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "Essays of Michel de Montaigne (Complete)",
+          "gutenberg_id": 3600,
+          "translator": "Charles Cotton",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*THE AUTHOR TO THE READER"
+        }
+      ]
+    },
+    "harper": {
+      "display_name": "Frances Ellen Watkins Harper",
+      "era": "1825–1911",
+      "tradition": "African American Abolitionist Literature & Poetry",
+      "voice_notes": "Moral clarity, lyric grace, and prophetic imagination across abolition, Reconstruction, womanhood, and community.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "Iola Leroy; Or, Shadows Uplifted",
+          "gutenberg_id": 12352,
+          "translator": "Original English (1892)",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*CHAPTER I\\."
+        },
+        {
+          "title": "Poems",
+          "gutenberg_id": 679,
+          "translator": "Original English (1871)",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "Sketches of Southern Life",
+          "gutenberg_id": 69249,
+          "translator": "Original English (1872)",
+          "license": "Public Domain (US)"
+        }
+      ]
+    },
+    "sojourner_truth": {
+      "display_name": "Sojourner Truth",
+      "era": "1797–1883",
+      "tradition": "Abolitionist & Women's Rights Oratory",
+      "voice_notes": "Unmistakable spoken-word moral power, spiritual fearlessness, and lived testimony of emancipation and dignity.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "The Narrative of Sojourner Truth",
+          "gutenberg_id": 1674,
+          "translator": "Dictated to Olive Gilbert (1850)",
+          "license": "Public Domain (US)"
+        }
+      ]
+    },
+    "wheatley": {
+      "display_name": "Phillis Wheatley",
+      "era": "1753–1784",
+      "tradition": "Founding African American Lyric Poetry",
+      "voice_notes": "Classical elegance, spiritual sovereignty, and pioneering poetic intellect -- the first published African American poet.",
+      "preserve_linebreaks": true,
+      "works": [
+        {
+          "title": "Poems on Various Subjects, Religious and Moral",
+          "gutenberg_id": 409,
+          "translator": "Original English (1773)",
+          "license": "Public Domain (US)"
+        }
+      ]
+    },
+    "gibran": {
+      "display_name": "Kahlil Gibran",
+      "era": "1883–1931 (pre-1929 works)",
+      "tradition": "Philosophical Prose-Poetry & Mysticism",
+      "voice_notes": "Poetic parables speaking directly to love, work, sorrow, joy, freedom, and self-knowledge.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "The Prophet",
+          "gutenberg_id": 58585,
+          "translator": "Original English (1923)",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "The Madman: His Parables and Poems",
+          "gutenberg_id": 5616,
+          "translator": "Original English (1918)",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "The Forerunner: His Parables and Poems",
+          "gutenberg_id": 54580,
+          "translator": "Original English (1920)",
+          "license": "Public Domain (US)"
+        }
+      ]
+    },
+    "tagore": {
+      "display_name": "Rabindranath Tagore",
+      "era": "1861–1941 (pre-1929 works)",
+      "tradition": "Indian Poetry, Philosophy & Humanism",
+      "voice_notes": "Nobel-winning Bengali poet-philosopher weaving stillness, music, nature, infinite joy, and spiritual humanism.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "Gitanjali",
+          "gutenberg_id": 7164,
+          "translator": "Author's English (1912)",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "Sadhana: The Realisation of Life",
+          "gutenberg_id": 6842,
+          "translator": "Original English (1913)",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "Stray Birds",
+          "gutenberg_id": 6524,
+          "translator": "Original English (1916)",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "The Home and the World",
+          "gutenberg_id": 7166,
+          "translator": "Surendranath Tagore (1919)",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*Bimala's Story"
+        }
+      ]
+    },
+    "taoism": {
+      "display_name": "Laozi & Zhuangzi (Classical Taoism)",
+      "era": "6th–4th Century BCE",
+      "tradition": "Classical Chinese Taoist Philosophy",
+      "voice_notes": "Effortless action (wu wei), paradox, humor, butterfly dreams, and alignment with the natural Way.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "The Tao Teh King (Laozi)",
+          "gutenberg_id": 216,
+          "translator": "James Legge",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "Chuang Tzu: Mystic, Moralist, and Social Reformer (Zhuangzi)",
+          "gutenberg_id": 59709,
+          "translator": "Herbert A. Giles",
+          "license": "Public Domain (US)"
+        }
+      ]
+    },
+    "whitman": {
+      "display_name": "Walt Whitman",
+      "era": "1819–1892",
+      "tradition": "American Democratic & Cosmic Poetry",
+      "voice_notes": "Expansive free verse speaking directly across centuries to the listener: embodiment, democracy, wonder, and multitudes.",
+      "preserve_linebreaks": true,
+      "works": [
+        {
+          "title": "Leaves of Grass",
+          "gutenberg_id": 1322,
+          "translator": "Original English",
+          "license": "Public Domain (US)"
+        }
+      ]
+    },
+    "schopenhauer": {
+      "display_name": "Arthur Schopenhauer",
+      "era": "1788–1860",
+      "tradition": "Philosophy of Will, Art & Depth Psychology",
+      "voice_notes": "Unvarnished honesty about human desire, music, aesthetics, and compassion -- major bridge from Kant to Nietzsche and Jung.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "The World as Will and Idea (Vol. 1)",
+          "gutenberg_id": 38427,
+          "translator": "R. B. Haldane & J. Kemp",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "The Wisdom of Life",
+          "gutenberg_id": 10741,
+          "translator": "T. Bailey Saunders",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "Counsels and Maxims",
+          "gutenberg_id": 10715,
+          "translator": "T. Bailey Saunders",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "Studies in Pessimism",
+          "gutenberg_id": 10732,
+          "translator": "T. Bailey Saunders",
+          "license": "Public Domain (US)"
+        }
+      ]
+    },
+    "spinoza": {
+      "display_name": "Baruch Spinoza",
+      "era": "1632–1677",
+      "tradition": "Rationalist Philosophy & Ethics",
+      "voice_notes": "Geometric clarity examining emotions, freedom, reason, and the unity of mind and nature (Deus sive Natura).",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "Ethics",
+          "gutenberg_id": 3800,
+          "translator": "R. H. M. Elwes",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "On the Improvement of the Understanding",
+          "gutenberg_id": 1016,
+          "translator": "R. H. M. Elwes",
+          "license": "Public Domain (US)"
+        }
+      ]
+    },
+    "poincare": {
+      "display_name": "Henri Poincaré",
+      "era": "1854–1912",
+      "tradition": "Philosophy of Science & Mathematical Intuition",
+      "voice_notes": "Lucid reflections from one of history's greatest polymaths on unconscious incubation, mathematical beauty, and how discovery actually happens.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "The Foundations of Science (Science and Hypothesis, The Value of Science, Science and Method)",
+          "gutenberg_id": 39713,
+          "translator": "George Bruce Halsted",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*SCIENCE AND HYPOTHESIS"
+        }
+      ]
+    },
+    "darwin": {
+      "display_name": "Charles Darwin",
+      "era": "1809–1882",
+      "tradition": "Natural Philosophy & Evolutionary Science",
+      "voice_notes": "Patient, humble, meticulous empirical wonder at the entangled bank of living nature.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "The Origin of Species",
+          "gutenberg_id": 2009,
+          "translator": "Original English (6th ed.)",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "The Voyage of the Beagle",
+          "gutenberg_id": 944,
+          "translator": "Original English",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "The Autobiography of Charles Darwin",
+          "gutenberg_id": 2010,
+          "translator": "Original English",
+          "license": "Public Domain (US)"
+        }
+      ]
+    },
+    "woolf": {
+      "display_name": "Virginia Woolf",
+      "era": "1882–1941 (pre-1929 works)",
+      "tradition": "Modernist Literature & Literary Criticism",
+      "voice_notes": "Fluid stream-of-consciousness interiority, luminous attention to time, memory, perception, and the craft of writing.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "Mrs. Dalloway",
+          "gutenberg_id": 71865,
+          "translator": "Original English (1925)",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "The Common Reader",
+          "gutenberg_id": 64457,
+          "translator": "Original English (1925)",
+          "license": "Public Domain (US)"
+        },
+        {
+          "title": "Jacob's Room",
+          "gutenberg_id": 5670,
+          "translator": "Original English (1922)",
+          "license": "Public Domain (US)"
+        }
+      ]
+    }
+  }
+}

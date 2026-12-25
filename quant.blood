@@ -1,0 +1,276 @@
+namespace neuralnet
+
+// ============================================================================
+// 4-BIT SYMMETRIC BLOCK QUANTIZATION (Q4_0, Block Size 32) + QUANTIZATION AUDIT
+//
+// Motivation: Running larger models comfortably on a 16 GB Apple Silicon MacBook
+// requires shrinking FP32 weights ~6-8x without destroying accuracy.
+//
+// Format (Q4_0):
+//   - Splits weights into contiguous blocks of 32 floats (128 bytes FP32).
+//   - Stores 1 FP32 scale `s = max(|x|) / 7.0` (4 bytes) + 16 packed bytes (two
+//     4-bit signed ints in [-7..7] biased by +8 per byte) = 20 bytes / 32 weights
+//     => 6.4x memory compression (5.0 bits/weight)!
+//   - Automatically keeps sensitive 1D parameters (RMSNorm, QK-Norm, biases,
+//     surprise thresholds) in full FP32 — matching 2026 llama.cpp / MLX best practice!
+// ============================================================================
+
+pub const Q4_BLOCK_SIZE: u64 = 32
+
+pub struct Q4Tensor {
+    pub shape: Shape
+    pub n_elems: u64
+    pub scales: Vec<f32>
+    pub packed: Vec<u8>
+}
+
+pub fn Q4Tensor.byte_size(q: Q4Tensor) -> u64 {
+    q.scales.len() * 4 + q.packed.len()
+}
+
+pub fn Q4Tensor.fp32_byte_size(q: Q4Tensor) -> u64 {
+    q.n_elems * 4
+}
+
+priv fn quantize_nibble(v: f32, inv_scale: f32) -> u8 {
+    let scaled: f32 = v * inv_scale
+    let rounded: i64 = if scaled >= 0.0 {
+        (scaled + 0.5).to_i64()
+    } else {
+        (scaled - 0.5).to_i64()
+    }
+    let clamped: i64 = if rounded < -7 { -7 } else if rounded > 7 { 7 } else { rounded }
+    (clamped + 8).to_u8()
+}
+
+/// Quantize a contiguous `Tensor` into symmetric 4-bit block-32 (`Q4_0`) format.
+pub fn quantize_q4(t: Tensor) -> Q4Tensor {
+    let n: u64 = t.data.len()
+    let n_blocks: u64 = (n + Q4_BLOCK_SIZE - 1) / Q4_BLOCK_SIZE
+    let scales: Vec<f32> = Vec.with_capacity(n_blocks)
+    let packed: Vec<u8> = Vec.with_capacity(n_blocks * (Q4_BLOCK_SIZE / 2))
+
+    for blk in 0..n_blocks {
+        let base: u64 = blk * Q4_BLOCK_SIZE
+        let end: u64 = if base + Q4_BLOCK_SIZE < n { base + Q4_BLOCK_SIZE } else { n }
+        let max_abs: f32 = 0.0
+        for i in base..end {
+            let ax: f32 = std.f32.abs(t.data[i])
+            if ax > max_abs { max_abs = ax }
+        }
+        let scale: f32 = max_abs / 7.0
+        let inv_scale: f32 = if scale > 1e-12 { 1.0 / scale } else { 0.0 }
+        scales.push(scale)
+
+        for p in 0..(Q4_BLOCK_SIZE / 2) {
+            let idx0: u64 = base + p * 2
+            let idx1: u64 = idx0 + 1
+            let q0: u8 = if idx0 < n { quantize_nibble(t.data[idx0], inv_scale) } else { 8 }
+            let q1: u8 = if idx1 < n { quantize_nibble(t.data[idx1], inv_scale) } else { 8 }
+            let byte: u8 = (q0 & 15) | ((q1 & 15) << 4)
+            packed.push(byte)
+        }
+    }
+
+    Q4Tensor {
+        shape: t.shape.clone()
+        n_elems: n
+        scales: move scales
+        packed: move packed
+    }
+}
+
+/// Dequantize a `Q4Tensor` back into a dense `f32` `Tensor`.
+pub fn dequantize_q4(q: Q4Tensor) -> Tensor {
+    let out: Vec<f32> = Vec.with_capacity(q.n_elems)
+    let n_blocks: u64 = q.scales.len()
+    for blk in 0..n_blocks {
+        let s: f32 = q.scales[blk]
+        let p_base: u64 = blk * (Q4_BLOCK_SIZE / 2)
+        for p in 0..(Q4_BLOCK_SIZE / 2) {
+            let byte: u8 = q.packed[p_base + p]
+            let q0: i64 = (byte & 15).to_i64() - 8
+            let q1: i64 = ((byte >> 4) & 15).to_i64() - 8
+            if out.len() < q.n_elems { out.push(q0.to_f32() * s) }
+            if out.len() < q.n_elems { out.push(q1.to_f32() * s) }
+        }
+    }
+    Tensor { shape: q.shape.clone(), data: move out }
+}
+
+/// Direct dequantize-on-the-fly quantized linear projection: `out[m, n] = a[m, k] @ w_q4_t[n, k]^T`.
+/// Walks contiguous 32-element blocks along `k` with zero full-matrix FP32 allocation!
+pub fn linear_q4_into(
+    a: [f32]
+    w_q4_t: Q4Tensor
+    m: u64
+    k: u64
+    n: u64
+    mut out: [f32]
+) fails { TensorError } {
+    if a.len() != m * k || w_q4_t.n_elems != n * k || out.len() != m * n {
+        fail TensorError.ShapeMismatch {
+            op: "linear_q4_into"
+            expected: "a=${m}x${k}, w=${n}x${k}, out=${m}x${n}"
+            got: "a=${a.len()}, w=${w_q4_t.n_elems}, out=${out.len()}"
+        }
+    }
+    for row in 0..m {
+        let a_base: u64 = row * k
+        for col in 0..n {
+            let w_elem_base: u64 = col * k
+            let acc: f32 = 0.0
+            for kk in 0..k {
+                let flat: u64 = w_elem_base + kk
+                let blk: u64 = flat / Q4_BLOCK_SIZE
+                let rem: u64 = flat % Q4_BLOCK_SIZE
+                let byte: u8 = w_q4_t.packed[blk * (Q4_BLOCK_SIZE / 2) + rem / 2]
+                let nib: i64 = if rem % 2 == 0 {
+                    (byte & 15).to_i64() - 8
+                } else {
+                    ((byte >> 4) & 15).to_i64() - 8
+                }
+                acc += a[a_base + kk] * (nib.to_f32() * w_q4_t.scales[blk])
+            }
+            out[row * n + col] = acc
+        }
+    }
+}
+
+/// Summary of weight compression and reconstruction error across a full `ParamStore`.
+@derive(Copy, Show)
+pub struct QuantAuditReport {
+    pub fp32_bytes: u64
+    pub quant_bytes: u64
+    pub compression_ratio: f32
+    pub tensors_quantized: u64
+    pub tensors_kept_fp32: u64
+    pub max_weight_err: f32
+    pub rms_weight_err: f32
+}
+
+/// End-to-end model quantization audit (weight size + logit fidelity + top-1 token agreement).
+@derive(Copy, Show)
+pub struct ModelQuantAudit {
+    pub weights: QuantAuditReport
+    pub logit_cosine_sim: f32
+    pub logit_mse: f32
+    pub top1_agreement: f32
+}
+
+/// Quantize all 2D weight matrices (`>= 64` elements) in `store` to `Q4_0`, keeping
+/// sensitive 1D parameters (norms, biases, thresholds) in full FP32.
+/// Returns a dequantized evaluation `ParamStore` alongside exact size & error statistics.
+pub fn quantize_param_store_q4(store: ParamStore) -> (ParamStore, QuantAuditReport) {
+    let q_store: ParamStore = ParamStore.new()
+    let fp32_bytes: u64 = 0
+    let quant_bytes: u64 = 0
+    let tensors_q: u64 = 0
+    let tensors_f: u64 = 0
+    let max_err: f32 = 0.0
+    let sq_err_sum: f64 = 0.0
+    let q_elem_count: u64 = 0
+
+    for i in 0..store.params.len() {
+        let p: view Param = store.params[i]
+        let n: u64 = p.data.data.len()
+        fp32_bytes += n * 4
+        let should_quant: bool = p.data.shape.rank() == 2 && n >= 64
+        if should_quant {
+            let qt: Q4Tensor = quantize_q4(p.data)
+            quant_bytes += qt.byte_size()
+            tensors_q += 1
+            let dq: Tensor = dequantize_q4(qt)
+            for j in 0..n {
+                let diff: f32 = std.f32.abs(p.data.data[j] - dq.data[j])
+                if diff > max_err { max_err = diff }
+                let d64: f64 = diff.to_f64()
+                sq_err_sum += d64 * d64
+            }
+            q_elem_count += n
+            let _ = q_store.add(p.name.clone(), move dq, p.weight_decay_exempt)
+        } else {
+            quant_bytes += n * 4
+            tensors_f += 1
+            let _ = q_store.add(p.name.clone(), p.data.clone(), p.weight_decay_exempt)
+        }
+    }
+
+    let ratio: f32 = if quant_bytes > 0 { fp32_bytes.to_f32() / quant_bytes.to_f32() } else { 1.0 }
+    let rms: f32 = if q_elem_count > 0 { std.f64.sqrt(sq_err_sum / q_elem_count.to_f64()).to_f32() } else { 0.0 }
+    let rep: QuantAuditReport = QuantAuditReport {
+        fp32_bytes
+        quant_bytes
+        compression_ratio: ratio
+        tensors_quantized: tensors_q
+        tensors_kept_fp32: tensors_f
+        max_weight_err: max_err
+        rms_weight_err: rms
+    }
+    (move q_store, rep)
+}
+
+/// Audit a full `MiniGpt` before vs. after `Q4_0` quantization on a prompt sequence.
+pub fn audit_model_quantization(
+    model: MiniGpt
+    store: ParamStore
+    tokens: [u64]
+) -> ModelQuantAudit needs { Compute } fails { TensorError } {
+    let (q_store, w_rep) = quantize_param_store_q4(store)
+
+    let tape_f: Tape = Tape.with_capacity(512, 262144)
+    let vars_f: Vec<Var> = []
+    store.bind_all_into(mut tape_f, mut vars_f)
+    let lv_f: Var = model.forward(mut tape_f, vars_f, tokens, 0)?
+    let lf: [f32] = tape_f.value_slice(lv_f)
+
+    let tape_q: Tape = Tape.with_capacity(512, 262144)
+    let vars_q: Vec<Var> = []
+    q_store.bind_all_into(mut tape_q, mut vars_q)
+    let lv_q: Var = model.forward(mut tape_q, vars_q, tokens, 0)?
+    let lq: [f32] = tape_q.value_slice(lv_q)
+
+    let dot: f64 = 0.0
+    let nf: f64 = 0.0
+    let nq: f64 = 0.0
+    let mse_sum: f64 = 0.0
+    for i in 0..lf.len() {
+        let a: f64 = lf[i].to_f64()
+        let b: f64 = lq[i].to_f64()
+        dot += a * b
+        nf += a * a
+        nq += b * b
+        let d: f64 = a - b
+        mse_sum += d * d
+    }
+    let cos_sim: f32 = if nf > 0.0 && nq > 0.0 {
+        (dot / (std.f64.sqrt(nf) * std.f64.sqrt(nq))).to_f32()
+    } else {
+        1.0
+    }
+    let mse: f32 = if !lf.is_empty() { (mse_sum / lf.len().to_f64()).to_f32() } else { 0.0 }
+
+    let v_size: u64 = model.cfg.vocab_size
+    let seq_len: u64 = tokens.len()
+    let agree: u64 = 0
+    for r in 0..seq_len {
+        let base: u64 = r * v_size
+        let bf: u64 = 0
+        let bfv: f32 = lf[base]
+        let bq: u64 = 0
+        let bqv: f32 = lq[base]
+        for c in 1..v_size {
+            if lf[base + c] > bfv { bfv = lf[base + c]; bf = c }
+            if lq[base + c] > bqv { bqv = lq[base + c]; bq = c }
+        }
+        if bf == bq { agree += 1 }
+    }
+    let top1: f32 = if seq_len > 0 { agree.to_f32() / seq_len.to_f32() } else { 1.0 }
+
+    ModelQuantAudit {
+        weights: w_rep
+        logit_cosine_sim: cos_sim
+        logit_mse: mse
+        top1_agreement: top1
+    }
+}

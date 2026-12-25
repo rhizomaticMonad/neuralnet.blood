@@ -1,0 +1,506 @@
+namespace neuralnet
+
+/// Minimal deterministic byte/character tokenizer built directly from a corpus.
+pub struct CharTokenizer {
+    pub id_to_byte: Vec<u8>
+    pub byte_to_id: Vec<u64>
+    pub vocab_size: u64
+}
+
+pub fn CharTokenizer.from_text(text: str) -> CharTokenizer {
+    let seen: Vec<bool> = Vec.with_capacity(256)
+    for _ in 0..256 { seen.push(false) }
+    let bytes: [u8] = text
+    for i in 0..bytes.len() {
+        seen[bytes[i].to_u64()] = true
+    }
+    let id_to_byte: Vec<u8> = []
+    let byte_to_id: Vec<u64> = Vec.with_capacity(256)
+    for _ in 0..256 { byte_to_id.push(0) }
+    for b in 0..256 {
+        if seen[b] {
+            let id: u64 = id_to_byte.len()
+            id_to_byte.push(b.to_u8())
+            byte_to_id[b] = id
+        }
+    }
+    let vocab_size: u64 = id_to_byte.len()
+    CharTokenizer {
+        id_to_byte: move id_to_byte
+        byte_to_id: move byte_to_id
+        vocab_size
+    }
+}
+
+pub fn CharTokenizer.encode(tok: CharTokenizer, text: str) -> Vec<u64> {
+    let bytes: [u8] = text
+    let out: Vec<u64> = Vec.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        out.push(tok.byte_to_id[bytes[i].to_u64()])
+    }
+    out
+}
+
+pub fn CharTokenizer.decode(tok: CharTokenizer, ids: [u64]) -> str {
+    let raw: Vec<u8> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        let id: u64 = ids[i]
+        if id < tok.id_to_byte.len() {
+            raw.push(tok.id_to_byte[id])
+        }
+    }
+    std.text.from_utf8_lossy(raw)
+}
+
+/// Sequence mixer choice inside `TransformerBlock`.
+/// Enables apples-to-apples ablations across quadratic Attention, linear FixedDeltaNet,
+/// and our Surprise-Gated Crystallizing `SurpriseDeltaNet`!
+@derive(Copy, Eq, Show)
+pub enum MixerKind {
+    CausalGqa
+    FixedDeltaNet
+    SurpriseDeltaNet
+    GatedDeltaNet2
+    SurpriseGdn2
+}
+
+/// Configuration for a 2026 Frontier Mini-GPT / Looped Recursive Reasoning Core.
+/// Setting `n_loops > 1` turns the shared core block into a recursive reasoning loop
+/// (TRM / Ouro / InfiLoop style) — deeper effective thinking with ZERO extra parameters!
+@derive(Show)
+pub struct GptConfig {
+    pub vocab_size: u64
+    pub model_dim: u64
+    pub n_heads: u64
+    pub n_kv_heads: u64
+    pub ff_dim: u64
+    pub n_layers: u64 = 1
+    pub n_loops: u64 = 1
+    pub engram_slots: u64 = 0
+    pub mixer: MixerKind = .CausalGqa
+    pub use_infiloop: bool = false
+    pub use_jepa: bool = false
+    pub rope_theta: f32 = 10000.0
+    pub rms_eps: f32 = 1e-6
+}
+
+/// Modern 2026 Transformer Block:
+/// Pre-Norm RMSNorm -> GQA (with Per-Head QK-Norm + RoPE) -> Residual
+/// Pre-Norm RMSNorm -> SwiGLU FFN -> Residual
+@derive(Show)
+pub struct TransformerBlock {
+    pub attn_norm: RmsNorm
+    pub wq: Linear
+    pub wk: Linear
+    pub wv: Linear
+    pub wo: Linear
+    pub q_norm: ParamId
+    pub k_norm: ParamId
+    pub delta_beta: Option<ParamId>
+    pub delta_decay: Option<ParamId>
+    pub delta_thresh: Option<ParamId>
+    pub w_alpha: Option<Linear>
+    pub w_erase: Option<Linear>
+    pub w_write: Option<Linear>
+    pub ffn_norm: RmsNorm
+    pub ffn: SwiGlu
+    pub n_heads: u64
+    pub n_kv_heads: u64
+    pub mixer: MixerKind
+    pub rope_theta: f32
+    pub rms_eps: f32
+}
+
+pub fn TransformerBlock.init(mut store: ParamStore, name: str, cfg: GptConfig) -> TransformerBlock needs { Rng } {
+    let head_dim: u64 = cfg.model_dim / cfg.n_heads
+    let is_delta: bool = cfg.mixer is .FixedDeltaNet | .SurpriseDeltaNet
+    let is_gdn2: bool = cfg.mixer is .GatedDeltaNet2 | .SurpriseGdn2
+    let is_linear: bool = is_delta || is_gdn2
+    let eff_kv_heads: u64 = if is_linear { cfg.n_heads } else { cfg.n_kv_heads }
+    let kv_dim: u64 = eff_kv_heads * head_dim
+    let kv_axis: str = if is_linear { "q_dim" } else { "kv_dim" }
+    let attn_norm: RmsNorm = RmsNorm.init(mut store, "${name}.attn_norm", "model", cfg.model_dim, cfg.rms_eps)
+    let wq: Linear = Linear.init(mut store, "${name}.wq", "model", cfg.model_dim, "q_dim", cfg.model_dim, false)
+    let wk: Linear = Linear.init(mut store, "${name}.wk", "model", cfg.model_dim, kv_axis, kv_dim, false)
+    let wv: Linear = Linear.init(mut store, "${name}.wv", "model", cfg.model_dim, kv_axis, kv_dim, false)
+    let wo: Linear = Linear.init(mut store, "${name}.wo", "q_dim", cfg.model_dim, "model", cfg.model_dim, false)
+    let q_norm: ParamId = store.add("${name}.q_norm", Tensor.ones(Shape.d1("head_dim", head_dim)), true)
+    let k_norm: ParamId = store.add("${name}.k_norm", Tensor.ones(Shape.d1("head_dim", head_dim)), true)
+
+    let delta_beta: Option<ParamId> = if is_delta {
+        .Some(store.add("${name}.delta_beta", Tensor.full(Shape.d1("head", cfg.n_heads), 0.5), true))
+    } else {
+        .None
+    }
+    let delta_decay: Option<ParamId> = if is_delta {
+        .Some(store.add("${name}.delta_decay", Tensor.full(Shape.d1("head", cfg.n_heads), -1.0), true))
+    } else {
+        .None
+    }
+    let delta_thresh: Option<ParamId> = if is_linear {
+        let th: Vec<f32> = Vec.with_capacity(cfg.n_heads)
+        for h in 0..cfg.n_heads {
+            let frac: f32 = if cfg.n_heads > 1 { h.to_f32() / (cfg.n_heads - 1).to_f32() } else { 0.5 }
+            th.push(-1.2 + 2.0 * frac)
+        }
+        let th_t: Tensor = Tensor { shape: Shape.d1("head", cfg.n_heads), data: move th }
+        .Some(store.add("${name}.delta_thresh", move th_t, true))
+    } else {
+        .None
+    }
+
+    // Decoupled per-token channel-wise gates for May 2026 Gated DeltaNet-2 (`arXiv:2605.22791`)
+    let w_alpha: Option<Linear> = if is_gdn2 {
+        let la: Linear = Linear.init(mut store, "${name}.w_alpha", "model", cfg.model_dim, "q_dim", cfg.model_dim, true)
+        // Bias alpha toward high retention (~sigmoid(2.0) = 0.88) at init!
+        if la.bias is .Some(b_id) {
+            for elem in mut store.params[b_id.id].data.data { elem = 2.0 }
+        }
+        .Some(la)
+    } else {
+        .None
+    }
+    let w_erase: Option<Linear> = if is_gdn2 {
+        .Some(Linear.init(mut store, "${name}.w_erase", "model", cfg.model_dim, "q_dim", cfg.model_dim, true))
+    } else {
+        .None
+    }
+    let w_write: Option<Linear> = if is_gdn2 {
+        .Some(Linear.init(mut store, "${name}.w_write", "model", cfg.model_dim, "q_dim", cfg.model_dim, true))
+    } else {
+        .None
+    }
+
+    let ffn_norm: RmsNorm = RmsNorm.init(mut store, "${name}.ffn_norm", "model", cfg.model_dim, cfg.rms_eps)
+    let ffn: SwiGlu = SwiGlu.init(mut store, "${name}.ffn", "model", cfg.model_dim, "ff", cfg.ff_dim)
+    TransformerBlock {
+        attn_norm
+        wq
+        wk
+        wv
+        wo
+        q_norm
+        k_norm
+        delta_beta
+        delta_decay
+        delta_thresh
+        w_alpha
+        w_erase
+        w_write
+        ffn_norm
+        ffn
+        n_heads: cfg.n_heads
+        n_kv_heads: eff_kv_heads
+        mixer: cfg.mixer
+        rope_theta: cfg.rope_theta
+        rms_eps: cfg.rms_eps
+    }
+}
+
+pub fn TransformerBlock.forward(
+    blk: TransformerBlock
+    mut tape: Tape
+    vars: [Var]
+    x: Var
+    residual_scale: f32
+) -> Var needs { Compute } fails { TensorError } {
+    let h: Var = blk.attn_norm.forward(mut tape, vars, x)?
+    let q_raw: Var = blk.wq.forward(mut tape, vars, h)?
+    let k_raw: Var = blk.wk.forward(mut tape, vars, h)?
+    let v: Var = blk.wv.forward(mut tape, vars, h)?
+
+    // 2026 SLM stability secret: Per-Head QK-Norm BEFORE RoPE / DeltaNet!
+    let q_normed: Var = tape.rms_norm_heads(q_raw, vars[blk.q_norm.id], blk.n_heads, blk.rms_eps)?
+    let k_normed: Var = tape.rms_norm_heads(k_raw, vars[blk.k_norm.id], blk.n_kv_heads, blk.rms_eps)?
+
+    let attn_out: Var = match blk.mixer {
+        .CausalGqa => {
+            let q: Var = tape.rope(q_normed, blk.n_heads, blk.rope_theta)?
+            let k: Var = tape.rope(k_normed, blk.n_kv_heads, blk.rope_theta)?
+            tape.causal_gqa(q, k, v, blk.n_heads, blk.n_kv_heads)?
+        }
+        .FixedDeltaNet => {
+            let .Some(b_id) = blk.delta_beta else { fail TensorError.EmptyTensor { op: "delta_beta" } }
+            let .Some(d_id) = blk.delta_decay else { fail TensorError.EmptyTensor { op: "delta_decay" } }
+            let .Some(t_id) = blk.delta_thresh else { fail TensorError.EmptyTensor { op: "delta_thresh" } }
+            tape.delta_attn(q_normed, k_normed, v, vars[b_id.id], vars[d_id.id], vars[t_id.id], blk.n_heads, false)?
+        }
+        .SurpriseDeltaNet => {
+            let .Some(b_id) = blk.delta_beta else { fail TensorError.EmptyTensor { op: "delta_beta" } }
+            let .Some(d_id) = blk.delta_decay else { fail TensorError.EmptyTensor { op: "delta_decay" } }
+            let .Some(t_id) = blk.delta_thresh else { fail TensorError.EmptyTensor { op: "delta_thresh" } }
+            tape.delta_attn(q_normed, k_normed, v, vars[b_id.id], vars[d_id.id], vars[t_id.id], blk.n_heads, true)?
+        }
+        .GatedDeltaNet2 => {
+            let .Some(la) = blk.w_alpha else { fail TensorError.EmptyTensor { op: "w_alpha" } }
+            let .Some(le) = blk.w_erase else { fail TensorError.EmptyTensor { op: "w_erase" } }
+            let .Some(lw) = blk.w_write else { fail TensorError.EmptyTensor { op: "w_write" } }
+            let .Some(t_id) = blk.delta_thresh else { fail TensorError.EmptyTensor { op: "delta_thresh" } }
+            let alpha_r: Var = la.forward(mut tape, vars, h)?
+            let erase_r: Var = le.forward(mut tape, vars, h)?
+            let write_r: Var = lw.forward(mut tape, vars, h)?
+            tape.gdn2_attn(q_normed, k_normed, v, alpha_r, erase_r, write_r, vars[t_id.id], blk.n_heads, false)?
+        }
+        .SurpriseGdn2 => {
+            let .Some(la) = blk.w_alpha else { fail TensorError.EmptyTensor { op: "w_alpha" } }
+            let .Some(le) = blk.w_erase else { fail TensorError.EmptyTensor { op: "w_erase" } }
+            let .Some(lw) = blk.w_write else { fail TensorError.EmptyTensor { op: "w_write" } }
+            let .Some(t_id) = blk.delta_thresh else { fail TensorError.EmptyTensor { op: "delta_thresh" } }
+            let alpha_r: Var = la.forward(mut tape, vars, h)?
+            let erase_r: Var = le.forward(mut tape, vars, h)?
+            let write_r: Var = lw.forward(mut tape, vars, h)?
+            tape.gdn2_attn(q_normed, k_normed, v, alpha_r, erase_r, write_r, vars[t_id.id], blk.n_heads, true)?
+        }
+    }
+    let proj: Var = blk.wo.forward(mut tape, vars, attn_out)?
+    let scaled_proj: Var = if residual_scale != 1.0 { tape.scale(proj, residual_scale)? } else { proj }
+    let x1: Var = tape.add(x, scaled_proj)?
+
+    let h2: Var = blk.ffn_norm.forward(mut tape, vars, x1)?
+    let ffn_out: Var = blk.ffn.forward(mut tape, vars, h2)?
+    let scaled_ffn: Var = if residual_scale != 1.0 { tape.scale(ffn_out, residual_scale)? } else { ffn_out }
+    tape.add(x1, scaled_ffn)?
+}
+
+/// Complete Mini-GPT with native **Looped Recursive Reasoning Core** support.
+/// When `cfg.n_loops > 1`, input embeddings are re-injected (`h + x0`, TRM/Ouro style)
+/// and each recurrent loop scales its residual step by `1 / sqrt(n_loops)` (InfiLoop-style stability).
+pub struct MiniGpt {
+    pub cfg: GptConfig
+    pub tok_emb: ParamId
+    pub engram: Option<EngramMemory>
+    pub loop_emb: Option<ParamId>
+    pub loop_scorer: Option<Linear>
+    pub jepa_pred: Option<Linear>
+    pub blocks: Vec<TransformerBlock>
+    pub final_norm: RmsNorm
+    pub lm_head: Linear
+}
+
+pub fn MiniGpt.init(mut store: ParamStore, cfg: GptConfig) -> MiniGpt needs { Rng } {
+    let emb_std: f32 = 1.0 / std.f32.sqrt(cfg.model_dim.to_f32())
+    let emb_tensor: Tensor = Tensor.randn(Shape.d2("vocab", cfg.vocab_size, "model", cfg.model_dim), emb_std)
+    let tok_emb: ParamId = store.add("tok_emb", move emb_tensor, true)
+    let engram: Option<EngramMemory> = if cfg.engram_slots > 0 {
+        .Some(EngramMemory.init(mut store, "engram", cfg.engram_slots, cfg.model_dim, 0.5))
+    } else {
+        .None
+    }
+    let loop_emb: Option<ParamId> = if cfg.n_loops > 1 {
+        let le: Tensor = Tensor.randn(Shape.d2("loop", cfg.n_loops, "model", cfg.model_dim), 0.05)
+        .Some(store.add("loop_emb", move le, true))
+    } else {
+        .None
+    }
+    let loop_scorer: Option<Linear> = if cfg.use_infiloop && cfg.n_loops > 1 {
+        .Some(Linear.init(mut store, "infiloop_scorer", "model", cfg.model_dim, "score", 1, true))
+    } else {
+        .None
+    }
+    let jepa_pred: Option<Linear> = if cfg.use_jepa {
+        .Some(Linear.init(mut store, "jepa_pred", "model", cfg.model_dim, "model", cfg.model_dim, false))
+    } else {
+        .None
+    }
+
+    let blocks: Vec<TransformerBlock> = Vec.with_capacity(cfg.n_layers)
+    for l in 0..cfg.n_layers {
+        blocks.push(TransformerBlock.init(mut store, "layer$l", cfg))
+    }
+    let final_norm: RmsNorm = RmsNorm.init(mut store, "final_norm", "model", cfg.model_dim, cfg.rms_eps)
+    let lm_head: Linear = Linear.init(mut store, "lm_head", "model", cfg.model_dim, "vocab", cfg.vocab_size, false)
+    MiniGpt {
+        cfg: cfg.clone()
+        tok_emb
+        engram
+        loop_emb
+        loop_scorer
+        jepa_pred
+        blocks: move blocks
+        final_norm
+        lm_head
+    }
+}
+
+/// Core forward pass returning `(logits_var, final_hidden_var)` so callers can attach
+/// an auxiliary `LLM-JEPA` latent-prediction loss with zero extra inference overhead.
+pub fn MiniGpt.forward_hidden(
+    model: MiniGpt
+    mut tape: Tape
+    vars: [Var]
+    tokens: [u64]
+    loop_override: u64
+) -> (Var, Var) needs { Compute } fails { TensorError } {
+    let loops: u64 = if loop_override > 0 { loop_override } else { model.cfg.n_loops }
+    let x0: Var = tape.embedding(vars[model.tok_emb.id], tokens)?
+    if model.engram is .Some(mem) {
+        let slots: Vec<u64> = []
+        engram_hash_bigrams(tokens, mem.n_slots, mut slots)
+        let mem_vec: Var = mem.lookup(mut tape, vars, slots)?
+        x0 = tape.add(x0, mem_vec)?
+    }
+    let h: Var = x0
+    let res_scale: f32 = if loops > 1 {
+        1.0 / std.f32.sqrt(loops.to_f32())
+    } else {
+        1.0
+    }
+    // InfiLoop (`arXiv:2610.11570`) streaming denominator D_t for content-weighted loop residual!
+    let infi_beta: f32 = 0.75
+    let infi_denom: f32 = 1.0
+
+    for loop_idx in 0..loops {
+        let h_in: Var = h
+        if loop_idx > 0 {
+            h_in = tape.add(h_in, tape.scale(x0, 0.25)?)?
+        }
+        if model.loop_emb is .Some(le_id) {
+            let slot: u64 = if loop_idx < model.cfg.n_loops { loop_idx } else { model.cfg.n_loops - 1 }
+            let step_vec_ids: [u64; 1] = [slot]
+            let step_row: Var = tape.embedding(vars[le_id.id], step_vec_ids)?
+            let step_bias: Var = tape.reshape_row_to_1d(step_row)?
+            h_in = tape.add_bias(h_in, step_bias)?
+        }
+        let z: Var = h_in
+        for l in 0..model.blocks.len() {
+            z = model.blocks[l].forward(mut tape, vars, z, res_scale)?
+        }
+        // InfiLoop adaptive residual: h_t = h_{t-1} + gamma_t * (z_t - h_{t-1})
+        if loop_idx > 0 && model.loop_scorer is .Some(sc_lin) {
+            let scores_v: Var = sc_lin.forward(mut tape, vars, z)?
+            let mean_score: f32 = tape.scalar_val(tape.sum(scores_v)?)? / tokens.len().to_f32()
+            let clamped: f32 = std.f32.clamp(mean_score, -4.0, 4.0)
+            let e_t: f32 = std.f32.exp(clamped)
+            let d_new: f32 = infi_beta * infi_denom + e_t
+            let gamma: f32 = e_t / d_new
+            infi_denom = d_new
+            let delta: Var = tape.sub(z, h)?
+            h = tape.add(h, tape.scale(delta, gamma)?)?
+        } else {
+            h = z
+        }
+    }
+    let normed: Var = model.final_norm.forward(mut tape, vars, h)?
+    let logits: Var = model.lm_head.forward(mut tape, vars, normed)?
+    (logits, normed)
+}
+
+/// Forward pass returning `[seq, vocab]` next-token logits.
+pub fn MiniGpt.forward(
+    model: MiniGpt
+    mut tape: Tape
+    vars: [Var]
+    tokens: [u64]
+    loop_override: u64
+) -> Var needs { Compute } fails { TensorError } {
+    let (logits, _h) = model.forward_hidden(mut tape, vars, tokens, loop_override)?
+    logits
+}
+
+/// Compute optional LLM-JEPA auxiliary loss on `hidden` (returns 0.0 scalar if `use_jepa == false`).
+pub fn MiniGpt.jepa_loss(
+    model: MiniGpt
+    mut tape: Tape
+    vars: [Var]
+    hidden: Var
+) -> Option<Var> needs { Compute } fails { TensorError } {
+    if model.jepa_pred is .Some(pred_lin) {
+        let pred_next: Var = pred_lin.forward(mut tape, vars, hidden)?
+        .Some(tape.jepa_next_loss(pred_next, hidden, 0.1)?)
+    } else {
+        .None
+    }
+}
+
+/// Sample one next token from a logit slice using temperature + top-k sampling.
+pub fn sample_next_token_pub(logits: [f32], temperature: f32, top_k: u64) -> u64 needs { Rng } {
+    let vocab: u64 = logits.len()
+    if temperature <= 1e-4 || top_k <= 1 {
+        let best_id: u64 = 0
+        let best_v: f32 = logits[0]
+        for i in 1..vocab {
+            if logits[i] > best_v {
+                best_v = logits[i]
+                best_id = i
+            }
+        }
+        return best_id
+    }
+    // Find the k-th largest threshold cleanly for small vocabularies.
+    let k: u64 = if top_k > vocab { vocab } else { top_k }
+    let max_z: f32 = logits[0]
+    for i in 1..vocab {
+        if logits[i] > max_z { max_z = logits[i] }
+    }
+    let probs: Vec<f64> = Vec.with_capacity(vocab)
+    let sum_p: f64 = 0.0
+    let inv_temp: f64 = 1.0 / temperature.to_f64()
+    for i in 0..vocab {
+        let p: f64 = std.f64.exp(((logits[i] - max_z).to_f64()) * inv_temp)
+        probs.push(p)
+        sum_p += p
+    }
+    // Keep only top-k entries when k < vocab.
+    if k < vocab {
+        let kept: Vec<bool> = Vec.with_capacity(vocab)
+        for _ in 0..vocab { kept.push(false) }
+        for _ in 0..k {
+            let best_i: u64 = 0
+            let best_p: f64 = -1.0
+            for i in 0..vocab {
+                if !kept[i] && probs[i] > best_p {
+                    best_p = probs[i]
+                    best_i = i
+                }
+            }
+            kept[best_i] = true
+        }
+        sum_p = 0.0
+        for i in 0..vocab {
+            if kept[i] { sum_p += probs[i] } else { probs[i] = 0.0 }
+        }
+    }
+    let r: f64 = Rng.unit() * sum_p
+    let cdf: f64 = 0.0
+    for i in 0..vocab {
+        cdf += probs[i]
+        if cdf >= r { return i }
+    }
+    vocab - 1
+}
+
+/// Autoregressively generate `max_new_tokens` from a text prompt!
+pub fn MiniGpt.generate(
+    model: MiniGpt
+    store: ParamStore
+    tok: CharTokenizer
+    prompt: str
+    max_new_tokens: u64
+    max_ctx: u64
+    temperature: f32
+    top_k: u64
+    loop_override: u64
+) -> str needs { Compute, Rng } fails { TensorError } {
+    let ids: Vec<u64> = tok.encode(prompt)
+    if ids.is_empty() { return "" }
+    let tape: Tape = Tape.with_capacity(256, 131072)
+    let vars: Vec<Var> = Vec.with_capacity(store.params.len())
+    let window: Vec<u64> = Vec.with_capacity(max_ctx)
+
+    for _ in 0..max_new_tokens {
+        tape.reset()
+        store.bind_all_into(mut tape, mut vars)
+        window.clear()
+        let start: u64 = if ids.len() > max_ctx { ids.len() - max_ctx } else { 0 }
+        for i in start..ids.len() {
+            window.push(ids[i])
+        }
+        let logits_v: Var = model.forward(mut tape, vars, window, loop_override)?
+        let all_logits: [f32] = tape.value_slice(logits_v)
+        let v_size: u64 = model.cfg.vocab_size
+        let last_off: u64 = (window.len() - 1) * v_size
+        let next_id: u64 = sample_next_token_pub(all_logits[last_off..(last_off + v_size)], temperature, top_k)
+        ids.push(next_id)
+    }
+    tok.decode(ids)
+}

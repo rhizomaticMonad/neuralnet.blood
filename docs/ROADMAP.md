@@ -1,0 +1,65 @@
+# Project History & Roadmap — `neuralnet.blood` & The Living Library
+
+A single-page record of **where we came from** (verified milestones), **what we are testing
+next**, and the **falsifiable decision gates** guiding our zero-dollar + Google Colab Ultra
+A100 + 16 GB MacBook workflow.
+
+---
+
+## Part 1: Verified History of Work
+
+| Version / Milestone | What Was Built & Verified | Key Measured Result |
+|---|---|---|
+| **`v0.1` -> `v0.2` (Core Engine)** | Zero-dependency Blood Lang autograd, flat-slab `f32` `Tape`, Named Axes, `NanGuard`, `Rng.Seeded`, 4×16 AVX2 `f32x8` GEMM. | `53.14 GFLOP/s` single-core GEMM; `0` heap allocs / `0` buffer copies (`@budget` proved). |
+| **`v0.3` -> `v0.5` (Frontier Primitives)** | `MiniGpt` (RoPE, GQA, QK-Norm, SwiGLU, Looped Core), streaming `KvCache` + O(1) `rewind()`, lossless `BpeTokenizer`, `Muon` + `WSD`, `.safetensors`, DeepSeek `mHC` / `Engram` / `GRPO+RLVR`, Adaptive-Depth early exit. | KV-cache `15.6×` faster; Engram `-26%` eval loss; GRPO `2/4 -> 4/4`; Adaptive-Depth saves `59.5%` loops. |
+| **`v0.6` -> `v0.8` (2026 Architecture Lab)** | Analytical BPTT + `gradcheck` for May 2026 `GatedDeltaNet-2`, our decoupled `SurpriseGDN2`, Oct 2026 `InfiLoop`, `LLM-JEPA`, `GradAccum (batch=8)`, 6-way fair championship + 2×2 causal factorial ablation (`78` runs in `runs.jsonl`). | `GDN2 + InfiLoop + JEPA (1-L × 2, 9.3K params)` beats 2-L `CausalGQA (12.6K)` on all 3 tasks; **`+32.9%` super-additive synergy** & `11×` lower variance on 32-tok boilerplate recall! |
+| **`v0.8` (16 GB Local-Agent Toolkit)** | Constrained RFC-8259 JSON Grammar FSM (`grammar.blood`) + `Q4_0` 4-bit block quantization & model audit (`quant.blood`) + A100 scaling harness (`colab/scale_a100.py`). | `100/100` valid JSON under random noise; `6.17×` weight compression with `0.9851` logit cosine sim & `95.5%` top-1 match; `29/29` tests, `0` lint findings. |
+| **`Founding Library v1` (`minds/`)** | Pure-stdlib pipeline (Project Gutenberg + Sefaria Public Domain + `--personal`), 7-Point Hygiene Auditor, `memory.sqlite` FTS5, and annotated `minds/LIBRARY.md`. | **35 minds & sacred texts** · **80 works** · **7.50M clean words (~9.90M BPE tokens)** · **91,991 passages** · `6.67 MB` non-author junk stripped · **0 boilerplate leaks**. |
+
+---
+
+## Part 2: Active Tracks & Falsifiable Decision Gates
+
+We run **three cleanly separated tracks** so architecture research, Mind Cartridge training,
+and the `aimodel.blood` voice-note studio never tangle together.
+
+### Track A — 2026 Sequence Architecture Scaling (Colab Ultra A100)
+* **Goal:** Test whether our CPU findings (`GDN2 + InfiLoop + JEPA` synergy & `SurpriseGDN2` crystallization) hold at `2M–20M` parameters and `512–2,048` context.
+* **Ready Now:** [colab/scale_a100.py](file:///home/jordan-unix/code/neuralnet.blood/colab/scale_a100.py) + [colab/README.md](file:///home/jordan-unix/code/neuralnet.blood/colab/README.md).
+* **Gate A1 (Sanity — 2 min on A100):** `--scale nano` matches Blood CPU trends and writes atomic `.safetensors` + plots to Google Drive.
+* **Gate A2 (Scaling — 15 min on A100):** `--scale small` (~2M params, 384-tok haystack). Append full multi-seed table (`mean ± std` + post-`Q4_0` drift) as `EXP-005` in `RESEARCH_LOG.md`.
+* **Gate A3 (Long-Context Novelty — ~60 min on A100):** `--scale medium` (~15M params, 1,536-tok haystack). Decide honestly whether `SurpriseGDN2` earns a permanent place over `GatedDeltaNet-2` at scale.
+
+### Track B — The Mind Cartridge Factory & Pure Micro-Minds (Colab A100 + MacBook MLX)
+* **Goal:** Turn the audited 35-mind Founding Library into shareable ~30 MB conversational LoRA Mind Cartridges (plus optional pure from-scratch micro-minds) that genuinely sound and think like the author — verified against our frozen [eval/golden_prompts.json](file:///home/jordan-unix/code/neuralnet.blood/eval/golden_prompts.json).
+* **Step B1 (Polish & Base Selection):**
+  - Lock in ONE open-weights **4B–8B base model** verified to run smoothly on a 16 GB Apple Silicon MacBook via `mlx-lm` AND fine-tune fast on Colab A100.
+  - Benchmark `FermionResearch/Neutrino-2` (4.8 GB, 131k KV context) as an instant zero-training RAG baseline on the MacBook.
+* **Step B2 (Single-Mind Vertical Slice — Pick ONE Mind First: e.g. `dubois`, `jung`, or `marcus_aurelius`):**
+  - Build `colab/train_mind.py` supporting:
+    1. **Mode A:** Pure from-scratch single-author micro-mind (~10M–20M params, ~15 min on A100).
+    2. **Mode B:** Stage-1 CPT (+ Active Reading study expansion) -> Stage-2 Response-Only Grounded Socratic SFT -> ~30 MB `adapter.safetensors` + `lineage.json` + Model Card.
+* **Gate B3 (Mandatory Blind Fidelity Check BEFORE Scaling to 35 Minds!):**
+  - Run all 15 frozen prompts in [eval/golden_prompts.json](file:///home/jordan-unix/code/neuralnet.blood/eval/golden_prompts.json) across:
+    1. Base Model + plain 3-line system prompt
+    2. Base Model + `memory.sqlite` verbatim RAG (no LoRA)
+    3. **Base Model + Mind Cartridge LoRA + `memory.sqlite` verbatim RAG**
+  - **Pass Criterion:** #3 must unmistakably beat #1 and #2 on voice authenticity, zero corporate chatbot leakage (`0%` `"As an AI..."`), verbatim quote grounding, and thoughtful engagement with modern voice-note prompts.
+* **Step B4 (Scale & Share):**
+  - Once Gate B3 passes, batch-train the Founding Library tiers on Colab Ultra A100 and publish clean Hugging Face Mind Cartridges using [docs/MODEL_CARD_TEMPLATE.md](file:///home/jordan-unix/code/neuralnet.blood/docs/MODEL_CARD_TEMPLATE.md).
+
+### Track C — Private Voice-Note Studio & Personal Mind Mirror (`../aimodel.blood`)
+* **Goal:** Bring the Living Library and your own evolving Personal Mind into daily life on your 16 GB MacBook — 100% private, calm, and local-first.
+* **Integration Seams into `../aimodel.blood`:**
+  1. `Source.VoiceNotes`: Watch a local folder of iPhone/Mac voice memos (`.m4a`/`.wav`), transcribe locally via `mlx-whisper` / `whisper.cpp` into dated Markdown transcripts.
+  2. `Tools.MindMemory`: Expose any built `minds/data/<mind>/memory.sqlite` (and your personal `memory.sqlite`) as a `ReadOnly` verbatim citation tool.
+  3. `service Llm`: Add `Llm.Local` pointing to your MacBook's `mlx-lm` / `Neutrino-2` / `neuralnet.blood` server with hot-swappable Mind Cartridges (including multi-mind dialogues!).
+  4. **Local Personal Mind Loop (ADR-07):** Run `build_mind_corpus.py --personal me --input-dir <transcripts>` + local `mlx-lm` LoRA update right on your MacBook so your own words accumulate into a private conversational mirror without ever leaving your machine.
+
+---
+
+## Immediate Next Actions (Next Session)
+
+1. **Test `colab/scale_a100.py --scale small`** on Google Colab Ultra A100 and log `EXP-005` in `RESEARCH_LOG.md`.
+2. **Choose our first Vertical-Slice Mind** (`jung`, `dubois`, or `marcus_aurelius`) + **shared 4B–8B MacBook-friendly base model**, and build `colab/train_mind.py` + the Stage-2 Active Reading / Socratic SFT pipeline.
+3. **Run Gate B3** (blind 15-prompt comparison on [eval/golden_prompts.json](file:///home/jordan-unix/code/neuralnet.blood/eval/golden_prompts.json)) before scaling the cartridge factory across all 35 minds.

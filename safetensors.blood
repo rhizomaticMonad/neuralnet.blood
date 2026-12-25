@@ -1,0 +1,198 @@
+namespace neuralnet
+
+/// Errors raised while decoding or validating a Hugging Face Safetensors payload.
+@derive(Show)
+pub enum SafetensorsError {
+    Truncated { message: str }
+    InvalidHeader { message: str }
+    UnsupportedDtype { name: str, dtype: str }
+    ShapeMismatch { name: str, expected: str, got: str }
+    BoundsViolation { name: str, start: u64, end: u64, data_len: u64 }
+    MissingTensor { name: str }
+}
+
+priv fn read_u64_le(bytes: [u8], at: u64) -> u64 {
+    let b0: u64 = bytes[at].to_u64()
+    let b1: u64 = bytes[at + 1].to_u64() << 8
+    let b2: u64 = bytes[at + 2].to_u64() << 16
+    let b3: u64 = bytes[at + 3].to_u64() << 24
+    let b4: u64 = bytes[at + 4].to_u64() << 32
+    let b5: u64 = bytes[at + 5].to_u64() << 40
+    let b6: u64 = bytes[at + 6].to_u64() << 48
+    let b7: u64 = bytes[at + 7].to_u64() << 56
+    b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
+}
+
+priv fn read_u32_le(bytes: [u8], at: u64) -> u32 {
+    let b0: u32 = bytes[at].to_u32()
+    let b1: u32 = bytes[at + 1].to_u32() << 8
+    let b2: u32 = bytes[at + 2].to_u32() << 16
+    let b3: u32 = bytes[at + 3].to_u32() << 24
+    b0 | b1 | b2 | b3
+}
+
+/// Encode every parameter in `store` into the standard Hugging Face `.safetensors` binary format.
+/// Stores `F32` little-endian tensors plus `__metadata__` preserving our named-axis labels.
+pub fn encode_safetensors(store: ParamStore) -> Vec<u8> {
+    let hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    hdr.push_str("{\"__metadata__\":{\"format\":\"neuralnet.blood\",\"version\":\"0.4\"")
+    for i in 0..store.params.len() {
+        hdr.push_str(",\"axes.")
+        hdr.push_str(store.params[i].name)
+        hdr.push_str("\":\"")
+        for a in 0..store.params[i].data.shape.axes.len() {
+            if a > 0 { hdr.push_byte(',') }
+            hdr.push_str(store.params[i].data.shape.axes[a].name)
+        }
+        hdr.push_byte('"')
+    }
+    hdr.push_byte('}')
+
+    let byte_off: u64 = 0
+    for i in 0..store.params.len() {
+        let n_bytes: u64 = store.params[i].data.data.len() * 4
+        let end_off: u64 = byte_off + n_bytes
+        hdr.push_str(",\"")
+        hdr.push_str(store.params[i].name)
+        hdr.push_str("\":{\"dtype\":\"F32\",\"shape\":[")
+        for a in 0..store.params[i].data.shape.axes.len() {
+            if a > 0 { hdr.push_byte(',') }
+            hdr.push_u64(store.params[i].data.shape.axes[a].size)
+        }
+        hdr.push_str("],\"data_offsets\":[")
+        hdr.push_u64(byte_off)
+        hdr.push_byte(',')
+        hdr.push_u64(end_off)
+        hdr.push_str("]}")
+        byte_off = end_off
+    }
+    hdr.push_byte('}')
+
+    let header_len: u64 = hdr.len()
+    let total_bytes: u64 = 8 + header_len + byte_off
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_bytes)
+    out.push_u64_le(header_len)
+    out.push_bytes(hdr.view_of())
+
+    for i in 0..store.params.len() {
+        let data: [f32] = store.params[i].data.data
+        for j in 0..data.len() {
+            out.push_u32_le(std.f32.to_bits(data[j]))
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Strictly validate and load `F32` weights from a Safetensors byte slice into `store`.
+/// Overflow-checked and bounds-checked on every tensor offset—zero C++ parser CVE surface.
+pub fn load_safetensors_into(bytes: [u8], mut store: ParamStore) fails { SafetensorsError } {
+    if bytes.len() < 8 {
+        fail SafetensorsError.Truncated { message: "file shorter than 8-byte header length prefix" }
+    }
+    let header_len: u64 = read_u64_le(bytes, 0)
+    if header_len == 0 || header_len > bytes.len() - 8 {
+        fail SafetensorsError.Truncated {
+            message: "header_len=$header_len exceeds available payload (${bytes.len() - 8} bytes)"
+        }
+    }
+    let data_base: u64 = 8 + header_len
+    let data_len: u64 = bytes.len() - data_base
+    let header_slice: [u8] = bytes[8..data_base]
+    let root: std.json.Cursor = std.json.Cursor.new(header_slice)
+
+    for i in 0..store.params.len() {
+        let pname: str = store.params[i].name.clone()
+        let entry: std.json.Cursor = try {
+            root.field(pname)?
+        } catch {
+            std.json.Bad { .. } => fail SafetensorsError.MissingTensor { name: pname.clone() }
+        }
+        let dtype: str = try {
+            entry.field("dtype")?.as_str()?
+        } catch {
+            std.json.Bad { .. } => fail SafetensorsError.InvalidHeader { message: "missing dtype for $pname" }
+        }
+        if dtype != "F32" {
+            fail SafetensorsError.UnsupportedDtype { name: pname.clone(), dtype: move dtype }
+        }
+        let shape_cur: std.json.Cursor = try {
+            entry.field("shape")?
+        } catch {
+            std.json.Bad { .. } => fail SafetensorsError.InvalidHeader { message: "missing shape for $pname" }
+        }
+        let parsed_dims: Vec<u64> = []
+        loop {
+            let elem_opt: Option<std.json.Cursor> = try {
+                shape_cur.next_elem()?
+            } catch {
+                std.json.Bad { .. } => fail SafetensorsError.InvalidHeader { message: "bad shape array for $pname" }
+            }
+            let .Some(el) = elem_opt else { break }
+            let d: u64 = try {
+                el.as_u64()?
+            } catch {
+                std.json.Bad { .. } => fail SafetensorsError.InvalidHeader { message: "non-u64 dim for $pname" }
+            }
+            parsed_dims.push(d)
+        }
+        let expected_rank: u64 = store.params[i].data.shape.axes.len()
+        let shape_ok: bool = parsed_dims.len() == expected_rank
+        if shape_ok {
+            for a in 0..expected_rank {
+                if parsed_dims[a] != store.params[i].data.shape.axes[a].size {
+                    shape_ok = false
+                }
+            }
+        }
+        if !shape_ok {
+            fail SafetensorsError.ShapeMismatch {
+                name: pname.clone()
+                expected: store.params[i].data.shape.describe()
+                got: "rank=${parsed_dims.len()}"
+            }
+        }
+
+        let off_cur: std.json.Cursor = try {
+            entry.field("data_offsets")?
+        } catch {
+            std.json.Bad { .. } => fail SafetensorsError.InvalidHeader { message: "missing data_offsets for $pname" }
+        }
+        let start_off: u64 = try {
+            off_cur.index(0)?.as_u64()?
+        } catch {
+            std.json.Bad { .. } => fail SafetensorsError.InvalidHeader { message: "bad start offset for $pname" }
+        }
+        let end_off: u64 = try {
+            off_cur.index(1)?.as_u64()?
+        } catch {
+            std.json.Bad { .. } => fail SafetensorsError.InvalidHeader { message: "bad end offset for $pname" }
+        }
+        let expected_bytes: u64 = store.params[i].data.data.len() * 4
+        if end_off < start_off || end_off > data_len || (end_off - start_off) != expected_bytes {
+            fail SafetensorsError.BoundsViolation {
+                name: pname.clone()
+                start: start_off
+                end: end_off
+                data_len
+            }
+        }
+        let abs_start: u64 = data_base + start_off
+        let n: u64 = store.params[i].data.data.len()
+        for j in 0..n {
+            let bits: u32 = read_u32_le(bytes, abs_start + j * 4)
+            store.params[i].data.data[j] = std.f32.from_bits(bits)
+        }
+    }
+}
+
+/// Atomically save a `ParamStore` as a standard `.safetensors` file on disk.
+pub fn save_safetensors_file(path: str, store: ParamStore) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let payload: Vec<u8> = encode_safetensors(store)
+    std.sys.Fs.write_atomic(path, payload)?
+}
+
+/// Load a `.safetensors` file from disk into `store`.
+pub fn load_safetensors_file(path: str, mut store: ParamStore) needs { std.sys.Fs } fails { std.sys.IoError, SafetensorsError } {
+    let raw: Vec<u8> = std.sys.Fs.read(path)?
+    load_safetensors_into(raw, mut store)?
+}

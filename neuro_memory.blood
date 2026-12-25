@@ -1,0 +1,354 @@
+namespace neuralnet
+
+// ============================================================================
+// ORIGINAL RESEARCH EXPERIMENT:
+// Surprise-Gated Predictive-Coding Fast-Weight Memory (`SurpriseDelta`)
+//
+// Hypothesis:
+//   Standard linear-time neural memories (Hebbian, Mamba, DeltaNet) apply a
+//   fixed per-token decay `gamma < 1` on every step. When an agent ingests
+//   dozens of redundant/predictable tokens, fixed decay wipes out earlier
+//   rare facts (`gamma^50 -> 0`).
+//
+//   Inspired by Karl Friston's Predictive Coding (Free Energy Principle),
+//   Google's Titans (surprise-driven test-time memory), and biological
+//   synaptic homeostasis:
+//     1. Predict the incoming value from current memory: `v_hat = M^T @ k`
+//     2. Measure prediction error ("surprise"): `e = v - v_hat`, `s = ||e||_2`
+//     3. Gate BOTH write plasticity `eta_t` AND forgetting decay `lambda_t`
+//        by surprise! When `s ~ 0` (boring/already-known), `lambda_t -> 0`
+//        so memory crystallizes and refuses to erase old facts!
+//     4. Enforce a homeostatic Frobenius norm ceiling `||M||_F <= max_norm`
+//        so fast weights remain bounded across arbitrarily long streams.
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum MemoryRule {
+    Hebbian
+    FixedDeltaNet
+    SurpriseDelta
+}
+
+/// Associative fast-weight memory matrix `M[d_k, d_v]` updated online at inference time.
+pub struct FastWeightMemory {
+    pub d_k: u64
+    pub d_v: u64
+    pub rule: MemoryRule
+    pub lr: f32
+    pub decay: f32
+    pub surprise_threshold: f32
+    pub surprise_sharpness: f32
+    pub max_norm: f32
+    pub weights: Vec<f32>
+    pub updates_triggered: u64
+    pub steps_seen: u64
+}
+
+pub fn FastWeightMemory.new(d_k: u64, d_v: u64, rule: MemoryRule) -> FastWeightMemory {
+    let n: u64 = d_k * d_v
+    let weights: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { weights.push(0.0) }
+    FastWeightMemory {
+        d_k
+        d_v
+        rule
+        lr: 0.85
+        decay: 0.04
+        surprise_threshold: 0.25
+        surprise_sharpness: 20.0
+        max_norm: 16.0
+        weights: move weights
+        updates_triggered: 0
+        steps_seen: 0
+    }
+}
+
+/// Recall `out[d_v] = M^T @ k` (unit-normalized key query).
+pub fn FastWeightMemory.recall(mem: FastWeightMemory, key: [f32], mut out: [f32]) {
+    let k_norm: f32 = slice_l2_norm(key).to_f32() + 1e-8
+    let inv_k: f32 = 1.0 / k_norm
+    for j in 0..mem.d_v { out[j] = 0.0 }
+    for i in 0..mem.d_k {
+        let ki: f32 = key[i] * inv_k
+        let row: u64 = i * mem.d_v
+        for j in 0..mem.d_v {
+            out[j] += ki * mem.weights[row + j]
+        }
+    }
+}
+
+/// Observe one `(key, value)` event online, returning the measured prediction surprise `||v - M^T k||_2`.
+pub fn FastWeightMemory.observe(mut mem: FastWeightMemory, key: [f32], val: [f32]) -> f32 {
+    mem.steps_seen += 1
+    let k_norm: f32 = slice_l2_norm(key).to_f32() + 1e-8
+    let inv_k: f32 = 1.0 / k_norm
+
+    // 1. Predict current belief `v_hat = M^T @ k_hat`
+    let v_hat: Vec<f32> = Vec.with_capacity(mem.d_v)
+    for _ in 0..mem.d_v { v_hat.push(0.0) }
+    for i in 0..mem.d_k {
+        let ki: f32 = key[i] * inv_k
+        let row: u64 = i * mem.d_v
+        for j in 0..mem.d_v {
+            v_hat[j] += ki * mem.weights[row + j]
+        }
+    }
+
+    // 2. Prediction error (surprise)
+    let err: Vec<f32> = Vec.with_capacity(mem.d_v)
+    let sq_err: f64 = 0.0
+    for j in 0..mem.d_v {
+        let e: f32 = val[j] - v_hat[j]
+        err.push(e)
+        let ef: f64 = e.to_f64()
+        sq_err += ef * ef
+    }
+    let surprise: f32 = std.f64.sqrt(sq_err).to_f32()
+
+    match mem.rule {
+        .Hebbian => {
+            let keep: f32 = 1.0 - mem.decay
+            for i in 0..mem.d_k {
+                let ki: f32 = key[i] * inv_k
+                let row: u64 = i * mem.d_v
+                for j in 0..mem.d_v {
+                    mem.weights[row + j] = keep * mem.weights[row + j] + mem.lr * ki * val[j]
+                }
+            }
+            mem.updates_triggered += 1
+        }
+        .FixedDeltaNet => {
+            let keep: f32 = 1.0 - mem.decay
+            for i in 0..mem.d_k {
+                let ki: f32 = key[i] * inv_k
+                let row: u64 = i * mem.d_v
+                for j in 0..mem.d_v {
+                    mem.weights[row + j] = keep * mem.weights[row + j] + mem.lr * ki * err[j]
+                }
+            }
+            mem.updates_triggered += 1
+        }
+        .SurpriseDelta => {
+            // Biological synaptic plasticity threshold (LTP refractory zone):
+            // below surprise threshold, ZERO write and ZERO decay — memory stays crystallized!
+            if surprise < mem.surprise_threshold {
+                return surprise
+            }
+            // Smooth surprise-modulated plasticity above threshold
+            let excess: f32 = surprise - mem.surprise_threshold
+            let gate: f32 = 1.0 - std.f32.exp(-mem.surprise_sharpness * excess)
+            mem.updates_triggered += 1
+            let eff_lr: f32 = mem.lr * gate
+            let eff_decay: f32 = mem.decay * gate * 0.25
+            let keep: f32 = 1.0 - eff_decay
+            for i in 0..mem.d_k {
+                let ki: f32 = key[i] * inv_k
+                let row: u64 = i * mem.d_v
+                for j in 0..mem.d_v {
+                    mem.weights[row + j] = keep * mem.weights[row + j] + eff_lr * ki * err[j]
+                }
+            }
+            // Homeostatic norm conservation (prevents runaway fast weights on infinite streams)
+            let f_norm: f32 = slice_l2_norm(mem.weights).to_f32()
+            if f_norm > mem.max_norm {
+                let scale: f32 = mem.max_norm / f_norm
+                for elem in mut mem.weights {
+                    elem *= scale
+                }
+            }
+        }
+    }
+    surprise
+}
+
+/// Metrics returned by the controlled Interference & Catastrophic-Forgetting Benchmark.
+@derive(Copy, Show)
+pub struct MemoryBenchResult {
+    pub rule: MemoryRule
+    pub cosine_sim_rare: f32
+    pub mse_rare: f32
+    pub cosine_sim_all: f32
+    pub writes_used: u64
+    pub total_steps: u64
+}
+
+priv fn cosine_similarity(a: [f32], b: [f32]) -> f32 {
+    let dot: f64 = 0.0
+    let na: f64 = 0.0
+    let nb: f64 = 0.0
+    for i in 0..a.len() {
+        let av: f64 = a[i].to_f64()
+        let bv: f64 = b[i].to_f64()
+        dot += av * bv
+        na += av * av
+        nb += bv * bv
+    }
+    let denom: f64 = std.f64.sqrt(na * nb) + 1e-12
+    (dot / denom).to_f32()
+}
+
+/// Controlled scientific benchmark testing 3 fast-weight memory rules on the exact same stream:
+///   Phase 1: Present `n_facts` (e.g. 12) novel `(key, value)` bindings (2 passes to encode).
+///   Phase 2: Bombard with `n_distractors` (e.g. 60) redundant repetitions of only the first 2 facts!
+///   Phase 3: Test recall accuracy on the remaining `n_facts - 2` **rare** facts AND all facts!
+pub fn run_memory_interference_experiment(
+    rule: MemoryRule
+    dim: u64
+    n_facts: u64
+    n_distractors: u64
+) -> MemoryBenchResult needs { Rng } {
+    // Generate `n_facts` distinct unit keys & unit values
+    let keys: Vec<Vec<f32>> = Vec.with_capacity(n_facts)
+    let vals: Vec<Vec<f32>> = Vec.with_capacity(n_facts)
+    for _ in 0..n_facts {
+        let k: Vec<f32> = Vec.with_capacity(dim)
+        let v: Vec<f32> = Vec.with_capacity(dim)
+        for _ in 0..dim {
+            k.push(Rng.normal_f32())
+            v.push(Rng.normal_f32())
+        }
+        let kn: f32 = slice_l2_norm(k).to_f32() + 1e-8
+        let vn: f32 = slice_l2_norm(v).to_f32() + 1e-8
+        for j in 0..dim {
+            k[j] /= kn
+            v[j] /= vn
+        }
+        keys.push(move k)
+        vals.push(move v)
+    }
+
+    let mem: FastWeightMemory = FastWeightMemory.new(dim, dim, rule)
+
+    // Phase 1: Learn all `n_facts` novel bindings (3 quick encoding passes)
+    for _ in 0..3 {
+        for i in 0..n_facts {
+            let _ = mem.observe(keys[i], vals[i])
+        }
+    }
+
+    // Phase 2: Catastrophic interference stress test — 60 redundant repeats of facts 0 and 1!
+    for step in 0..n_distractors {
+        let idx: u64 = step % 2
+        let _ = mem.observe(keys[idx], vals[idx])
+    }
+
+    // Phase 3: Measure recall on rare facts (2..n_facts) and all facts (0..n_facts)
+    let pred: Vec<f32> = Vec.with_capacity(dim)
+    for _ in 0..dim { pred.push(0.0) }
+    let cos_rare_sum: f64 = 0.0
+    let mse_rare_sum: f64 = 0.0
+    let cos_all_sum: f64 = 0.0
+    let rare_count: u64 = n_facts - 2
+
+    for i in 0..n_facts {
+        mem.recall(keys[i], mut pred.slice_mut(0, dim))
+        let cs: f32 = cosine_similarity(pred, vals[i])
+        cos_all_sum += cs.to_f64()
+        if i >= 2 {
+            cos_rare_sum += cs.to_f64()
+            let mse: f64 = 0.0
+            for j in 0..dim {
+                let d: f64 = (pred[j] - vals[i][j]).to_f64()
+                mse += d * d
+            }
+            mse_rare_sum += mse / dim.to_f64()
+        }
+    }
+
+    MemoryBenchResult {
+        rule
+        cosine_sim_rare: (cos_rare_sum / rare_count.to_f64()).to_f32()
+        mse_rare: (mse_rare_sum / rare_count.to_f64()).to_f32()
+        cosine_sim_all: (cos_all_sum / n_facts.to_f64()).to_f32()
+        writes_used: mem.updates_triggered
+        total_steps: mem.steps_seen
+    }
+}
+
+// ============================================================================
+// ADAPTIVE-DEPTH EARLY-EXIT LOOPED REASONING
+// "Spend 1 loop when confident, spend all N loops when uncertain!"
+// ============================================================================
+
+@derive(Copy, Show)
+pub struct AdaptiveGenStats {
+    pub tokens_generated: u64
+    pub total_loops_run: u64
+    pub max_possible_loops: u64
+    pub early_exits: u64
+}
+
+priv fn top1_confidence(logits: [f32]) -> f32 {
+    let max_z: f32 = logits[0]
+    for i in 1..logits.len() {
+        if logits[i] > max_z { max_z = logits[i] }
+    }
+    let sum_exp: f64 = 0.0
+    for i in 0..logits.len() {
+        sum_exp += std.f64.exp((logits[i] - max_z).to_f64())
+    }
+    (1.0 / sum_exp).to_f32()
+}
+
+/// Adaptive-compute decoding on a Looped Reasoning Core:
+/// Runs 1 fast thinking pass first; if top-1 confidence >= `confidence_threshold`, commits
+/// immediately (skipping deeper loops!). Otherwise runs the full `max_loops` reasoning pass!
+pub fn generate_adaptive_depth(
+    model: MiniGpt
+    store: ParamStore
+    tok: CharTokenizer
+    prompt: str
+    max_new_tokens: u64
+    max_ctx: u64
+    confidence_threshold: f32
+) -> (str, AdaptiveGenStats) needs { Compute, Rng } fails { TensorError } {
+    let ids: Vec<u64> = tok.encode(prompt)
+    if ids.is_empty() {
+        return ("", AdaptiveGenStats { tokens_generated: 0, total_loops_run: 0, max_possible_loops: 0, early_exits: 0 })
+    }
+    let max_loops: u64 = model.cfg.n_loops
+    let tape: Tape = Tape.with_capacity(256, 131072)
+    let vars: Vec<Var> = Vec.with_capacity(store.params.len())
+    let window: Vec<u64> = Vec.with_capacity(max_ctx)
+    let total_loops: u64 = 0
+    let early_exits: u64 = 0
+
+    for _ in 0..max_new_tokens {
+        window.clear()
+        let start: u64 = if ids.len() > max_ctx { ids.len() - max_ctx } else { 0 }
+        for i in start..ids.len() { window.push(ids[i]) }
+        let v_size: u64 = model.cfg.vocab_size
+        let last_off: u64 = (window.len() - 1) * v_size
+
+        // Fast 1-loop probe first
+        tape.reset()
+        store.bind_all_into(mut tape, mut vars)
+        let fast_v: Var = model.forward(mut tape, vars, window, 1)?
+        let fast_logits: [f32] = tape.value_slice(fast_v)[last_off..(last_off + v_size)]
+        let conf: f32 = top1_confidence(fast_logits)
+
+        if max_loops <= 1 || conf >= confidence_threshold {
+            let next_id: u64 = sample_next_token_pub(fast_logits, 0.0, 1)
+            ids.push(next_id)
+            total_loops += 1
+            if max_loops > 1 { early_exits += 1 }
+        } else {
+            // Uncertain token -> engage full recursive reasoning core!
+            tape.reset()
+            store.bind_all_into(mut tape, mut vars)
+            let deep_v: Var = model.forward(mut tape, vars, window, max_loops)?
+            let deep_logits: [f32] = tape.value_slice(deep_v)[last_off..(last_off + v_size)]
+            let next_id: u64 = sample_next_token_pub(deep_logits, 0.0, 1)
+            ids.push(next_id)
+            total_loops += max_loops
+        }
+    }
+
+    let stats: AdaptiveGenStats = AdaptiveGenStats {
+        tokens_generated: max_new_tokens
+        total_loops_run: total_loops
+        max_possible_loops: max_new_tokens * max_loops
+        early_exits
+    }
+    (tok.decode(ids), stats)
+}

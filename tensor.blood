@@ -1,0 +1,261 @@
+namespace neuralnet
+
+/// A single named tensor dimension, e.g. `batch: 32` or `model: 128`.
+@derive(Eq, Show)
+pub struct Axis {
+    pub name: str
+    pub size: u64
+}
+
+/// Ordered list of named axes. Two shapes match ONLY when every axis name
+/// AND size matches—silent broadcasting bugs are structurally impossible.
+@derive(Eq, Show)
+pub struct Shape {
+    pub axes: Vec<Axis>
+}
+
+pub fn Axis.new(name: str, size: u64) -> Axis {
+    Axis { name: name.clone(), size }
+}
+
+pub fn Shape.scalar() -> Shape {
+    Shape { axes: [] }
+}
+
+pub fn Shape.d1(a: str, n: u64) -> Shape {
+    let v: Vec<Axis> = [Axis.new(a, n)]
+    Shape { axes: move v }
+}
+
+pub fn Shape.d2(a: str, m: u64, b: str, n: u64) -> Shape {
+    let v: Vec<Axis> = [Axis.new(a, m), Axis.new(b, n)]
+    Shape { axes: move v }
+}
+
+pub fn Shape.rank(s: Shape) -> u64 {
+    s.axes.len()
+}
+
+pub fn Shape.numel(s: Shape) -> u64 {
+    let prod: u64 = 1
+    for ax in s.axes {
+        prod *= ax.size
+    }
+    prod
+}
+
+pub fn Shape.describe(s: Shape) -> str {
+    if s.axes.is_empty() { return "scalar[]" }
+    let out: str = "["
+    for i in 0..s.axes.len() {
+        if i > 0 { out.push(", ") }
+        out.push(s.axes[i].name)
+        out.push(": ")
+        std.text.push_u64(mut out, s.axes[i].size)
+    }
+    out.push("]")
+    out
+}
+
+/// Rich diagnostic errors for shape mismatches, axis mismatches, and numerical faults.
+@derive(Show)
+pub enum TensorError {
+    AxisMismatch { op: str, lhs: str, rhs: str, hint: str }
+    ShapeMismatch { op: str, expected: str, got: str }
+    NonFinite { op: str, label: str, nan_count: u64, inf_count: u64, min_val: f32, max_val: f32 }
+    InvalidRank { op: str, expected: u64, got: u64 }
+    InvalidIndex { op: str, index: u64, limit: u64 }
+    EmptyTensor { op: str }
+}
+
+/// A flat, contiguous row-major `f32` tensor with explicit named axes.
+pub struct Tensor {
+    pub shape: Shape
+    pub data: Vec<f32>
+}
+
+pub fn Tensor.scalar(v: f32) -> Tensor {
+    let data: Vec<f32> = [v]
+    Tensor { shape: Shape.scalar(), data: move data }
+}
+
+pub fn Tensor.zeros(move shape: Shape) -> Tensor {
+    let n: u64 = shape.numel()
+    let data: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        data.push(0.0)
+    }
+    Tensor { shape: move shape, data: move data }
+}
+
+pub fn Tensor.ones(move shape: Shape) -> Tensor {
+    Tensor.full(move shape, 1.0)
+}
+
+pub fn Tensor.full(move shape: Shape, value: f32) -> Tensor {
+    let n: u64 = shape.numel()
+    let data: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        data.push(value)
+    }
+    Tensor { shape: move shape, data: move data }
+}
+
+pub fn Tensor.from_vec(move shape: Shape, move data: Vec<f32>) -> Tensor fails { TensorError } {
+    let expected: u64 = shape.numel()
+    if data.len() != expected {
+        let exp_s: str = shape.describe()
+        let got_s: str = "len=${data.len()} (expected $expected)"
+        fail TensorError.ShapeMismatch { op: "Tensor.from_vec", expected: move exp_s, got: move got_s }
+    }
+    Tensor { shape: move shape, data: move data }
+}
+
+pub fn Tensor.randn(move shape: Shape, std_dev: f32) -> Tensor needs { Rng } {
+    let n: u64 = shape.numel()
+    let data: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        data.push(Rng.normal_f32() * std_dev)
+    }
+    Tensor { shape: move shape, data: move data }
+}
+
+pub fn Tensor.numel(t: Tensor) -> u64 {
+    t.data.len()
+}
+
+pub fn Tensor.rank(t: Tensor) -> u64 {
+    t.shape.rank()
+}
+
+pub fn Tensor.at2(t: Tensor, row: u64, col: u64) -> f32 fails { TensorError } {
+    if t.shape.rank() != 2 {
+        fail TensorError.InvalidRank { op: "at2", expected: 2, got: t.shape.rank() }
+    }
+    let rows: u64 = t.shape.axes[0].size
+    let cols: u64 = t.shape.axes[1].size
+    if row >= rows {
+        fail TensorError.InvalidIndex { op: "at2.row", index: row, limit: rows }
+    }
+    if col >= cols {
+        fail TensorError.InvalidIndex { op: "at2.col", index: col, limit: cols }
+    }
+    t.data[row * cols + col]
+}
+
+pub fn Tensor.item(t: Tensor) -> f32 fails { TensorError } {
+    if t.data.len() != 1 {
+        fail TensorError.ShapeMismatch {
+            op: "item"
+            expected: "1 element"
+            got: t.shape.describe()
+        }
+    }
+    t.data[0]
+}
+
+pub fn slice_l2_norm(xs: [f32]) -> f64 {
+    let acc: f64 = 0.0
+    for i in 0..xs.len() {
+        let v: f64 = xs[i].to_f64()
+        acc += v * v
+    }
+    std.f64.sqrt(acc)
+}
+
+pub fn Tensor.l2_norm(t: Tensor) -> f64 {
+    slice_l2_norm(t.data)
+}
+
+/// Zero-alloc finiteness scan over a contiguous `f32` slice.
+pub fn check_finite_slice(xs: [f32], op: str, label: str) fails { TensorError } {
+    let nans: u64 = 0
+    let infs: u64 = 0
+    let min_v: f32 = std.f32.INFINITY
+    let max_v: f32 = std.f32.NEG_INFINITY
+    for i in 0..xs.len() {
+        let v: f32 = xs[i]
+        if std.f32.is_nan(v) {
+            nans += 1
+        } else if std.f32.is_infinite(v) {
+            infs += 1
+        } else {
+            if v < min_v { min_v = v }
+            if v > max_v { max_v = v }
+        }
+    }
+    if nans > 0 || infs > 0 {
+        fail TensorError.NonFinite {
+            op: op.clone()
+            label: label.clone()
+            nan_count: nans
+            inf_count: infs
+            min_val: min_v
+            max_val: max_v
+        }
+    }
+}
+
+pub fn Tensor.check_finite(t: Tensor, op: str, label: str) fails { TensorError } {
+    check_finite_slice(t.data, op, label)?
+}
+
+/// Require identical named shapes (axis names AND sizes). No silent broadcasting!
+pub fn require_same_shape(op: str, a: Shape, b: Shape) fails { TensorError } {
+    if a == b { return }
+    let hint: str = if a.rank() == b.rank() && a.numel() == b.numel() {
+        "same total size but axis names or order differ; check transpose or axis rename"
+    } else if a.rank() != b.rank() {
+        "different ranks; Blood forbids silent broadcasting—use an explicit broadcast op like add_bias"
+    } else {
+        "axes must match in both name and size"
+    }
+    fail TensorError.AxisMismatch {
+        op: op.clone()
+        lhs: a.describe()
+        rhs: b.describe()
+        hint: move hint
+    }
+}
+
+/// Validate `[batch, feat] + [feat]` named axis match for explicit bias add or RMSNorm.
+pub fn require_trailing_axis(op: str, x: Shape, vec_shape: Shape) -> (u64, u64) fails { TensorError } {
+    if x.rank() != 2 {
+        fail TensorError.InvalidRank { op: op.clone(), expected: 2, got: x.rank() }
+    }
+    if vec_shape.rank() != 1 {
+        fail TensorError.InvalidRank { op: op.clone(), expected: 1, got: vec_shape.rank() }
+    }
+    if x.axes[1] != vec_shape.axes[0] {
+        fail TensorError.AxisMismatch {
+            op: op.clone()
+            lhs: x.describe()
+            rhs: vec_shape.describe()
+            hint: "1D parameter axis must match the trailing axis of x in both name and size"
+        }
+    }
+    (x.axes[0].size, x.axes[1].size)
+}
+
+/// Validate `[M, K] @ [K, N] -> [M, N]` named axis contraction and return `(M, K, N, out_shape)`.
+pub fn require_matmul_shapes(a: Shape, b: Shape) -> (u64, u64, u64, Shape) fails { TensorError } {
+    if a.rank() != 2 {
+        fail TensorError.InvalidRank { op: "matmul.lhs", expected: 2, got: a.rank() }
+    }
+    if b.rank() != 2 {
+        fail TensorError.InvalidRank { op: "matmul.rhs", expected: 2, got: b.rank() }
+    }
+    if a.axes[1] != b.axes[0] {
+        fail TensorError.AxisMismatch {
+            op: "matmul"
+            lhs: a.describe()
+            rhs: b.describe()
+            hint: "contracted inner axes (lhs axis 1 vs rhs axis 0) must match in both name and size"
+        }
+    }
+    let m: u64 = a.axes[0].size
+    let k: u64 = a.axes[1].size
+    let n: u64 = b.axes[1].size
+    let out_shape: Shape = Shape.d2(a.axes[0].name, m, b.axes[1].name, n)
+    (m, k, n, move out_shape)
+}

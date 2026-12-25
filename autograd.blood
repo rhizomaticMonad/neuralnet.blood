@@ -1,0 +1,2185 @@
+namespace neuralnet
+
+/// Lightweight copyable handle to a node in a flat-slab autograd `Tape`.
+@derive(Copy, Eq, Show)
+pub struct Var {
+    pub id: u64
+}
+
+/// Inline zero-alloc named shape descriptor (up to 2 axes; Blood SSO keeps names <=23B inline).
+@derive(Eq, Show)
+priv struct NodeShape {
+    rank: u8
+    ax0_name: str
+    ax0_size: u64
+    ax1_name: str
+    ax1_size: u64
+}
+
+priv fn node_shape_scalar() -> NodeShape {
+    NodeShape { rank: 0, ax0_name: "", ax0_size: 1, ax1_name: "", ax1_size: 1 }
+}
+
+priv fn node_shape_from_shape(s: Shape) -> NodeShape {
+    let r: u64 = s.axes.len()
+    if r == 0 {
+        node_shape_scalar()
+    } else if r == 1 {
+        NodeShape {
+            rank: 1
+            ax0_name: s.axes[0].name.clone()
+            ax0_size: s.axes[0].size
+            ax1_name: ""
+            ax1_size: 1
+        }
+    } else {
+        NodeShape {
+            rank: 2
+            ax0_name: s.axes[0].name.clone()
+            ax0_size: s.axes[0].size
+            ax1_name: s.axes[1].name.clone()
+            ax1_size: s.axes[1].size
+        }
+    }
+}
+
+priv fn node_shape_describe(ns: NodeShape) -> str {
+    if ns.rank == 0 { return "scalar[]" }
+    if ns.rank == 1 { return "[${ns.ax0_name}: ${ns.ax0_size}]" }
+    "[${ns.ax0_name}: ${ns.ax0_size}, ${ns.ax1_name}: ${ns.ax1_size}]"
+}
+
+priv fn node_shape_eq(a: NodeShape, b: NodeShape) -> bool {
+    if a.rank != b.rank { return false }
+    if a.rank == 0 { return true }
+    if a.ax0_size != b.ax0_size || a.ax0_name != b.ax0_name { return false }
+    if a.rank == 1 { return true }
+    a.ax1_size == b.ax1_size && a.ax1_name == b.ax1_name
+}
+
+priv fn require_node_same_shape(op: str, a: NodeShape, b: NodeShape) fails { TensorError } {
+    if node_shape_eq(a, b) { return }
+    let hint: str = if a.rank != b.rank {
+        "different ranks; Blood forbids silent broadcasting—use an explicit broadcast op like add_bias"
+    } else {
+        "axes must match in both name and size"
+    }
+    fail TensorError.AxisMismatch {
+        op: op.clone()
+        lhs: node_shape_describe(a)
+        rhs: node_shape_describe(b)
+        hint: move hint
+    }
+}
+
+@derive(Copy)
+priv enum TapeOp {
+    Leaf
+    Add { a: Var, b: Var }
+    Sub { a: Var, b: Var }
+    Mul { a: Var, b: Var }
+    Scale { a: Var, s: f32 }
+    AddBias { x: Var, bias: Var }
+    MatMul { a: Var, b: Var }
+    Transpose { a: Var }
+    Relu { a: Var }
+    Silu { a: Var }
+    RmsNorm { x: Var, weight: Var, eps: f32 }
+    Sum { a: Var }
+    MseLoss { pred: Var, target: Var }
+    CrossEntropy { logits: Var, tgt_off: u64, tgt_len: u64 }
+    Embedding { table: Var, tok_off: u64, tok_len: u64 }
+    Rope { x: Var, n_heads: u64, base_theta: f32 }
+    RmsNormHeads { x: Var, weight: Var, n_heads: u64, eps: f32 }
+    CausalGqa { q: Var, k: Var, v: Var, n_heads: u64, n_kv_heads: u64 }
+    SqueezeRow { a: Var }
+    WeightedCrossEntropy { logits: Var, tgt_off: u64, w_off: u64, count: u64 }
+    DeltaAttn {
+        q: Var
+        k: Var
+        v: Var
+        beta_raw: Var
+        decay_raw: Var
+        thresh_raw: Var
+        n_heads: u64
+        surprise_gated: bool
+    }
+    Gdn2Attn {
+        q: Var
+        k: Var
+        v: Var
+        alpha_raw: Var
+        erase_raw: Var
+        write_raw: Var
+        thresh_raw: Var
+        n_heads: u64
+        surprise_gated: bool
+    }
+    JepaNextLoss { pred: Var, hidden: Var, var_weight: f32 }
+}
+
+priv struct TapeNode {
+    offset: u64
+    len: u64
+    shape: NodeShape
+    requires_grad: bool
+    op: TapeOp
+}
+
+/// Zero-allocation flat-slab reverse-mode autograd tape.
+/// All forward values live in `values`, all gradients live in `grads`, and
+/// `tape.reset()` clears lengths in O(1) while retaining 100% of backing capacity.
+pub struct Tape {
+    priv nodes: Vec<TapeNode>
+    priv values: Vec<f32>
+    priv grads: Vec<f32>
+    priv scratch: Vec<f32>
+    priv aux: Vec<f32>
+    priv weights_slab: Vec<f32>
+    priv targets: Vec<u64>
+}
+
+pub fn Tape.new() -> Tape {
+    Tape {
+        nodes: []
+        values: []
+        grads: []
+        scratch: []
+        aux: []
+        weights_slab: []
+        targets: []
+    }
+}
+
+pub fn Tape.with_capacity(max_nodes: u64, max_elems: u64) -> Tape {
+    Tape {
+        nodes: Vec.with_capacity(max_nodes)
+        values: Vec.with_capacity(max_elems)
+        grads: Vec.with_capacity(max_elems)
+        scratch: Vec.with_capacity(max_elems / 4 + 64)
+        aux: Vec.with_capacity(256)
+        weights_slab: Vec.with_capacity(512)
+        targets: Vec.with_capacity(512)
+    }
+}
+
+/// Reset the tape for the next step while keeping 100% of allocated slab memory.
+pub fn Tape.reset(mut t: Tape) {
+    t.nodes.clear()
+    t.values.clear()
+    t.grads.clear()
+    t.weights_slab.clear()
+    t.targets.clear()
+}
+
+pub fn Tape.len(t: Tape) -> u64 {
+    t.nodes.len()
+}
+
+/// Reserve `n` zero-initialized elements at the end of both `values` and `grads` slabs.
+priv fn slab_alloc(mut t: Tape, n: u64) -> u64 {
+    let off: u64 = t.values.len()
+    for _ in 0..n {
+        t.values.push(0.0)
+        t.grads.push(0.0)
+    }
+    off
+}
+
+/// Reserve `n` elements in `values` (copied from `src`) and `n` zero elements in `grads`.
+priv fn slab_push_slice(mut t: Tape, src: [f32]) -> u64 {
+    let off: u64 = t.values.len()
+    let n: u64 = src.len()
+    for i in 0..n {
+        t.values.push(src[i])
+        t.grads.push(0.0)
+    }
+    off
+}
+
+priv fn tape_add_node(mut t: Tape, off: u64, len: u64, move shape: NodeShape, requires_grad: bool, op: TapeOp) -> Var {
+    let id: u64 = t.nodes.len()
+    t.nodes.push(TapeNode {
+        offset: off
+        len
+        shape: move shape
+        requires_grad
+        op
+    })
+    Var { id }
+}
+
+/// Register a trainable leaf tensor on the tape (zero extra heap alloc once slabs are warm).
+pub fn Tape.param_from(mut t: Tape, shape: Shape, data: [f32]) -> Var {
+    let off: u64 = slab_push_slice(mut t, data)
+    tape_add_node(mut t, off, data.len(), node_shape_from_shape(shape), true, .Leaf)
+}
+
+/// Register a non-trainable input tensor on the tape (zero extra heap alloc once slabs are warm).
+pub fn Tape.input_from(mut t: Tape, shape: Shape, data: [f32]) -> Var {
+    let off: u64 = slab_push_slice(mut t, data)
+    tape_add_node(mut t, off, data.len(), node_shape_from_shape(shape), false, .Leaf)
+}
+
+pub fn Tape.param(mut t: Tape, _name: str, move val: Tensor) -> Var {
+    t.param_from(val.shape, val.data)
+}
+
+pub fn Tape.input(mut t: Tape, _name: str, move val: Tensor) -> Var {
+    t.input_from(val.shape, val.data)
+}
+
+pub fn Tape.value_slice(t: Tape, v: Var) -> [f32] from { t } {
+    let off: u64 = t.nodes[v.id].offset
+    let len: u64 = t.nodes[v.id].len
+    t.values.view_of()[off..(off + len)]
+}
+
+pub fn Tape.grad_slice(t: Tape, v: Var) -> [f32] from { t } {
+    let off: u64 = t.nodes[v.id].offset
+    let len: u64 = t.nodes[v.id].len
+    t.grads.view_of()[off..(off + len)]
+}
+
+pub fn Tape.scalar_val(t: Tape, v: Var) -> f32 fails { TensorError } {
+    if t.nodes[v.id].len != 1 {
+        fail TensorError.ShapeMismatch {
+            op: "scalar_val"
+            expected: "1 element"
+            got: node_shape_describe(t.nodes[v.id].shape)
+        }
+    }
+    t.values[t.nodes[v.id].offset]
+}
+
+// --- Differentiable ops (all write directly into the flat `values` slab!) ---
+
+pub fn Tape.add(mut t: Tape, a: Var, b: Var) -> Var needs { Compute } fails { TensorError } {
+    require_node_same_shape("add", t.nodes[a.id].shape, t.nodes[b.id].shape)?
+    let a_off: u64 = t.nodes[a.id].offset
+    let b_off: u64 = t.nodes[b.id].offset
+    let len: u64 = t.nodes[a.id].len
+    let req: bool = t.nodes[a.id].requires_grad || t.nodes[b.id].requires_grad
+    let out_shape: NodeShape = t.nodes[a.id].shape.clone()
+    let out_off: u64 = slab_alloc(mut t, len)
+    // Copy into scratch? No: `a_off + len <= out_off` and `b_off + len <= out_off`,
+    // copy output via scratch or compute directly using scratch to satisfy strict disjointness.
+    t.scratch.clear()
+    for _ in 0..len { t.scratch.push(0.0) }
+    Compute.add_into(
+        t.values.view_of()[a_off..(a_off + len)],
+        t.values.view_of()[b_off..(b_off + len)],
+        mut t.scratch.slice_mut(0, len)
+    )?
+    for i in 0..len { t.values[out_off + i] = t.scratch[i] }
+    tape_add_node(mut t, out_off, len, move out_shape, req, .Add { a, b })
+}
+
+pub fn Tape.sub(mut t: Tape, a: Var, b: Var) -> Var needs { Compute } fails { TensorError } {
+    require_node_same_shape("sub", t.nodes[a.id].shape, t.nodes[b.id].shape)?
+    let a_off: u64 = t.nodes[a.id].offset
+    let b_off: u64 = t.nodes[b.id].offset
+    let len: u64 = t.nodes[a.id].len
+    let req: bool = t.nodes[a.id].requires_grad || t.nodes[b.id].requires_grad
+    let out_shape: NodeShape = t.nodes[a.id].shape.clone()
+    let out_off: u64 = slab_alloc(mut t, len)
+    t.scratch.clear()
+    for _ in 0..len { t.scratch.push(0.0) }
+    Compute.sub_into(
+        t.values.view_of()[a_off..(a_off + len)],
+        t.values.view_of()[b_off..(b_off + len)],
+        mut t.scratch.slice_mut(0, len)
+    )?
+    for i in 0..len { t.values[out_off + i] = t.scratch[i] }
+    tape_add_node(mut t, out_off, len, move out_shape, req, .Sub { a, b })
+}
+
+pub fn Tape.mul(mut t: Tape, a: Var, b: Var) -> Var needs { Compute } fails { TensorError } {
+    require_node_same_shape("mul", t.nodes[a.id].shape, t.nodes[b.id].shape)?
+    let a_off: u64 = t.nodes[a.id].offset
+    let b_off: u64 = t.nodes[b.id].offset
+    let len: u64 = t.nodes[a.id].len
+    let req: bool = t.nodes[a.id].requires_grad || t.nodes[b.id].requires_grad
+    let out_shape: NodeShape = t.nodes[a.id].shape.clone()
+    let out_off: u64 = slab_alloc(mut t, len)
+    t.scratch.clear()
+    for _ in 0..len { t.scratch.push(0.0) }
+    Compute.mul_into(
+        t.values.view_of()[a_off..(a_off + len)],
+        t.values.view_of()[b_off..(b_off + len)],
+        mut t.scratch.slice_mut(0, len)
+    )?
+    for i in 0..len { t.values[out_off + i] = t.scratch[i] }
+    tape_add_node(mut t, out_off, len, move out_shape, req, .Mul { a, b })
+}
+
+pub fn Tape.scale(mut t: Tape, a: Var, s: f32) -> Var needs { Compute } fails { TensorError } {
+    let a_off: u64 = t.nodes[a.id].offset
+    let len: u64 = t.nodes[a.id].len
+    let req: bool = t.nodes[a.id].requires_grad
+    let out_shape: NodeShape = t.nodes[a.id].shape.clone()
+    let out_off: u64 = slab_alloc(mut t, len)
+    t.scratch.clear()
+    for _ in 0..len { t.scratch.push(0.0) }
+    Compute.scale_into(
+        t.values.view_of()[a_off..(a_off + len)],
+        s,
+        mut t.scratch.slice_mut(0, len)
+    )?
+    for i in 0..len { t.values[out_off + i] = t.scratch[i] }
+    tape_add_node(mut t, out_off, len, move out_shape, req, .Scale { a, s })
+}
+
+pub fn Tape.add_bias(mut t: Tape, x: Var, bias: Var) -> Var needs { Compute } fails { TensorError } {
+    let xs: NodeShape = t.nodes[x.id].shape.clone()
+    let bs: NodeShape = t.nodes[bias.id].shape.clone()
+    if xs.rank != 2 {
+        fail TensorError.InvalidRank { op: "add_bias.x", expected: 2, got: xs.rank.to_u64() }
+    }
+    if bs.rank != 1 {
+        fail TensorError.InvalidRank { op: "add_bias.bias", expected: 1, got: bs.rank.to_u64() }
+    }
+    if xs.ax1_size != bs.ax0_size || xs.ax1_name != bs.ax0_name {
+        fail TensorError.AxisMismatch {
+            op: "add_bias"
+            lhs: node_shape_describe(xs)
+            rhs: node_shape_describe(bs)
+            hint: "bias axis must match the trailing axis of x in both name and size"
+        }
+    }
+    let rows: u64 = xs.ax0_size
+    let cols: u64 = xs.ax1_size
+    let len: u64 = rows * cols
+    let x_off: u64 = t.nodes[x.id].offset
+    let b_off: u64 = t.nodes[bias.id].offset
+    let req: bool = t.nodes[x.id].requires_grad || t.nodes[bias.id].requires_grad
+    let out_off: u64 = slab_alloc(mut t, len)
+    t.scratch.clear()
+    for _ in 0..len { t.scratch.push(0.0) }
+    Compute.add_bias_into(
+        t.values.view_of()[x_off..(x_off + len)],
+        t.values.view_of()[b_off..(b_off + cols)],
+        rows, cols,
+        mut t.scratch.slice_mut(0, len)
+    )?
+    for i in 0..len { t.values[out_off + i] = t.scratch[i] }
+    tape_add_node(mut t, out_off, len, move xs, req, .AddBias { x, bias })
+}
+
+pub fn Tape.matmul(mut t: Tape, a: Var, b: Var) -> Var needs { Compute } fails { TensorError } {
+    let as_: NodeShape = t.nodes[a.id].shape.clone()
+    let bs: NodeShape = t.nodes[b.id].shape.clone()
+    if as_.rank != 2 {
+        fail TensorError.InvalidRank { op: "matmul.lhs", expected: 2, got: as_.rank.to_u64() }
+    }
+    if bs.rank != 2 {
+        fail TensorError.InvalidRank { op: "matmul.rhs", expected: 2, got: bs.rank.to_u64() }
+    }
+    if as_.ax1_size != bs.ax0_size || as_.ax1_name != bs.ax0_name {
+        fail TensorError.AxisMismatch {
+            op: "matmul"
+            lhs: node_shape_describe(as_)
+            rhs: node_shape_describe(bs)
+            hint: "contracted inner axes (lhs axis 1 vs rhs axis 0) must match in both name and size"
+        }
+    }
+    let m: u64 = as_.ax0_size
+    let k: u64 = as_.ax1_size
+    let n: u64 = bs.ax1_size
+    let out_len: u64 = m * n
+    let a_off: u64 = t.nodes[a.id].offset
+    let b_off: u64 = t.nodes[b.id].offset
+    let req: bool = t.nodes[a.id].requires_grad || t.nodes[b.id].requires_grad
+    let out_shape: NodeShape = NodeShape {
+        rank: 2
+        ax0_name: as_.ax0_name.clone()
+        ax0_size: m
+        ax1_name: bs.ax1_name.clone()
+        ax1_size: n
+    }
+    let out_off: u64 = slab_alloc(mut t, out_len)
+    t.scratch.clear()
+    for _ in 0..out_len { t.scratch.push(0.0) }
+    Compute.matmul_into(
+        t.values.view_of()[a_off..(a_off + m * k)],
+        t.values.view_of()[b_off..(b_off + k * n)],
+        m, k, n,
+        mut t.scratch.slice_mut(0, out_len)
+    )?
+    for i in 0..out_len { t.values[out_off + i] = t.scratch[i] }
+    tape_add_node(mut t, out_off, out_len, move out_shape, req, .MatMul { a, b })
+}
+
+pub fn Tape.transpose(mut t: Tape, a: Var) -> Var needs { Compute } fails { TensorError } {
+    let as_: NodeShape = t.nodes[a.id].shape.clone()
+    if as_.rank != 2 {
+        fail TensorError.InvalidRank { op: "transpose", expected: 2, got: as_.rank.to_u64() }
+    }
+    let m: u64 = as_.ax0_size
+    let n: u64 = as_.ax1_size
+    let len: u64 = m * n
+    let a_off: u64 = t.nodes[a.id].offset
+    let req: bool = t.nodes[a.id].requires_grad
+    let out_shape: NodeShape = NodeShape {
+        rank: 2
+        ax0_name: as_.ax1_name.clone()
+        ax0_size: n
+        ax1_name: as_.ax0_name.clone()
+        ax1_size: m
+    }
+    let out_off: u64 = slab_alloc(mut t, len)
+    t.scratch.clear()
+    for _ in 0..len { t.scratch.push(0.0) }
+    Compute.transpose_into(
+        t.values.view_of()[a_off..(a_off + len)],
+        m, n,
+        mut t.scratch.slice_mut(0, len)
+    )?
+    for i in 0..len { t.values[out_off + i] = t.scratch[i] }
+    tape_add_node(mut t, out_off, len, move out_shape, req, .Transpose { a })
+}
+
+pub fn Tape.relu(mut t: Tape, a: Var) -> Var needs { Compute } fails { TensorError } {
+    let a_off: u64 = t.nodes[a.id].offset
+    let len: u64 = t.nodes[a.id].len
+    let req: bool = t.nodes[a.id].requires_grad
+    let out_shape: NodeShape = t.nodes[a.id].shape.clone()
+    let out_off: u64 = slab_alloc(mut t, len)
+    t.scratch.clear()
+    for _ in 0..len { t.scratch.push(0.0) }
+    Compute.relu_into(
+        t.values.view_of()[a_off..(a_off + len)],
+        mut t.scratch.slice_mut(0, len)
+    )?
+    for i in 0..len { t.values[out_off + i] = t.scratch[i] }
+    tape_add_node(mut t, out_off, len, move out_shape, req, .Relu { a })
+}
+
+pub fn Tape.silu(mut t: Tape, a: Var) -> Var needs { Compute } fails { TensorError } {
+    let a_off: u64 = t.nodes[a.id].offset
+    let len: u64 = t.nodes[a.id].len
+    let req: bool = t.nodes[a.id].requires_grad
+    let out_shape: NodeShape = t.nodes[a.id].shape.clone()
+    let out_off: u64 = slab_alloc(mut t, len)
+    t.scratch.clear()
+    for _ in 0..len { t.scratch.push(0.0) }
+    Compute.silu_into(
+        t.values.view_of()[a_off..(a_off + len)],
+        mut t.scratch.slice_mut(0, len)
+    )?
+    for i in 0..len { t.values[out_off + i] = t.scratch[i] }
+    tape_add_node(mut t, out_off, len, move out_shape, req, .Silu { a })
+}
+
+pub fn Tape.rms_norm(mut t: Tape, x: Var, weight: Var, eps: f32) -> Var needs { Compute } fails { TensorError } {
+    let xs: NodeShape = t.nodes[x.id].shape.clone()
+    let ws: NodeShape = t.nodes[weight.id].shape.clone()
+    if xs.rank != 2 {
+        fail TensorError.InvalidRank { op: "rms_norm.x", expected: 2, got: xs.rank.to_u64() }
+    }
+    if ws.rank != 1 {
+        fail TensorError.InvalidRank { op: "rms_norm.weight", expected: 1, got: ws.rank.to_u64() }
+    }
+    if xs.ax1_size != ws.ax0_size || xs.ax1_name != ws.ax0_name {
+        fail TensorError.AxisMismatch {
+            op: "rms_norm"
+            lhs: node_shape_describe(xs)
+            rhs: node_shape_describe(ws)
+            hint: "rms_norm weight axis must match x's trailing feature axis"
+        }
+    }
+    let rows: u64 = xs.ax0_size
+    let cols: u64 = xs.ax1_size
+    let len: u64 = rows * cols
+    let x_off: u64 = t.nodes[x.id].offset
+    let w_off: u64 = t.nodes[weight.id].offset
+    let req: bool = t.nodes[x.id].requires_grad || t.nodes[weight.id].requires_grad
+    let out_off: u64 = slab_alloc(mut t, len)
+    t.scratch.clear()
+    for _ in 0..len { t.scratch.push(0.0) }
+    Compute.rms_norm_into(
+        t.values.view_of()[x_off..(x_off + len)],
+        t.values.view_of()[w_off..(w_off + cols)],
+        rows, cols, eps,
+        mut t.scratch.slice_mut(0, len)
+    )?
+    for i in 0..len { t.values[out_off + i] = t.scratch[i] }
+    tape_add_node(mut t, out_off, len, move xs, req, .RmsNorm { x, weight, eps })
+}
+
+pub fn Tape.sum(mut t: Tape, a: Var) -> Var needs { Compute } fails { TensorError } {
+    let a_off: u64 = t.nodes[a.id].offset
+    let len: u64 = t.nodes[a.id].len
+    let req: bool = t.nodes[a.id].requires_grad
+    let s: f32 = Compute.sum_slice(t.values.view_of()[a_off..(a_off + len)])?
+    let out_off: u64 = slab_alloc(mut t, 1)
+    t.values[out_off] = s
+    tape_add_node(mut t, out_off, 1, node_shape_scalar(), req, .Sum { a })
+}
+
+pub fn Tape.mse_loss(mut t: Tape, pred: Var, target: Var) -> Var needs { Compute } fails { TensorError } {
+    require_node_same_shape("mse_loss", t.nodes[pred.id].shape, t.nodes[target.id].shape)?
+    let p_off: u64 = t.nodes[pred.id].offset
+    let y_off: u64 = t.nodes[target.id].offset
+    let len: u64 = t.nodes[pred.id].len
+    let req: bool = t.nodes[pred.id].requires_grad || t.nodes[target.id].requires_grad
+    let loss_val: f32 = Compute.mse_loss_slice(
+        t.values.view_of()[p_off..(p_off + len)],
+        t.values.view_of()[y_off..(y_off + len)]
+    )?
+    let out_off: u64 = slab_alloc(mut t, 1)
+    t.values[out_off] = loss_val
+    tape_add_node(mut t, out_off, 1, node_shape_scalar(), req, .MseLoss { pred, target })
+}
+
+pub fn Tape.cross_entropy(mut t: Tape, logits: Var, targets: [u64]) -> Var needs { Compute } fails { TensorError } {
+    let ls: NodeShape = t.nodes[logits.id].shape.clone()
+    if ls.rank != 2 {
+        fail TensorError.InvalidRank { op: "cross_entropy", expected: 2, got: ls.rank.to_u64() }
+    }
+    let rows: u64 = ls.ax0_size
+    let cols: u64 = ls.ax1_size
+    let l_off: u64 = t.nodes[logits.id].offset
+    let req: bool = t.nodes[logits.id].requires_grad
+    let loss_val: f32 = Compute.cross_entropy_slice(
+        t.values.view_of()[l_off..(l_off + rows * cols)],
+        targets, rows, cols
+    )?
+    let tgt_off: u64 = t.targets.len()
+    let tgt_len: u64 = targets.len()
+    for i in 0..tgt_len {
+        t.targets.push(targets[i])
+    }
+    let out_off: u64 = slab_alloc(mut t, 1)
+    t.values[out_off] = loss_val
+    tape_add_node(mut t, out_off, 1, node_shape_scalar(), req, .CrossEntropy { logits, tgt_off, tgt_len })
+}
+
+/// Token embedding lookup: `table[vocab, model]` indexed by `tokens[seq]` -> `[seq, model]`.
+pub fn Tape.embedding(mut t: Tape, table: Var, tokens: [u64]) -> Var fails { TensorError } {
+    let ts: NodeShape = t.nodes[table.id].shape.clone()
+    if ts.rank != 2 {
+        fail TensorError.InvalidRank { op: "embedding.table", expected: 2, got: ts.rank.to_u64() }
+    }
+    let vocab: u64 = ts.ax0_size
+    let dim: u64 = ts.ax1_size
+    let seq_len: u64 = tokens.len()
+    let t_off: u64 = t.nodes[table.id].offset
+    let req: bool = t.nodes[table.id].requires_grad
+    let tok_off: u64 = t.targets.len()
+    for i in 0..seq_len {
+        let tok: u64 = tokens[i]
+        if tok >= vocab {
+            fail TensorError.InvalidIndex { op: "embedding.token", index: tok, limit: vocab }
+        }
+        t.targets.push(tok)
+    }
+    let out_len: u64 = seq_len * dim
+    let out_off: u64 = slab_alloc(mut t, out_len)
+    for i in 0..seq_len {
+        let src: u64 = t_off + tokens[i] * dim
+        let dst: u64 = out_off + i * dim
+        for j in 0..dim {
+            t.values[dst + j] = t.values[src + j]
+        }
+    }
+    let out_shape: NodeShape = NodeShape {
+        rank: 2
+        ax0_name: "seq"
+        ax0_size: seq_len
+        ax1_name: ts.ax1_name.clone()
+        ax1_size: dim
+    }
+    tape_add_node(mut t, out_off, out_len, move out_shape, req, .Embedding { table, tok_off, tok_len: seq_len })
+}
+
+/// Per-head RMSNorm (QK-Norm): normalizes each `[head_dim]` slice inside `[seq, n_heads * head_dim]`.
+pub fn Tape.rms_norm_heads(
+    mut t: Tape
+    x: Var
+    weight: Var
+    n_heads: u64
+    eps: f32
+) -> Var needs { Compute } fails { TensorError } {
+    let xs: NodeShape = t.nodes[x.id].shape.clone()
+    let ws: NodeShape = t.nodes[weight.id].shape.clone()
+    if xs.rank != 2 {
+        fail TensorError.InvalidRank { op: "rms_norm_heads.x", expected: 2, got: xs.rank.to_u64() }
+    }
+    if ws.rank != 1 {
+        fail TensorError.InvalidRank { op: "rms_norm_heads.weight", expected: 1, got: ws.rank.to_u64() }
+    }
+    let seq_len: u64 = xs.ax0_size
+    let total_dim: u64 = xs.ax1_size
+    let head_dim: u64 = ws.ax0_size
+    if n_heads == 0 || head_dim == 0 || total_dim != n_heads * head_dim {
+        fail TensorError.ShapeMismatch {
+            op: "rms_norm_heads"
+            expected: "dim == n_heads * head_dim (${n_heads * head_dim})"
+            got: "dim=$total_dim"
+        }
+    }
+    let len: u64 = seq_len * total_dim
+    let x_off: u64 = t.nodes[x.id].offset
+    let w_off: u64 = t.nodes[weight.id].offset
+    let req: bool = t.nodes[x.id].requires_grad || t.nodes[weight.id].requires_grad
+    let out_off: u64 = slab_alloc(mut t, len)
+    t.scratch.clear()
+    for _ in 0..len { t.scratch.push(0.0) }
+    Compute.rms_norm_into(
+        t.values.view_of()[x_off..(x_off + len)],
+        t.values.view_of()[w_off..(w_off + head_dim)],
+        seq_len * n_heads, head_dim, eps,
+        mut t.scratch.slice_mut(0, len)
+    )?
+    for i in 0..len { t.values[out_off + i] = t.scratch[i] }
+    tape_add_node(mut t, out_off, len, move xs, req, .RmsNormHeads { x, weight, n_heads, eps })
+}
+
+/// Rotary Positional Embeddings (RoPE) applied per head across `[seq, n_heads * head_dim]`.
+pub fn Tape.rope(mut t: Tape, x: Var, n_heads: u64, base_theta: f32) -> Var fails { TensorError } {
+    let xs: NodeShape = t.nodes[x.id].shape.clone()
+    if xs.rank != 2 {
+        fail TensorError.InvalidRank { op: "rope", expected: 2, got: xs.rank.to_u64() }
+    }
+    let seq_len: u64 = xs.ax0_size
+    let total_dim: u64 = xs.ax1_size
+    if n_heads == 0 || total_dim % n_heads != 0 {
+        fail TensorError.ShapeMismatch {
+            op: "rope"
+            expected: "dim divisible by n_heads ($n_heads)"
+            got: "dim=$total_dim"
+        }
+    }
+    let head_dim: u64 = total_dim / n_heads
+    if head_dim % 2 != 0 {
+        fail TensorError.ShapeMismatch {
+            op: "rope"
+            expected: "even head_dim"
+            got: "head_dim=$head_dim"
+        }
+    }
+    let half: u64 = head_dim / 2
+    let len: u64 = seq_len * total_dim
+    let x_off: u64 = t.nodes[x.id].offset
+    let req: bool = t.nodes[x.id].requires_grad
+    let out_off: u64 = slab_alloc(mut t, len)
+    let base_f64: f64 = base_theta.to_f64()
+    let hd_f64: f64 = head_dim.to_f64()
+
+    for pos in 0..seq_len {
+        let pos_f: f64 = pos.to_f64()
+        let row_src: u64 = x_off + pos * total_dim
+        let row_dst: u64 = out_off + pos * total_dim
+        for h in 0..n_heads {
+            let h_off: u64 = h * head_dim
+            for p in 0..half {
+                let freq: f64 = 1.0 / std.f64.pow(base_f64, (2 * p).to_f64() / hd_f64)
+                let angle: f64 = pos_f * freq
+                let c: f32 = std.f64.cos(angle).to_f32()
+                let s: f32 = std.f64.sin(angle).to_f32()
+                let idx0: u64 = h_off + 2 * p
+                let idx1: u64 = idx0 + 1
+                let x0: f32 = t.values[row_src + idx0]
+                let x1: f32 = t.values[row_src + idx1]
+                t.values[row_dst + idx0] = x0 * c - x1 * s
+                t.values[row_dst + idx1] = x0 * s + x1 * c
+            }
+        }
+    }
+    tape_add_node(mut t, out_off, len, move xs, req, .Rope { x, n_heads, base_theta })
+}
+
+/// Fused zero-alloc Causal Grouped-Query Attention (GQA).
+/// `q: [seq, n_heads * d_h]`, `k: [seq, n_kv_heads * d_h]`, `v: [seq, n_kv_heads * d_h]`.
+/// Never materializes an `O(H * T^2)` score tensor on the tape!
+pub fn Tape.causal_gqa(
+    mut t: Tape
+    q: Var
+    k: Var
+    v: Var
+    n_heads: u64
+    n_kv_heads: u64
+) -> Var fails { TensorError } {
+    let qs: NodeShape = t.nodes[q.id].shape.clone()
+    let ks: NodeShape = t.nodes[k.id].shape.clone()
+    let vs: NodeShape = t.nodes[v.id].shape.clone()
+    if qs.rank != 2 || ks.rank != 2 || vs.rank != 2 {
+        fail TensorError.InvalidRank { op: "causal_gqa", expected: 2, got: qs.rank.to_u64() }
+    }
+    if qs.ax0_size != ks.ax0_size || qs.ax0_name != ks.ax0_name {
+        fail TensorError.AxisMismatch {
+            op: "causal_gqa.qk"
+            lhs: node_shape_describe(qs)
+            rhs: node_shape_describe(ks)
+            hint: "q and k must share the same sequence axis name and length"
+        }
+    }
+    require_node_same_shape("causal_gqa.kv", ks, vs)?
+    let seq_len: u64 = qs.ax0_size
+    let q_dim: u64 = qs.ax1_size
+    let kv_dim: u64 = ks.ax1_size
+    if n_heads == 0 || n_kv_heads == 0 || n_heads % n_kv_heads != 0 || q_dim % n_heads != 0 {
+        fail TensorError.ShapeMismatch {
+            op: "causal_gqa.heads"
+            expected: "n_heads divisible by n_kv_heads and dividing q_dim"
+            got: "n_heads=$n_heads, n_kv_heads=$n_kv_heads, q_dim=$q_dim"
+        }
+    }
+    let head_dim: u64 = q_dim / n_heads
+    if kv_dim != n_kv_heads * head_dim {
+        fail TensorError.ShapeMismatch {
+            op: "causal_gqa.kv_dim"
+            expected: "kv_dim=${n_kv_heads * head_dim}"
+            got: "kv_dim=$kv_dim"
+        }
+    }
+    let group_size: u64 = n_heads / n_kv_heads
+    let scale: f32 = 1.0 / std.f32.sqrt(head_dim.to_f32())
+    let q_off: u64 = t.nodes[q.id].offset
+    let k_off: u64 = t.nodes[k.id].offset
+    let v_off: u64 = t.nodes[v.id].offset
+    let req: bool = t.nodes[q.id].requires_grad || t.nodes[k.id].requires_grad || t.nodes[v.id].requires_grad
+    let out_len: u64 = seq_len * q_dim
+    let out_off: u64 = slab_alloc(mut t, out_len)
+
+    t.aux.clear()
+    for _ in 0..seq_len { t.aux.push(0.0) }
+
+    for h in 0..n_heads {
+        let kvh: u64 = h / group_size
+        let qh_off: u64 = h * head_dim
+        let kvh_off: u64 = kvh * head_dim
+        for i in 0..seq_len {
+            let qi: u64 = q_off + i * q_dim + qh_off
+            let max_s: f32 = std.f32.NEG_INFINITY
+            for j in 0..=i {
+                let kj: u64 = k_off + j * kv_dim + kvh_off
+                let dot: f32 = 0.0
+                for d in 0..head_dim {
+                    dot += t.values[qi + d] * t.values[kj + d]
+                }
+                let score: f32 = dot * scale
+                t.aux[j] = score
+                if score > max_s { max_s = score }
+            }
+            let sum_exp: f64 = 0.0
+            for j in 0..=i {
+                let e: f64 = std.f64.exp((t.aux[j] - max_s).to_f64())
+                t.aux[j] = e.to_f32()
+                sum_exp += e
+            }
+            let inv_sum: f32 = (1.0 / sum_exp).to_f32()
+            for j in 0..=i {
+                t.aux[j] *= inv_sum
+            }
+            let oi: u64 = out_off + i * q_dim + qh_off
+            for j in 0..=i {
+                let p: f32 = t.aux[j]
+                let vj: u64 = v_off + j * kv_dim + kvh_off
+                for d in 0..head_dim {
+                    t.values[oi + d] += p * t.values[vj + d]
+                }
+            }
+        }
+    }
+    tape_add_node(mut t, out_off, out_len, move qs, req, .CausalGqa { q, k, v, n_heads, n_kv_heads })
+}
+
+/// Squeeze a single-row `[seq: 1, dim: D]` tensor into a 1D `[dim: D]` vector (zero alloc).
+pub fn Tape.reshape_row_to_1d(mut t: Tape, a: Var) -> Var fails { TensorError } {
+    let as_: NodeShape = t.nodes[a.id].shape.clone()
+    if as_.rank != 2 || as_.ax0_size != 1 {
+        fail TensorError.ShapeMismatch {
+            op: "reshape_row_to_1d"
+            expected: "rank 2 with leading dim 1"
+            got: node_shape_describe(as_)
+        }
+    }
+    let len: u64 = as_.ax1_size
+    let a_off: u64 = t.nodes[a.id].offset
+    let req: bool = t.nodes[a.id].requires_grad
+    let out_off: u64 = slab_alloc(mut t, len)
+    for i in 0..len { t.values[out_off + i] = t.values[a_off + i] }
+    let out_shape: NodeShape = NodeShape {
+        rank: 1
+        ax0_name: as_.ax1_name.clone()
+        ax0_size: len
+        ax1_name: ""
+        ax1_size: 1
+    }
+    tape_add_node(mut t, out_off, len, move out_shape, req, .SqueezeRow { a })
+}
+
+/// Per-token weighted cross-entropy for GRPO / RLVR policy-gradient updates:
+/// `loss = (1 / T) * sum_r weights[r] * (-log softmax(logits[r])[targets[r]])`.
+/// Positive weight reinforces a completion token; negative weight suppresses it; 0.0 masks prompt tokens.
+pub fn Tape.weighted_cross_entropy(
+    mut t: Tape
+    logits: Var
+    targets: [u64]
+    weights: [f32]
+) -> Var fails { TensorError } {
+    let ls: NodeShape = t.nodes[logits.id].shape.clone()
+    if ls.rank != 2 {
+        fail TensorError.InvalidRank { op: "weighted_cross_entropy", expected: 2, got: ls.rank.to_u64() }
+    }
+    let rows: u64 = ls.ax0_size
+    let cols: u64 = ls.ax1_size
+    if rows == 0 || cols == 0 {
+        fail TensorError.EmptyTensor { op: "weighted_cross_entropy" }
+    }
+    if targets.len() != rows || weights.len() != rows {
+        fail TensorError.ShapeMismatch {
+            op: "weighted_cross_entropy"
+            expected: "targets and weights len=$rows"
+            got: "targets=${targets.len()}, weights=${weights.len()}"
+        }
+    }
+    let lo: u64 = t.nodes[logits.id].offset
+    let req: bool = t.nodes[logits.id].requires_grad
+    let tgt_off: u64 = t.targets.len()
+    let w_off: u64 = t.weights_slab.len()
+    let total: f64 = 0.0
+    for r in 0..rows {
+        let tgt: u64 = targets[r]
+        if tgt >= cols {
+            fail TensorError.InvalidIndex { op: "weighted_cross_entropy.target", index: tgt, limit: cols }
+        }
+        t.targets.push(tgt)
+        t.weights_slab.push(weights[r])
+        let w: f64 = weights[r].to_f64()
+        if w == 0.0 { continue }
+        let base: u64 = lo + r * cols
+        let max_z: f32 = t.values[base]
+        for c in 1..cols {
+            let z: f32 = t.values[base + c]
+            if z > max_z { max_z = z }
+        }
+        let sum_exp: f64 = 0.0
+        for c in 0..cols {
+            sum_exp += std.f64.exp((t.values[base + c] - max_z).to_f64())
+        }
+        let nll: f64 = max_z.to_f64() + std.f64.ln(sum_exp) - t.values[base + tgt].to_f64()
+        total += w * nll
+    }
+    let out_off: u64 = slab_alloc(mut t, 1)
+    t.values[out_off] = (total / rows.to_f64()).to_f32()
+    tape_add_node(mut t, out_off, 1, node_shape_scalar(), req, .WeightedCrossEntropy { logits, tgt_off, w_off, count: rows })
+}
+
+priv fn sig_f32(x: f32) -> f32 {
+    1.0 / (1.0 + std.f32.exp(-x))
+}
+
+/// End-to-end differentiable O(T)-time, O(1)-memory sequence mixer:
+/// - `surprise_gated == false`: Fixed-Decay DeltaNet (`S_{t+1} = (1 - lambda_h) S_t + beta_h k_hat e_t^T`)
+/// - `surprise_gated == true`:  **SurpriseDeltaNet** — couples both write plasticity AND decay to
+///   prediction error surprise `s_t = rms(v_t - S_t^T k_hat)` via learned per-head thresholds `tau_h`!
+///   When `s_t < tau_h`, decay -> 0 and write -> 0 (memory crystallizes across boring haystacks!).
+pub fn Tape.delta_attn(
+    mut t: Tape
+    q: Var
+    k: Var
+    v: Var
+    beta_raw: Var
+    decay_raw: Var
+    thresh_raw: Var
+    n_heads: u64
+    surprise_gated: bool
+) -> Var fails { TensorError } {
+    let qs: NodeShape = t.nodes[q.id].shape.clone()
+    let ks: NodeShape = t.nodes[k.id].shape.clone()
+    let vs: NodeShape = t.nodes[v.id].shape.clone()
+    require_node_same_shape("delta_attn.qk", qs, ks)?
+    require_node_same_shape("delta_attn.kv", ks, vs)?
+    if qs.rank != 2 {
+        fail TensorError.InvalidRank { op: "delta_attn", expected: 2, got: qs.rank.to_u64() }
+    }
+    let seq_len: u64 = qs.ax0_size
+    let dim: u64 = qs.ax1_size
+    if n_heads == 0 || dim % n_heads != 0 {
+        fail TensorError.ShapeMismatch {
+            op: "delta_attn.heads"
+            expected: "dim divisible by n_heads ($n_heads)"
+            got: "dim=$dim"
+        }
+    }
+    let hd: u64 = dim / n_heads
+    if t.nodes[beta_raw.id].len != n_heads || t.nodes[decay_raw.id].len != n_heads || t.nodes[thresh_raw.id].len != n_heads {
+        fail TensorError.ShapeMismatch {
+            op: "delta_attn.params"
+            expected: "per-head param len=$n_heads"
+            got: "beta=${t.nodes[beta_raw.id].len}"
+        }
+    }
+
+    let qo: u64 = t.nodes[q.id].offset
+    let ko: u64 = t.nodes[k.id].offset
+    let vo: u64 = t.nodes[v.id].offset
+    let bo: u64 = t.nodes[beta_raw.id].offset
+    let do_: u64 = t.nodes[decay_raw.id].offset
+    let to_: u64 = t.nodes[thresh_raw.id].offset
+    let req: bool = t.nodes[q.id].requires_grad
+        || t.nodes[k.id].requires_grad
+        || t.nodes[v.id].requires_grad
+        || t.nodes[beta_raw.id].requires_grad
+        || t.nodes[decay_raw.id].requires_grad
+        || t.nodes[thresh_raw.id].requires_grad
+
+    let out_len: u64 = seq_len * dim
+    let out_off: u64 = slab_alloc(mut t, out_len)
+    let state: Vec<f32> = Vec.with_capacity(hd * hd)
+    for _ in 0..(hd * hd) { state.push(0.0) }
+    let k_hat: Vec<f32> = Vec.with_capacity(hd)
+    let err: Vec<f32> = Vec.with_capacity(hd)
+    for _ in 0..hd {
+        k_hat.push(0.0)
+        err.push(0.0)
+    }
+
+    let sharp: f32 = 6.0
+    let eps_k: f32 = 1e-6
+    let eps_s: f32 = 1e-6
+    let inv_hd: f32 = 1.0 / hd.to_f32()
+
+    for h in 0..n_heads {
+        for idx in 0..(hd * hd) { state[idx] = 0.0 }
+        let beta_h: f32 = sig_f32(t.values[bo + h])
+        let lam_h: f32 = 0.25 * sig_f32(t.values[do_ + h])
+        let tau_h: f32 = sig_f32(t.values[to_ + h])
+        let h_off: u64 = h * hd
+
+        for step in 0..seq_len {
+            let row_off: u64 = step * dim + h_off
+            // 1. Unit-normalize key k_t
+            let k_sq: f32 = 0.0
+            for i in 0..hd {
+                let kv: f32 = t.values[ko + row_off + i]
+                k_sq += kv * kv
+            }
+            let r_k: f32 = 1.0 / std.f32.sqrt(k_sq + eps_k)
+            for i in 0..hd {
+                k_hat[i] = t.values[ko + row_off + i] * r_k
+            }
+
+            // 2. Predict v_hat = S_t^T @ k_hat and compute error e_t = v_t - v_hat
+            let e_sq: f32 = 0.0
+            for j in 0..hd {
+                let pred: f32 = 0.0
+                for i in 0..hd {
+                    pred += state[i * hd + j] * k_hat[i]
+                }
+                let ej: f32 = t.values[vo + row_off + j] - pred
+                err[j] = ej
+                e_sq += ej * ej
+            }
+
+            // 3. Surprise gate g_t
+            let gate: f32 = if surprise_gated {
+                let s_t: f32 = std.f32.sqrt(e_sq * inv_hd + eps_s)
+                sig_f32(sharp * (s_t - tau_h))
+            } else {
+                1.0
+            }
+            let eta: f32 = beta_h * gate
+            let alpha: f32 = 1.0 - lam_h * gate
+
+            // 4. State update: S_{t+1} = alpha * S_t + eta * k_hat @ e_t^T
+            for i in 0..hd {
+                let ki_eta: f32 = eta * k_hat[i]
+                let s_row: u64 = i * hd
+                for j in 0..hd {
+                    state[s_row + j] = alpha * state[s_row + j] + ki_eta * err[j]
+                }
+            }
+
+            // 5. Readout: o_t = S_{t+1}^T @ q_t
+            for j in 0..hd {
+                let acc: f32 = 0.0
+                for i in 0..hd {
+                    acc += state[i * hd + j] * t.values[qo + row_off + i]
+                }
+                t.values[out_off + row_off + j] = acc
+            }
+        }
+    }
+
+    tape_add_node(mut t, out_off, out_len, move qs, req, .DeltaAttn {
+        q, k, v, beta_raw, decay_raw, thresh_raw, n_heads, surprise_gated
+    })
+}
+
+/// True May 2026 **Gated DeltaNet-2** (`arXiv:2605.22791`) + our **SurpriseGDN2** synthesis!
+/// - `surprise_gated == false`: Exact Gated DeltaNet-2 with decoupled per-token channel-wise
+///   decay `alpha_t`, erase gate `b_t`, and write gate `w_t`:
+///     `S_{t+1} = (I - k_hat (b_t * k_hat)^T) Diag(alpha_t) S_t + k_hat (w_t * v_t)^T`
+/// - `surprise_gated == true`: **SurpriseGDN2** — keeps decoupled erase & write 100% responsive
+///   (zero cold-start dead gate!) while multiplying the forgetting rate `(1 - alpha_t)` by
+///   prediction-error surprise `g_t = sigmoid(6 * (rms(v_t - S_t^T k_hat) - tau_h))`!
+pub fn Tape.gdn2_attn(
+    mut t: Tape
+    q: Var
+    k: Var
+    v: Var
+    alpha_raw: Var
+    erase_raw: Var
+    write_raw: Var
+    thresh_raw: Var
+    n_heads: u64
+    surprise_gated: bool
+) -> Var fails { TensorError } {
+    let qs: NodeShape = t.nodes[q.id].shape.clone()
+    let ks: NodeShape = t.nodes[k.id].shape.clone()
+    let vs: NodeShape = t.nodes[v.id].shape.clone()
+    let as_: NodeShape = t.nodes[alpha_raw.id].shape.clone()
+    let es: NodeShape = t.nodes[erase_raw.id].shape.clone()
+    let ws: NodeShape = t.nodes[write_raw.id].shape.clone()
+    require_node_same_shape("gdn2.qk", qs, ks)?
+    require_node_same_shape("gdn2.kv", ks, vs)?
+    require_node_same_shape("gdn2.alpha", qs, as_)?
+    require_node_same_shape("gdn2.erase", qs, es)?
+    require_node_same_shape("gdn2.write", qs, ws)?
+    if qs.rank != 2 {
+        fail TensorError.InvalidRank { op: "gdn2_attn", expected: 2, got: qs.rank.to_u64() }
+    }
+    let seq_len: u64 = qs.ax0_size
+    let dim: u64 = qs.ax1_size
+    if n_heads == 0 || dim % n_heads != 0 {
+        fail TensorError.ShapeMismatch {
+            op: "gdn2_attn.heads"
+            expected: "dim divisible by n_heads ($n_heads)"
+            got: "dim=$dim"
+        }
+    }
+    let hd: u64 = dim / n_heads
+    if t.nodes[thresh_raw.id].len != n_heads {
+        fail TensorError.ShapeMismatch {
+            op: "gdn2_attn.thresh"
+            expected: "thresh len=$n_heads"
+            got: "len=${t.nodes[thresh_raw.id].len}"
+        }
+    }
+
+    let qo: u64 = t.nodes[q.id].offset
+    let ko: u64 = t.nodes[k.id].offset
+    let vo: u64 = t.nodes[v.id].offset
+    let ao: u64 = t.nodes[alpha_raw.id].offset
+    let eo: u64 = t.nodes[erase_raw.id].offset
+    let wo: u64 = t.nodes[write_raw.id].offset
+    let to_: u64 = t.nodes[thresh_raw.id].offset
+    let req: bool = t.nodes[q.id].requires_grad
+        || t.nodes[k.id].requires_grad
+        || t.nodes[v.id].requires_grad
+        || t.nodes[alpha_raw.id].requires_grad
+        || t.nodes[erase_raw.id].requires_grad
+        || t.nodes[write_raw.id].requires_grad
+        || t.nodes[thresh_raw.id].requires_grad
+
+    let out_len: u64 = seq_len * dim
+    let out_off: u64 = slab_alloc(mut t, out_len)
+    let state: Vec<f32> = Vec.with_capacity(hd * hd)
+    for _ in 0..(hd * hd) { state.push(0.0) }
+    let k_hat: Vec<f32> = Vec.with_capacity(hd)
+    let a_eff: Vec<f32> = Vec.with_capacity(hd)
+    let b_vec: Vec<f32> = Vec.with_capacity(hd)
+    let m_vec: Vec<f32> = Vec.with_capacity(hd)
+    for _ in 0..hd {
+        k_hat.push(0.0)
+        a_eff.push(0.0)
+        b_vec.push(0.0)
+        m_vec.push(0.0)
+    }
+
+    let sharp: f32 = 6.0
+    let eps_k: f32 = 1e-6
+    let eps_s: f32 = 1e-6
+    let inv_hd: f32 = 1.0 / hd.to_f32()
+
+    for h in 0..n_heads {
+        for idx in 0..(hd * hd) { state[idx] = 0.0 }
+        let tau_h: f32 = sig_f32(t.values[to_ + h])
+        let h_off: u64 = h * hd
+
+        for step in 0..seq_len {
+            let row_off: u64 = step * dim + h_off
+            let k_sq: f32 = 0.0
+            for i in 0..hd {
+                let kv: f32 = t.values[ko + row_off + i]
+                k_sq += kv * kv
+            }
+            let r_k: f32 = 1.0 / std.f32.sqrt(k_sq + eps_k)
+            for i in 0..hd {
+                k_hat[i] = t.values[ko + row_off + i] * r_k
+                b_vec[i] = sig_f32(t.values[eo + row_off + i])
+            }
+
+            // Surprise gate g_t (modulates forgetting rate ONLY — never blocks writes!)
+            let gate: f32 = if surprise_gated {
+                let d_sq: f32 = 0.0
+                for j in 0..hd {
+                    let pred: f32 = 0.0
+                    for i in 0..hd { pred += state[i * hd + j] * k_hat[i] }
+                    let dj: f32 = t.values[vo + row_off + j] - pred
+                    d_sq += dj * dj
+                }
+                let s_t: f32 = std.f32.sqrt(d_sq * inv_hd + eps_s)
+                sig_f32(sharp * (s_t - tau_h))
+            } else {
+                1.0
+            }
+
+            for i in 0..hd {
+                let al: f32 = sig_f32(t.values[ao + row_off + i])
+                a_eff[i] = 1.0 - (1.0 - al) * gate
+            }
+
+            // Decoupled erase readout on decayed state `S_tilde = Diag(a_eff) @ S`
+            for j in 0..hd {
+                let u_j: f32 = 0.0
+                for i in 0..hd {
+                    let s_tilde: f32 = a_eff[i] * state[i * hd + j]
+                    u_j += (b_vec[i] * k_hat[i]) * s_tilde
+                }
+                let w_j: f32 = sig_f32(t.values[wo + row_off + j])
+                m_vec[j] = w_j * t.values[vo + row_off + j] - u_j
+            }
+
+            // State update: S_{t+1, i, j} = a_eff[i] * S_{t, i, j} + k_hat[i] * m_vec[j]
+            for i in 0..hd {
+                let ai: f32 = a_eff[i]
+                let ki: f32 = k_hat[i]
+                let s_row: u64 = i * hd
+                for j in 0..hd {
+                    state[s_row + j] = ai * state[s_row + j] + ki * m_vec[j]
+                }
+            }
+
+            // Readout: o_t = S_{t+1}^T @ q_t
+            for j in 0..hd {
+                let acc: f32 = 0.0
+                for i in 0..hd {
+                    acc += state[i * hd + j] * t.values[qo + row_off + i]
+                }
+                t.values[out_off + row_off + j] = acc
+            }
+        }
+    }
+
+    tape_add_node(mut t, out_off, out_len, move qs, req, .Gdn2Attn {
+        q, k, v, alpha_raw, erase_raw, write_raw, thresh_raw, n_heads, surprise_gated
+    })
+}
+
+/// LLM-JEPA / LeWorldModel (`arXiv:2509.14252`, `2603.19312`) auxiliary latent-space loss:
+/// Predicts stop-gradient next hidden embedding `hidden[1..T]` from `pred[0..T-1]` (MSE)
+/// plus a smooth per-dimension variance floor preventing representation collapse!
+pub fn Tape.jepa_next_loss(mut t: Tape, pred: Var, hidden: Var, var_weight: f32) -> Var fails { TensorError } {
+    let ps: NodeShape = t.nodes[pred.id].shape.clone()
+    let hs: NodeShape = t.nodes[hidden.id].shape.clone()
+    require_node_same_shape("jepa_next_loss", ps, hs)?
+    if ps.rank != 2 || ps.ax0_size < 2 {
+        fail TensorError.ShapeMismatch {
+            op: "jepa_next_loss"
+            expected: "rank 2 with seq_len >= 2"
+            got: node_shape_describe(ps)
+        }
+    }
+    let seq_len: u64 = ps.ax0_size
+    let dim: u64 = ps.ax1_size
+    let po: u64 = t.nodes[pred.id].offset
+    let ho: u64 = t.nodes[hidden.id].offset
+    let req: bool = t.nodes[pred.id].requires_grad || t.nodes[hidden.id].requires_grad
+
+    // Term 1: next-embedding MSE over t = 0..seq_len-1 (target hidden[t+1] is stop-grad!)
+    let pairs: u64 = seq_len - 1
+    let mse_sum: f64 = 0.0
+    for step in 0..pairs {
+        let p_row: u64 = po + step * dim
+        let h_row: u64 = ho + (step + 1) * dim
+        for j in 0..dim {
+            let d: f64 = (t.values[p_row + j] - t.values[h_row + j]).to_f64()
+            mse_sum += d * d
+        }
+    }
+    let mse: f64 = mse_sum / (pairs * dim).to_f64()
+
+    // Term 2: isotropic variance floor (SIGReg/VICReg anti-collapse on `hidden`)
+    let var_pen: f64 = 0.0
+    let inv_t: f64 = 1.0 / seq_len.to_f64()
+    if var_weight > 0.0 {
+        for j in 0..dim {
+            let mean: f64 = 0.0
+            for step in 0..seq_len {
+                mean += t.values[ho + step * dim + j].to_f64()
+            }
+            mean *= inv_t
+            let v_acc: f64 = 0.0
+            for step in 0..seq_len {
+                let d: f64 = t.values[ho + step * dim + j].to_f64() - mean
+                v_acc += d * d
+            }
+            let std_j: f64 = std.f64.sqrt(v_acc * inv_t + 1e-4)
+            if std_j < 1.0 {
+                let gap: f64 = 1.0 - std_j
+                var_pen += gap * gap
+            }
+        }
+        var_pen /= dim.to_f64()
+    }
+
+    let total: f32 = (mse + var_weight.to_f64() * var_pen).to_f32()
+    let out_off: u64 = slab_alloc(mut t, 1)
+    t.values[out_off] = total
+    tape_add_node(mut t, out_off, 1, node_shape_scalar(), req, .JepaNextLoss { pred, hidden, var_weight })
+}
+
+/// Zero-allocation reverse-mode backpropagation over the flat `values`/`grads` slabs.
+/// Uses `Compute.matmul_a_bt_add_into` and `Compute.matmul_at_b_add_into` so the
+/// backward pass gets full AVX2 SIMD acceleration too!
+pub fn Tape.backward(mut t: Tape, loss: Var) needs { Compute } fails { TensorError } {
+    if t.nodes[loss.id].len != 1 {
+        fail TensorError.ShapeMismatch {
+            op: "backward"
+            expected: "scalar loss (1 element)"
+            got: node_shape_describe(t.nodes[loss.id].shape)
+        }
+    }
+    let total_elems: u64 = t.grads.len()
+    for i in 0..total_elems {
+        t.grads[i] = 0.0
+    }
+    t.grads[t.nodes[loss.id].offset] = 1.0
+
+    let idx: u64 = loss.id + 1
+    while idx > 0 {
+        idx -= 1
+        if !t.nodes[idx].requires_grad {
+            continue
+        }
+        let g_off: u64 = t.nodes[idx].offset
+        let g_len: u64 = t.nodes[idx].len
+        let op: TapeOp = t.nodes[idx].op
+
+        // Stage current node's gradient into reusable `t.scratch` (0 heap allocs once warm).
+        t.scratch.clear()
+        for i in 0..g_len {
+            t.scratch.push(t.grads[g_off + i])
+        }
+
+        match op {
+            .Leaf => ()
+            .Add { a, b } => {
+                if t.nodes[a.id].requires_grad {
+                    let ao: u64 = t.nodes[a.id].offset
+                    for i in 0..g_len { t.grads[ao + i] += t.scratch[i] }
+                }
+                if t.nodes[b.id].requires_grad {
+                    let bo: u64 = t.nodes[b.id].offset
+                    for i in 0..g_len { t.grads[bo + i] += t.scratch[i] }
+                }
+            }
+            .Sub { a, b } => {
+                if t.nodes[a.id].requires_grad {
+                    let ao: u64 = t.nodes[a.id].offset
+                    for i in 0..g_len { t.grads[ao + i] += t.scratch[i] }
+                }
+                if t.nodes[b.id].requires_grad {
+                    let bo: u64 = t.nodes[b.id].offset
+                    for i in 0..g_len { t.grads[bo + i] -= t.scratch[i] }
+                }
+            }
+            .Mul { a, b } => {
+                let ao: u64 = t.nodes[a.id].offset
+                let bo: u64 = t.nodes[b.id].offset
+                if t.nodes[a.id].requires_grad {
+                    for i in 0..g_len { t.grads[ao + i] += t.scratch[i] * t.values[bo + i] }
+                }
+                if t.nodes[b.id].requires_grad {
+                    for i in 0..g_len { t.grads[bo + i] += t.scratch[i] * t.values[ao + i] }
+                }
+            }
+            .Scale { a, s } => {
+                if t.nodes[a.id].requires_grad {
+                    let ao: u64 = t.nodes[a.id].offset
+                    for i in 0..g_len { t.grads[ao + i] += t.scratch[i] * s }
+                }
+            }
+            .AddBias { x, bias } => {
+                let rows: u64 = t.nodes[x.id].shape.ax0_size
+                let cols: u64 = t.nodes[x.id].shape.ax1_size
+                if t.nodes[x.id].requires_grad {
+                    let xo: u64 = t.nodes[x.id].offset
+                    for i in 0..g_len { t.grads[xo + i] += t.scratch[i] }
+                }
+                if t.nodes[bias.id].requires_grad {
+                    let bo: u64 = t.nodes[bias.id].offset
+                    for r in 0..rows {
+                        let base: u64 = r * cols
+                        for c in 0..cols {
+                            t.grads[bo + c] += t.scratch[base + c]
+                        }
+                    }
+                }
+            }
+            .MatMul { a, b } => {
+                let m: u64 = t.nodes[a.id].shape.ax0_size
+                let k: u64 = t.nodes[a.id].shape.ax1_size
+                let n: u64 = t.nodes[b.id].shape.ax1_size
+                let ao: u64 = t.nodes[a.id].offset
+                let bo: u64 = t.nodes[b.id].offset
+                if t.nodes[a.id].requires_grad {
+                    Compute.matmul_a_bt_add_into(
+                        t.scratch.view_of()[0..(m * n)],
+                        t.values.view_of()[bo..(bo + k * n)],
+                        m, k, n,
+                        mut t.grads.slice_mut(ao, ao + m * k)
+                    )?
+                }
+                if t.nodes[b.id].requires_grad {
+                    Compute.matmul_at_b_add_into(
+                        t.values.view_of()[ao..(ao + m * k)],
+                        t.scratch.view_of()[0..(m * n)],
+                        m, k, n,
+                        mut t.grads.slice_mut(bo, bo + k * n)
+                    )?
+                }
+            }
+            .Transpose { a } => {
+                if t.nodes[a.id].requires_grad {
+                    let m: u64 = t.nodes[a.id].shape.ax0_size
+                    let n: u64 = t.nodes[a.id].shape.ax1_size
+                    let ao: u64 = t.nodes[a.id].offset
+                    for i in 0..m {
+                        for j in 0..n {
+                            t.grads[ao + i * n + j] += t.scratch[j * m + i]
+                        }
+                    }
+                }
+            }
+            .Relu { a } => {
+                if t.nodes[a.id].requires_grad {
+                    let ao: u64 = t.nodes[a.id].offset
+                    for i in 0..g_len {
+                        if t.values[ao + i] > 0.0 {
+                            t.grads[ao + i] += t.scratch[i]
+                        }
+                    }
+                }
+            }
+            .Silu { a } => {
+                if t.nodes[a.id].requires_grad {
+                    let ao: u64 = t.nodes[a.id].offset
+                    for i in 0..g_len {
+                        let x: f32 = t.values[ao + i]
+                        let sig: f32 = 1.0 / (1.0 + std.f32.exp(-x))
+                        let deriv: f32 = sig * (1.0 + x * (1.0 - sig))
+                        t.grads[ao + i] += t.scratch[i] * deriv
+                    }
+                }
+            }
+            .RmsNorm { x, weight, eps } => {
+                let rows: u64 = t.nodes[x.id].shape.ax0_size
+                let cols: u64 = t.nodes[x.id].shape.ax1_size
+                let inv_cols: f32 = 1.0 / cols.to_f32()
+                let xo: u64 = t.nodes[x.id].offset
+                let wo: u64 = t.nodes[weight.id].offset
+                let need_x: bool = t.nodes[x.id].requires_grad
+                let need_w: bool = t.nodes[weight.id].requires_grad
+                for r in 0..rows {
+                    let base: u64 = r * cols
+                    let sq_sum: f32 = 0.0
+                    for c in 0..cols {
+                        let v: f32 = t.values[xo + base + c]
+                        sq_sum += v * v
+                    }
+                    let inv_rms: f32 = 1.0 / std.f32.sqrt(sq_sum * inv_cols + eps)
+                    let dot: f32 = 0.0
+                    for c in 0..cols {
+                        let xhat: f32 = t.values[xo + base + c] * inv_rms
+                        let gc: f32 = t.scratch[base + c]
+                        if need_w {
+                            t.grads[wo + c] += gc * xhat
+                        }
+                        dot += gc * t.values[wo + c] * xhat
+                    }
+                    dot *= inv_cols
+                    if need_x {
+                        for c in 0..cols {
+                            let xhat: f32 = t.values[xo + base + c] * inv_rms
+                            let u: f32 = t.scratch[base + c] * t.values[wo + c]
+                            t.grads[xo + base + c] += inv_rms * (u - xhat * dot)
+                        }
+                    }
+                }
+            }
+            .Sum { a } => {
+                if t.nodes[a.id].requires_grad {
+                    let ao: u64 = t.nodes[a.id].offset
+                    let alen: u64 = t.nodes[a.id].len
+                    let g0: f32 = t.scratch[0]
+                    for i in 0..alen {
+                        t.grads[ao + i] += g0
+                    }
+                }
+            }
+            .MseLoss { pred, target } => {
+                let po: u64 = t.nodes[pred.id].offset
+                let yo: u64 = t.nodes[target.id].offset
+                let n: u64 = t.nodes[pred.id].len
+                let scale_factor: f32 = 2.0 * t.scratch[0] / n.to_f32()
+                if t.nodes[pred.id].requires_grad {
+                    for i in 0..n {
+                        t.grads[po + i] += scale_factor * (t.values[po + i] - t.values[yo + i])
+                    }
+                }
+                if t.nodes[target.id].requires_grad {
+                    for i in 0..n {
+                        t.grads[yo + i] -= scale_factor * (t.values[po + i] - t.values[yo + i])
+                    }
+                }
+            }
+            .CrossEntropy { logits, tgt_off, tgt_len } => {
+                if t.nodes[logits.id].requires_grad {
+                    let rows: u64 = t.nodes[logits.id].shape.ax0_size
+                    let cols: u64 = t.nodes[logits.id].shape.ax1_size
+                    let lo: u64 = t.nodes[logits.id].offset
+                    let inv_rows: f32 = t.scratch[0] / rows.to_f32()
+                    let _ = tgt_len
+                    for r in 0..rows {
+                        let base: u64 = r * cols
+                        let max_z: f32 = t.values[lo + base]
+                        for c in 1..cols {
+                            let z: f32 = t.values[lo + base + c]
+                            if z > max_z { max_z = z }
+                        }
+                        let sum_exp: f64 = 0.0
+                        for c in 0..cols {
+                            sum_exp += std.f64.exp((t.values[lo + base + c] - max_z).to_f64())
+                        }
+                        let tgt: u64 = t.targets[tgt_off + r]
+                        for c in 0..cols {
+                            let p: f64 = std.f64.exp((t.values[lo + base + c] - max_z).to_f64()) / sum_exp
+                            let indicator: f64 = if c == tgt { 1.0 } else { 0.0 }
+                            t.grads[lo + base + c] += inv_rows * (p - indicator).to_f32()
+                        }
+                    }
+                }
+            }
+            .Embedding { table, tok_off, tok_len } => {
+                if t.nodes[table.id].requires_grad {
+                    let dim: u64 = t.nodes[table.id].shape.ax1_size
+                    let to: u64 = t.nodes[table.id].offset
+                    for i in 0..tok_len {
+                        let tok: u64 = t.targets[tok_off + i]
+                        let dst: u64 = to + tok * dim
+                        let src: u64 = i * dim
+                        for j in 0..dim {
+                            t.grads[dst + j] += t.scratch[src + j]
+                        }
+                    }
+                }
+            }
+            .RmsNormHeads { x, weight, n_heads, eps } => {
+                let seq_len: u64 = t.nodes[x.id].shape.ax0_size
+                let cols: u64 = t.nodes[weight.id].shape.ax0_size
+                let rows: u64 = seq_len * n_heads
+                let inv_cols: f32 = 1.0 / cols.to_f32()
+                let xo: u64 = t.nodes[x.id].offset
+                let wo: u64 = t.nodes[weight.id].offset
+                let need_x: bool = t.nodes[x.id].requires_grad
+                let need_w: bool = t.nodes[weight.id].requires_grad
+                for r in 0..rows {
+                    let base: u64 = r * cols
+                    let sq_sum: f32 = 0.0
+                    for c in 0..cols {
+                        let v: f32 = t.values[xo + base + c]
+                        sq_sum += v * v
+                    }
+                    let inv_rms: f32 = 1.0 / std.f32.sqrt(sq_sum * inv_cols + eps)
+                    let dot: f32 = 0.0
+                    for c in 0..cols {
+                        let xhat: f32 = t.values[xo + base + c] * inv_rms
+                        let gc: f32 = t.scratch[base + c]
+                        if need_w {
+                            t.grads[wo + c] += gc * xhat
+                        }
+                        dot += gc * t.values[wo + c] * xhat
+                    }
+                    dot *= inv_cols
+                    if need_x {
+                        for c in 0..cols {
+                            let xhat: f32 = t.values[xo + base + c] * inv_rms
+                            let u: f32 = t.scratch[base + c] * t.values[wo + c]
+                            t.grads[xo + base + c] += inv_rms * (u - xhat * dot)
+                        }
+                    }
+                }
+            }
+            .Rope { x, n_heads, base_theta } => {
+                if t.nodes[x.id].requires_grad {
+                    let seq_len: u64 = t.nodes[x.id].shape.ax0_size
+                    let total_dim: u64 = t.nodes[x.id].shape.ax1_size
+                    let head_dim: u64 = total_dim / n_heads
+                    let half: u64 = head_dim / 2
+                    let xo: u64 = t.nodes[x.id].offset
+                    let base_f64: f64 = base_theta.to_f64()
+                    let hd_f64: f64 = head_dim.to_f64()
+                    for pos in 0..seq_len {
+                        let pos_f: f64 = pos.to_f64()
+                        let row_off: u64 = pos * total_dim
+                        for h in 0..n_heads {
+                            let h_off: u64 = h * head_dim
+                            for p in 0..half {
+                                let freq: f64 = 1.0 / std.f64.pow(base_f64, (2 * p).to_f64() / hd_f64)
+                                let angle: f64 = pos_f * freq
+                                let c: f32 = std.f64.cos(angle).to_f32()
+                                let s: f32 = std.f64.sin(angle).to_f32()
+                                let idx0: u64 = row_off + h_off + 2 * p
+                                let idx1: u64 = idx0 + 1
+                                let dy0: f32 = t.scratch[idx0]
+                                let dy1: f32 = t.scratch[idx1]
+                                t.grads[xo + idx0] += dy0 * c + dy1 * s
+                                t.grads[xo + idx1] += -dy0 * s + dy1 * c
+                            }
+                        }
+                    }
+                }
+            }
+            .CausalGqa { q, k, v, n_heads, n_kv_heads } => {
+                let seq_len: u64 = t.nodes[q.id].shape.ax0_size
+                let q_dim: u64 = t.nodes[q.id].shape.ax1_size
+                let kv_dim: u64 = t.nodes[k.id].shape.ax1_size
+                let head_dim: u64 = q_dim / n_heads
+                let group_size: u64 = n_heads / n_kv_heads
+                let scale: f32 = 1.0 / std.f32.sqrt(head_dim.to_f32())
+                let qo: u64 = t.nodes[q.id].offset
+                let ko: u64 = t.nodes[k.id].offset
+                let vo: u64 = t.nodes[v.id].offset
+                let need_q: bool = t.nodes[q.id].requires_grad
+                let need_k: bool = t.nodes[k.id].requires_grad
+                let need_v: bool = t.nodes[v.id].requires_grad
+
+                t.aux.clear()
+                for _ in 0..seq_len { t.aux.push(0.0) }
+
+                for h in 0..n_heads {
+                    let kvh: u64 = h / group_size
+                    let qh_off: u64 = h * head_dim
+                    let kvh_off: u64 = kvh * head_dim
+                    for i in 0..seq_len {
+                        let qi_val: u64 = qo + i * q_dim + qh_off
+                        let doi: u64 = i * q_dim + qh_off
+                        let oi_val: u64 = g_off + i * q_dim + qh_off
+
+                        // Recompute softmax row p[0..=i] into t.aux
+                        let max_s: f32 = std.f32.NEG_INFINITY
+                        for j in 0..=i {
+                            let kj_val: u64 = ko + j * kv_dim + kvh_off
+                            let dot: f32 = 0.0
+                            for d in 0..head_dim {
+                                dot += t.values[qi_val + d] * t.values[kj_val + d]
+                            }
+                            let score: f32 = dot * scale
+                            t.aux[j] = score
+                            if score > max_s { max_s = score }
+                        }
+                        let sum_exp: f64 = 0.0
+                        for j in 0..=i {
+                            let e: f64 = std.f64.exp((t.aux[j] - max_s).to_f64())
+                            t.aux[j] = e.to_f32()
+                            sum_exp += e
+                        }
+                        let inv_sum: f32 = (1.0 / sum_exp).to_f32()
+                        for j in 0..=i { t.aux[j] *= inv_sum }
+
+                        // D_i = dot(dO_i, O_i)
+                        let d_i: f32 = 0.0
+                        for d in 0..head_dim {
+                            d_i += t.scratch[doi + d] * t.values[oi_val + d]
+                        }
+
+                        for j in 0..=i {
+                            let p: f32 = t.aux[j]
+                            let vj_val: u64 = vo + j * kv_dim + kvh_off
+                            let kj_val: u64 = ko + j * kv_dim + kvh_off
+                            let dp: f32 = 0.0
+                            for d in 0..head_dim {
+                                let g_d: f32 = t.scratch[doi + d]
+                                dp += g_d * t.values[vj_val + d]
+                                if need_v {
+                                    t.grads[vj_val + d] += p * g_d
+                                }
+                            }
+                            let ds: f32 = p * (dp - d_i) * scale
+                            if need_q {
+                                for d in 0..head_dim {
+                                    t.grads[qi_val + d] += ds * t.values[kj_val + d]
+                                }
+                            }
+                            if need_k {
+                                for d in 0..head_dim {
+                                    t.grads[kj_val + d] += ds * t.values[qi_val + d]
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .SqueezeRow { a } => {
+                if t.nodes[a.id].requires_grad {
+                    let ao: u64 = t.nodes[a.id].offset
+                    for i in 0..g_len { t.grads[ao + i] += t.scratch[i] }
+                }
+            }
+            .WeightedCrossEntropy { logits, tgt_off, w_off, count } => {
+                if t.nodes[logits.id].requires_grad {
+                    let rows: u64 = count
+                    let cols: u64 = t.nodes[logits.id].shape.ax1_size
+                    let lo: u64 = t.nodes[logits.id].offset
+                    let inv_rows: f64 = t.scratch[0].to_f64() / rows.to_f64()
+                    for r in 0..rows {
+                        let w: f64 = t.weights_slab[w_off + r].to_f64()
+                        if w == 0.0 { continue }
+                        let base: u64 = r * cols
+                        let max_z: f32 = t.values[lo + base]
+                        for c in 1..cols {
+                            let z: f32 = t.values[lo + base + c]
+                            if z > max_z { max_z = z }
+                        }
+                        let sum_exp: f64 = 0.0
+                        for c in 0..cols {
+                            sum_exp += std.f64.exp((t.values[lo + base + c] - max_z).to_f64())
+                        }
+                        let tgt: u64 = t.targets[tgt_off + r]
+                        let factor: f64 = inv_rows * w
+                        for c in 0..cols {
+                            let p: f64 = std.f64.exp((t.values[lo + base + c] - max_z).to_f64()) / sum_exp
+                            let indicator: f64 = if c == tgt { 1.0 } else { 0.0 }
+                            t.grads[lo + base + c] += (factor * (p - indicator)).to_f32()
+                        }
+                    }
+                }
+            }
+            .DeltaAttn { q, k, v, beta_raw, decay_raw, thresh_raw, n_heads, surprise_gated } => {
+                let seq_len: u64 = t.nodes[q.id].shape.ax0_size
+                let dim: u64 = t.nodes[q.id].shape.ax1_size
+                let hd: u64 = dim / n_heads
+                let hd2: u64 = hd * hd
+                let qo: u64 = t.nodes[q.id].offset
+                let ko: u64 = t.nodes[k.id].offset
+                let vo: u64 = t.nodes[v.id].offset
+                let bo: u64 = t.nodes[beta_raw.id].offset
+                let do_: u64 = t.nodes[decay_raw.id].offset
+                let to_: u64 = t.nodes[thresh_raw.id].offset
+                let need_q: bool = t.nodes[q.id].requires_grad
+                let need_k: bool = t.nodes[k.id].requires_grad
+                let need_v: bool = t.nodes[v.id].requires_grad
+                let need_b: bool = t.nodes[beta_raw.id].requires_grad
+                let need_d: bool = t.nodes[decay_raw.id].requires_grad
+                let need_th: bool = t.nodes[thresh_raw.id].requires_grad
+
+                let sharp: f32 = 6.0
+                let eps_k: f32 = 1e-6
+                let eps_s: f32 = 1e-6
+                let inv_hd: f32 = 1.0 / hd.to_f32()
+
+                // Local per-head replay history (size (T+1)*hd^2 — tiny!)
+                let hist_s: Vec<f32> = Vec.with_capacity((seq_len + 1) * hd2)
+                for _ in 0..((seq_len + 1) * hd2) { hist_s.push(0.0) }
+                let hist_khat: Vec<f32> = Vec.with_capacity(seq_len * hd)
+                let hist_err: Vec<f32> = Vec.with_capacity(seq_len * hd)
+                for _ in 0..(seq_len * hd) {
+                    hist_khat.push(0.0)
+                    hist_err.push(0.0)
+                }
+                let hist_rk: Vec<f32> = Vec.with_capacity(seq_len)
+                let hist_st: Vec<f32> = Vec.with_capacity(seq_len)
+                let hist_gate: Vec<f32> = Vec.with_capacity(seq_len)
+                for _ in 0..seq_len {
+                    hist_rk.push(0.0)
+                    hist_st.push(0.0)
+                    hist_gate.push(0.0)
+                }
+                let ds: Vec<f32> = Vec.with_capacity(hd2)
+                let ds_prev: Vec<f32> = Vec.with_capacity(hd2)
+                for _ in 0..hd2 {
+                    ds.push(0.0)
+                    ds_prev.push(0.0)
+                }
+                let dk_hat: Vec<f32> = Vec.with_capacity(hd)
+                let de: Vec<f32> = Vec.with_capacity(hd)
+                for _ in 0..hd {
+                    dk_hat.push(0.0)
+                    de.push(0.0)
+                }
+
+                for h in 0..n_heads {
+                    let sb: f32 = sig_f32(t.values[bo + h])
+                    let sd: f32 = sig_f32(t.values[do_ + h])
+                    let sth: f32 = sig_f32(t.values[to_ + h])
+                    let beta_h: f32 = sb
+                    let lam_h: f32 = 0.25 * sd
+                    let tau_h: f32 = sth
+                    let h_off: u64 = h * hd
+
+                    // Forward replay for head `h`
+                    for idx in 0..hd2 { hist_s[idx] = 0.0 }
+                    for step in 0..seq_len {
+                        let row_off: u64 = step * dim + h_off
+                        let s_cur: u64 = step * hd2
+                        let s_nxt: u64 = (step + 1) * hd2
+                        let kh_off: u64 = step * hd
+
+                        let k_sq: f32 = 0.0
+                        for i in 0..hd {
+                            let kv: f32 = t.values[ko + row_off + i]
+                            k_sq += kv * kv
+                        }
+                        let r_k: f32 = 1.0 / std.f32.sqrt(k_sq + eps_k)
+                        hist_rk[step] = r_k
+                        for i in 0..hd {
+                            hist_khat[kh_off + i] = t.values[ko + row_off + i] * r_k
+                        }
+                        let e_sq: f32 = 0.0
+                        for j in 0..hd {
+                            let pred: f32 = 0.0
+                            for i in 0..hd {
+                                pred += hist_s[s_cur + i * hd + j] * hist_khat[kh_off + i]
+                            }
+                            let ej: f32 = t.values[vo + row_off + j] - pred
+                            hist_err[kh_off + j] = ej
+                            e_sq += ej * ej
+                        }
+                        let s_t: f32 = std.f32.sqrt(e_sq * inv_hd + eps_s)
+                        let gate: f32 = if surprise_gated { sig_f32(sharp * (s_t - tau_h)) } else { 1.0 }
+                        hist_st[step] = s_t
+                        hist_gate[step] = gate
+
+                        let eta: f32 = beta_h * gate
+                        let alpha: f32 = 1.0 - lam_h * gate
+                        for i in 0..hd {
+                            let ki_eta: f32 = eta * hist_khat[kh_off + i]
+                            for j in 0..hd {
+                                let idx_ij: u64 = i * hd + j
+                                hist_s[s_nxt + idx_ij] = alpha * hist_s[s_cur + idx_ij] + ki_eta * hist_err[kh_off + j]
+                            }
+                        }
+                    }
+
+                    // Exact reverse BPTT for head `h`
+                    for idx in 0..hd2 { ds[idx] = 0.0 }
+                    let d_beta_h: f32 = 0.0
+                    let d_lam_h: f32 = 0.0
+                    let d_tau_h: f32 = 0.0
+
+                    let step_rev: u64 = seq_len
+                    while step_rev > 0 {
+                        step_rev -= 1
+                        let row_off: u64 = step_rev * dim + h_off
+                        let s_cur: u64 = step_rev * hd2
+                        let s_nxt: u64 = (step_rev + 1) * hd2
+                        let kh_off: u64 = step_rev * hd
+                        let gate: f32 = hist_gate[step_rev]
+                        let eta: f32 = beta_h * gate
+                        let alpha: f32 = 1.0 - lam_h * gate
+
+                        // 1. From readout o_t = S_{t+1}^T @ q_t
+                        for i in 0..hd {
+                            let qi: f32 = t.values[qo + row_off + i]
+                            let dq_acc: f32 = 0.0
+                            for j in 0..hd {
+                                let do_j: f32 = t.scratch[row_off + j]
+                                let idx_ij: u64 = i * hd + j
+                                dq_acc += hist_s[s_nxt + idx_ij] * do_j
+                                ds[idx_ij] += qi * do_j
+                            }
+                            if need_q {
+                                t.grads[qo + row_off + i] += dq_acc
+                            }
+                        }
+
+                        // 2. From S_{t+1} = alpha * S_t + eta * k_hat @ e^T
+                        let d_alpha: f32 = 0.0
+                        let d_eta: f32 = 0.0
+                        for j in 0..hd { de[j] = 0.0 }
+                        for i in 0..hd {
+                            let khi: f32 = hist_khat[kh_off + i]
+                            let dkh_acc: f32 = 0.0
+                            for j in 0..hd {
+                                let idx_ij: u64 = i * hd + j
+                                let ds_ij: f32 = ds[idx_ij]
+                                let ej: f32 = hist_err[kh_off + j]
+                                d_alpha += ds_ij * hist_s[s_cur + idx_ij]
+                                d_eta += ds_ij * khi * ej
+                                dkh_acc += eta * ds_ij * ej
+                                de[j] += eta * ds_ij * khi
+                                ds_prev[idx_ij] = alpha * ds_ij
+                            }
+                            dk_hat[i] = dkh_acc
+                        }
+
+                        // 3. Through eta = beta_h * gate and alpha = 1 - lam_h * gate
+                        d_beta_h += d_eta * gate
+                        d_lam_h += -d_alpha * gate
+                        let d_gate: f32 = d_eta * beta_h - d_alpha * lam_h
+
+                        // 4. Through surprise gate (when surprise_gated == true)
+                        if surprise_gated {
+                            let d_sig: f32 = d_gate * sharp * gate * (1.0 - gate)
+                            d_tau_h += -d_sig
+                            let s_t: f32 = hist_st[step_rev]
+                            let scale_e: f32 = d_sig * inv_hd / s_t
+                            for j in 0..hd {
+                                de[j] += scale_e * hist_err[kh_off + j]
+                            }
+                        }
+
+                        // 5. Through e_t = v_t - S_t^T @ k_hat
+                        for j in 0..hd {
+                            if need_v {
+                                t.grads[vo + row_off + j] += de[j]
+                            }
+                        }
+                        for i in 0..hd {
+                            let khi: f32 = hist_khat[kh_off + i]
+                            let dkh_pred: f32 = 0.0
+                            for j in 0..hd {
+                                let dvhat_j: f32 = -de[j]
+                                let idx_ij: u64 = i * hd + j
+                                dkh_pred += hist_s[s_cur + idx_ij] * dvhat_j
+                                ds_prev[idx_ij] += khi * dvhat_j
+                            }
+                            dk_hat[i] += dkh_pred
+                        }
+
+                        // 6. Through unit-key normalization k_hat = k * r_k
+                        if need_k {
+                            let r_k: f32 = hist_rk[step_rev]
+                            let dot_kh: f32 = 0.0
+                            for i in 0..hd {
+                                dot_kh += hist_khat[kh_off + i] * dk_hat[i]
+                            }
+                            for i in 0..hd {
+                                t.grads[ko + row_off + i] += r_k * (dk_hat[i] - hist_khat[kh_off + i] * dot_kh)
+                            }
+                        }
+
+                        for idx in 0..hd2 { ds[idx] = ds_prev[idx] }
+                    }
+
+                    if need_b { t.grads[bo + h] += d_beta_h * sb * (1.0 - sb) }
+                    if need_d { t.grads[do_ + h] += d_lam_h * 0.25 * sd * (1.0 - sd) }
+                    if need_th && surprise_gated { t.grads[to_ + h] += d_tau_h * sth * (1.0 - sth) }
+                }
+            }
+            .Gdn2Attn { q, k, v, alpha_raw, erase_raw, write_raw, thresh_raw, n_heads, surprise_gated } => {
+                let seq_len: u64 = t.nodes[q.id].shape.ax0_size
+                let dim: u64 = t.nodes[q.id].shape.ax1_size
+                let hd: u64 = dim / n_heads
+                let hd2: u64 = hd * hd
+                let qo: u64 = t.nodes[q.id].offset
+                let ko: u64 = t.nodes[k.id].offset
+                let vo: u64 = t.nodes[v.id].offset
+                let ao: u64 = t.nodes[alpha_raw.id].offset
+                let eo: u64 = t.nodes[erase_raw.id].offset
+                let wo: u64 = t.nodes[write_raw.id].offset
+                let to_: u64 = t.nodes[thresh_raw.id].offset
+                let need_q: bool = t.nodes[q.id].requires_grad
+                let need_k: bool = t.nodes[k.id].requires_grad
+                let need_v: bool = t.nodes[v.id].requires_grad
+                let need_a: bool = t.nodes[alpha_raw.id].requires_grad
+                let need_e: bool = t.nodes[erase_raw.id].requires_grad
+                let need_w: bool = t.nodes[write_raw.id].requires_grad
+                let need_th: bool = t.nodes[thresh_raw.id].requires_grad
+
+                let sharp: f32 = 6.0
+                let eps_k: f32 = 1e-6
+                let eps_s: f32 = 1e-6
+                let inv_hd: f32 = 1.0 / hd.to_f32()
+
+                let hist_s: Vec<f32> = Vec.with_capacity((seq_len + 1) * hd2)
+                for _ in 0..((seq_len + 1) * hd2) { hist_s.push(0.0) }
+                let hist_khat: Vec<f32> = Vec.with_capacity(seq_len * hd)
+                let hist_delta: Vec<f32> = Vec.with_capacity(seq_len * hd)
+                let hist_m: Vec<f32> = Vec.with_capacity(seq_len * hd)
+                let hist_al: Vec<f32> = Vec.with_capacity(seq_len * hd)
+                let hist_aeff: Vec<f32> = Vec.with_capacity(seq_len * hd)
+                let hist_b: Vec<f32> = Vec.with_capacity(seq_len * hd)
+                let hist_w: Vec<f32> = Vec.with_capacity(seq_len * hd)
+                for _ in 0..(seq_len * hd) {
+                    hist_khat.push(0.0)
+                    hist_delta.push(0.0)
+                    hist_m.push(0.0)
+                    hist_al.push(0.0)
+                    hist_aeff.push(0.0)
+                    hist_b.push(0.0)
+                    hist_w.push(0.0)
+                }
+                let hist_rk: Vec<f32> = Vec.with_capacity(seq_len)
+                let hist_st: Vec<f32> = Vec.with_capacity(seq_len)
+                let hist_gate: Vec<f32> = Vec.with_capacity(seq_len)
+                for _ in 0..seq_len {
+                    hist_rk.push(0.0)
+                    hist_st.push(0.0)
+                    hist_gate.push(0.0)
+                }
+                let ds: Vec<f32> = Vec.with_capacity(hd2)
+                let ds_tilde: Vec<f32> = Vec.with_capacity(hd2)
+                let ds_prev: Vec<f32> = Vec.with_capacity(hd2)
+                for _ in 0..hd2 {
+                    ds.push(0.0)
+                    ds_tilde.push(0.0)
+                    ds_prev.push(0.0)
+                }
+                let dk_hat: Vec<f32> = Vec.with_capacity(hd)
+                let dm: Vec<f32> = Vec.with_capacity(hd)
+                let da_eff: Vec<f32> = Vec.with_capacity(hd)
+                for _ in 0..hd {
+                    dk_hat.push(0.0)
+                    dm.push(0.0)
+                    da_eff.push(0.0)
+                }
+
+                for h in 0..n_heads {
+                    let sth: f32 = sig_f32(t.values[to_ + h])
+                    let tau_h: f32 = sth
+                    let h_off: u64 = h * hd
+
+                    // Forward replay for head h
+                    for idx in 0..hd2 { hist_s[idx] = 0.0 }
+                    for step in 0..seq_len {
+                        let row_off: u64 = step * dim + h_off
+                        let s_cur: u64 = step * hd2
+                        let s_nxt: u64 = (step + 1) * hd2
+                        let off_h: u64 = step * hd
+
+                        let k_sq: f32 = 0.0
+                        for i in 0..hd {
+                            let kv: f32 = t.values[ko + row_off + i]
+                            k_sq += kv * kv
+                        }
+                        let r_k: f32 = 1.0 / std.f32.sqrt(k_sq + eps_k)
+                        hist_rk[step] = r_k
+                        for i in 0..hd {
+                            hist_khat[off_h + i] = t.values[ko + row_off + i] * r_k
+                            hist_al[off_h + i] = sig_f32(t.values[ao + row_off + i])
+                            hist_b[off_h + i] = sig_f32(t.values[eo + row_off + i])
+                            hist_w[off_h + i] = sig_f32(t.values[wo + row_off + i])
+                        }
+                        let d_sq: f32 = 0.0
+                        for j in 0..hd {
+                            let pred: f32 = 0.0
+                            for i in 0..hd { pred += hist_s[s_cur + i * hd + j] * hist_khat[off_h + i] }
+                            let dj: f32 = t.values[vo + row_off + j] - pred
+                            hist_delta[off_h + j] = dj
+                            d_sq += dj * dj
+                        }
+                        let s_t: f32 = std.f32.sqrt(d_sq * inv_hd + eps_s)
+                        let gate: f32 = if surprise_gated { sig_f32(sharp * (s_t - tau_h)) } else { 1.0 }
+                        hist_st[step] = s_t
+                        hist_gate[step] = gate
+
+                        for i in 0..hd {
+                            hist_aeff[off_h + i] = 1.0 - (1.0 - hist_al[off_h + i]) * gate
+                        }
+                        for j in 0..hd {
+                            let u_j: f32 = 0.0
+                            for i in 0..hd {
+                                let s_tij: f32 = hist_aeff[off_h + i] * hist_s[s_cur + i * hd + j]
+                                u_j += (hist_b[off_h + i] * hist_khat[off_h + i]) * s_tij
+                            }
+                            hist_m[off_h + j] = hist_w[off_h + j] * t.values[vo + row_off + j] - u_j
+                        }
+                        for i in 0..hd {
+                            let ai: f32 = hist_aeff[off_h + i]
+                            let ki: f32 = hist_khat[off_h + i]
+                            for j in 0..hd {
+                                let idx_ij: u64 = i * hd + j
+                                hist_s[s_nxt + idx_ij] = ai * hist_s[s_cur + idx_ij] + ki * hist_m[off_h + j]
+                            }
+                        }
+                    }
+
+                    // Exact reverse BPTT for head h
+                    for idx in 0..hd2 { ds[idx] = 0.0 }
+                    let d_tau_h: f32 = 0.0
+                    let step_rev: u64 = seq_len
+                    while step_rev > 0 {
+                        step_rev -= 1
+                        let row_off: u64 = step_rev * dim + h_off
+                        let s_cur: u64 = step_rev * hd2
+                        let s_nxt: u64 = (step_rev + 1) * hd2
+                        let off_h: u64 = step_rev * hd
+                        let gate: f32 = hist_gate[step_rev]
+
+                        // 1. Readout o_t = S_{t+1}^T @ q_t
+                        for i in 0..hd {
+                            let qi: f32 = t.values[qo + row_off + i]
+                            let dq_acc: f32 = 0.0
+                            for j in 0..hd {
+                                let do_j: f32 = t.scratch[row_off + j]
+                                let idx_ij: u64 = i * hd + j
+                                dq_acc += hist_s[s_nxt + idx_ij] * do_j
+                                ds[idx_ij] += qi * do_j
+                            }
+                            if need_q { t.grads[qo + row_off + i] += dq_acc }
+                        }
+
+                        // 2. State update S_{t+1} = S_tilde + k_hat @ m^T
+                        for j in 0..hd { dm[j] = 0.0 }
+                        for i in 0..hd {
+                            let ki: f32 = hist_khat[off_h + i]
+                            let dkh_acc: f32 = 0.0
+                            for j in 0..hd {
+                                let idx_ij: u64 = i * hd + j
+                                let ds_ij: f32 = ds[idx_ij]
+                                ds_tilde[idx_ij] = ds_ij
+                                dkh_acc += ds_ij * hist_m[off_h + j]
+                                dm[j] += ds_ij * ki
+                            }
+                            dk_hat[i] = dkh_acc
+                        }
+
+                        // 3. m_j = w_j * v_j - u_j
+                        for j in 0..hd {
+                            let wj: f32 = hist_w[off_h + j]
+                            let vj: f32 = t.values[vo + row_off + j]
+                            if need_w {
+                                let dw_j: f32 = dm[j] * vj
+                                t.grads[wo + row_off + j] += dw_j * wj * (1.0 - wj)
+                            }
+                            if need_v {
+                                t.grads[vo + row_off + j] += dm[j] * wj
+                            }
+                        }
+
+                        // 4. u_j = sum_i (b_i * k_hat_i) * S_tilde_{i,j}, where du_j = -dm_j
+                        for i in 0..hd {
+                            let bi: f32 = hist_b[off_h + i]
+                            let ki: f32 = hist_khat[off_h + i]
+                            let ei: f32 = bi * ki
+                            let ai: f32 = hist_aeff[off_h + i]
+                            let de_i: f32 = 0.0
+                            for j in 0..hd {
+                                let idx_ij: u64 = i * hd + j
+                                let du_j: f32 = -dm[j]
+                                let s_tij: f32 = ai * hist_s[s_cur + idx_ij]
+                                de_i += s_tij * du_j
+                                ds_tilde[idx_ij] += ei * du_j
+                            }
+                            if need_e {
+                                let db_i: f32 = de_i * ki
+                                t.grads[eo + row_off + i] += db_i * bi * (1.0 - bi)
+                            }
+                            dk_hat[i] += de_i * bi
+                        }
+
+                        // 5. S_tilde_{i,j} = a_eff[i] * S_{t, i, j}
+                        for i in 0..hd {
+                            let ai: f32 = hist_aeff[off_h + i]
+                            let da_acc: f32 = 0.0
+                            for j in 0..hd {
+                                let idx_ij: u64 = i * hd + j
+                                let dst_ij: f32 = ds_tilde[idx_ij]
+                                da_acc += dst_ij * hist_s[s_cur + idx_ij]
+                                ds_prev[idx_ij] = ai * dst_ij
+                            }
+                            da_eff[i] = da_acc
+                        }
+
+                        // 6. a_eff[i] = 1 - (1 - al[i]) * gate
+                        let d_gate: f32 = 0.0
+                        for i in 0..hd {
+                            let al_i: f32 = hist_al[off_h + i]
+                            if need_a {
+                                let d_al: f32 = da_eff[i] * gate
+                                t.grads[ao + row_off + i] += d_al * al_i * (1.0 - al_i)
+                            }
+                            d_gate += -da_eff[i] * (1.0 - al_i)
+                        }
+
+                        // 7. Surprise gate backward (when surprise_gated == true)
+                        if surprise_gated {
+                            let d_sig: f32 = d_gate * sharp * gate * (1.0 - gate)
+                            d_tau_h += -d_sig
+                            let s_t: f32 = hist_st[step_rev]
+                            let scale_d: f32 = d_sig * inv_hd / s_t
+                            for j in 0..hd {
+                                let d_dj: f32 = scale_d * hist_delta[off_h + j]
+                                if need_v { t.grads[vo + row_off + j] += d_dj }
+                                let dp_j: f32 = -d_dj
+                                for i in 0..hd {
+                                    let idx_ij: u64 = i * hd + j
+                                    dk_hat[i] += hist_s[s_cur + idx_ij] * dp_j
+                                    ds_prev[idx_ij] += hist_khat[off_h + i] * dp_j
+                                }
+                            }
+                        }
+
+                        // 8. L2 key norm backward
+                        if need_k {
+                            let r_k: f32 = hist_rk[step_rev]
+                            let dot_kh: f32 = 0.0
+                            for i in 0..hd { dot_kh += hist_khat[off_h + i] * dk_hat[i] }
+                            for i in 0..hd {
+                                t.grads[ko + row_off + i] += r_k * (dk_hat[i] - hist_khat[off_h + i] * dot_kh)
+                            }
+                        }
+
+                        for idx in 0..hd2 { ds[idx] = ds_prev[idx] }
+                    }
+                    if need_th && surprise_gated {
+                        t.grads[to_ + h] += d_tau_h * sth * (1.0 - sth)
+                    }
+                }
+            }
+            .JepaNextLoss { pred, hidden, var_weight } => {
+                let seq_len: u64 = t.nodes[pred.id].shape.ax0_size
+                let dim: u64 = t.nodes[pred.id].shape.ax1_size
+                let po: u64 = t.nodes[pred.id].offset
+                let ho: u64 = t.nodes[hidden.id].offset
+                let g0: f64 = t.scratch[0].to_f64()
+                let pairs: u64 = seq_len - 1
+
+                // MSE gradient into pred[0..T-1] ONLY (hidden[1..T] is stop-grad target!)
+                if t.nodes[pred.id].requires_grad {
+                    let s_mse: f64 = 2.0 * g0 / (pairs * dim).to_f64()
+                    for step in 0..pairs {
+                        let p_row: u64 = po + step * dim
+                        let h_row: u64 = ho + (step + 1) * dim
+                        for j in 0..dim {
+                            let diff: f64 = (t.values[p_row + j] - t.values[h_row + j]).to_f64()
+                            t.grads[p_row + j] += (s_mse * diff).to_f32()
+                        }
+                    }
+                }
+
+                // Isotropic variance floor gradient into `hidden` (anti-collapse regularizer)
+                if var_weight > 0.0 && t.nodes[hidden.id].requires_grad {
+                    let inv_t: f64 = 1.0 / seq_len.to_f64()
+                    let vw: f64 = g0 * var_weight.to_f64() / dim.to_f64()
+                    for j in 0..dim {
+                        let mean: f64 = 0.0
+                        for step in 0..seq_len { mean += t.values[ho + step * dim + j].to_f64() }
+                        mean *= inv_t
+                        let v_acc: f64 = 0.0
+                        for step in 0..seq_len {
+                            let d: f64 = t.values[ho + step * dim + j].to_f64() - mean
+                            v_acc += d * d
+                        }
+                        let std_j: f64 = std.f64.sqrt(v_acc * inv_t + 1e-4)
+                        if std_j < 1.0 {
+                            let d_std: f64 = -2.0 * (1.0 - std_j) * vw
+                            let factor: f64 = d_std * inv_t / std_j
+                            for step in 0..seq_len {
+                                let d: f64 = t.values[ho + step * dim + j].to_f64() - mean
+                                t.grads[ho + step * dim + j] += (factor * d).to_f32()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
