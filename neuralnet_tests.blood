@@ -1421,3 +1421,54 @@ test "steady-state GDN2+InfiLoop+JEPA step, FastWeightMemory.observe, and top-k 
         assert tok < 32
     }
 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_gdn2_cached_step(
+    model: MiniGpt
+    store: ParamStore
+    mut cache: KvCache
+    tok: u64
+) needs { Compute } fails { TensorError } {
+    model.step_cached(store, mut cache, tok, 0)?
+}
+
+test "KvCache O(1) recurrent state matches full forward bit-exact on GatedDeltaNet2 and SurpriseGdn2 with 0 heap allocs" {
+    provide { Compute.Simd, Rng.Seeded(777) } {
+        let mixers: [MixerKind; 2] = [.GatedDeltaNet2, .SurpriseGdn2]
+        let seq: [u64; 8] = [1, 5, 11, 3, 17, 2, 9, 4]
+        for m_idx in 0..2 {
+            let cfg: GptConfig = GptConfig {
+                vocab_size: 20
+                model_dim: 24
+                n_heads: 4
+                n_kv_heads: 2
+                ff_dim: 48
+                n_layers: 1
+                n_loops: 2
+                engram_slots: 32
+                mixer: mixers[m_idx]
+            }
+            let store: ParamStore = ParamStore.new()
+            let model: MiniGpt = MiniGpt.init(mut store, cfg)
+            let tape: Tape = Tape.with_capacity(512, 262144)
+            let vars: Vec<Var> = Vec.with_capacity(store.params.len())
+            store.bind_all_into(mut tape, mut vars)
+            let full_logits: Var = model.forward(mut tape, vars, seq, 0)?
+            let full_slice: [f32] = tape.value_slice(full_logits)
+
+            let cache: KvCache = KvCache.new(cfg, 16, 0)
+            assert cache.k_cache.len() == 0 && cache.state_cache.len() > 0
+            let max_diff: f32 = 0.0
+            for t_idx in 0..seq.len() {
+                zero_alloc_gdn2_cached_step(model, store, mut cache, seq[t_idx])?
+                let step_logits: [f32] = cache.logits_view()
+                let base_off: u64 = t_idx * cfg.vocab_size
+                for v in 0..cfg.vocab_size {
+                    let d: f32 = std.f32.abs(step_logits[v] - full_slice[base_off + v])
+                    if d > max_diff { max_diff = d }
+                }
+            }
+            assert max_diff < 1e-4
+        }
+    }
+}

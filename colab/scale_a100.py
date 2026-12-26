@@ -184,7 +184,10 @@ class RMSNorm(nn.Module):
 
 
 def apply_rope(x: torch.Tensor, theta: float = 10000.0) -> torch.Tensor:
-    """Apply rotary position embeddings to [B, H, T, D]."""
+    """
+    Apply interleaved-pair rotary position embeddings `(2p, 2p+1)` to `[B, H, T, D]`,
+    matching `autograd.blood:Tape.rope` bit-for-bit!
+    """
     _, _, t, d = x.shape
     half = d // 2
     freqs = 1.0 / (
@@ -195,8 +198,11 @@ def apply_rope(x: torch.Tensor, theta: float = 10000.0) -> torch.Tensor:
     cos = angles.cos().unsqueeze(0).unsqueeze(0)
     sin = angles.sin().unsqueeze(0).unsqueeze(0)
     x_f = x.float()
-    x1, x2 = x_f[..., :half], x_f[..., half:]
-    out = torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
+    x_even = x_f[..., 0::2]
+    x_odd = x_f[..., 1::2]
+    out_even = x_even * cos - x_odd * sin
+    out_odd = x_even * sin + x_odd * cos
+    out = torch.stack((out_even, out_odd), dim=-1).flatten(-2)
     return out.to(x.dtype)
 
 
@@ -495,12 +501,15 @@ class FrontierModel(nn.Module):
         self.out_norm = RMSNorm(cfg.model_dim, cfg.rms_eps)
         self.lm_head = nn.Linear(cfg.model_dim, cfg.vocab_size, bias=False)
 
-        # Oct 2026 InfiLoop streaming attention residual (arXiv:2610.11570)
+        # Oct 2026 InfiLoop streaming attention residual + loop_emb (aligned with `gpt.blood`!)
         if cfg.use_infiloop:
             self.loop_scorer = nn.Linear(cfg.model_dim, 1, bias=False)
-            self.loop_beta = nn.Parameter(torch.tensor(0.5))
+            self.loop_emb = nn.Embedding(max(1, cfg.n_loops), cfg.model_dim)
+            nn.init.normal_(self.loop_emb.weight, std=0.02)
+            self.loop_beta = nn.Parameter(torch.tensor(1.0986123))  # sigmoid(1.0986) == 0.75 (gpt.blood parity)
         else:
             self.loop_scorer = None
+            self.loop_emb = None
             self.loop_beta = None
 
         # LLM-JEPA / LeWorldModel next-latent predictor (arXiv:2509.14252, 2603.19312)
@@ -510,19 +519,20 @@ class FrontierModel(nn.Module):
             self.jepa_pred = None
 
     def forward_hidden(self, tokens: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        x = self.tok_emb(tokens)
-        total_depth = max(1, self.cfg.n_layers * self.cfg.n_loops)
-        res_scale = 1.0 / math.sqrt(float(total_depth))
+        x0 = self.tok_emb(tokens)
+        res_scale = 1.0 / math.sqrt(float(max(1, self.cfg.n_loops)))
 
         if self.cfg.use_infiloop and self.loop_scorer is not None:
             beta = torch.sigmoid(self.loop_beta)
-            h_prev = x
-            denom = torch.ones_like(x[..., :1])
-            for _ in range(self.cfg.n_loops):
-                z = h_prev
+            h_prev = x0
+            denom = torch.ones_like(x0[..., :1])
+            for loop_idx in range(self.cfg.n_loops):
+                z = h_prev + (0.25 * x0 if loop_idx > 0 else 0.0)
+                if self.loop_emb is not None:
+                    z = z + self.loop_emb.weight[loop_idx].view(1, 1, -1)
                 for blk in self.blocks:
                     z = blk(z, residual_scale=res_scale)
-                score = self.loop_scorer(z).clamp(-6.0, 6.0)
+                score = self.loop_scorer(z).clamp(-4.0, 4.0)
                 e_t = torch.exp(score)
                 denom_new = beta * denom + e_t
                 gamma_t = e_t / (denom_new + 1e-6)
@@ -530,8 +540,10 @@ class FrontierModel(nn.Module):
                 denom = denom_new
             h = self.out_norm(h_prev)
         else:
-            h = x
-            for _ in range(self.cfg.n_loops):
+            h = x0
+            for loop_idx in range(self.cfg.n_loops):
+                if loop_idx > 0:
+                    h = h + 0.25 * x0
                 for blk in self.blocks:
                     h = blk(h, residual_scale=res_scale)
             h = self.out_norm(h)
@@ -545,10 +557,10 @@ class FrontierModel(nn.Module):
         pred = self.jepa_pred(hidden[:, :-1, :]).float()
         target = hidden[:, 1:, :].detach().float()
         mse = F.mse_loss(pred, target)
-        # Anti-collapse isotropic std floor (LeWorldModel / VICReg style)
+        # Anti-collapse isotropic std floor (aligned with `gpt.blood` var_weight=0.10!)
         std = pred.var(dim=1, unbiased=False).add(1e-4).sqrt()
         var_pen = F.relu(0.5 - std).pow(2).mean()
-        return mse + 0.25 * var_pen
+        return mse + 0.10 * var_pen
 
     def learned_thresholds(self) -> List[float]:
         for blk in reversed(self.blocks):
@@ -1069,6 +1081,27 @@ def main() -> None:
         wanted = set(args.archs)
         suite = [(n, c) for n, c in suite if n in wanted]
 
+    # Load existing ledger rows so `--resume` NEVER appends duplicate rows for already-finished seeds!
+    existing_by_key: Dict[Tuple[str, str, int], Dict[str, object]] = {}
+    if args.resume and ledger_path.exists():
+        for ln in ledger_path.read_text(encoding="utf-8").splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                row = json.loads(ln)
+                existing_by_key[(str(row["task"]), str(row["arch"]), int(row["seed"]))] = row
+            except Exception:
+                continue
+
+    def persist_ledger_atomic(rows_map: Dict[Tuple[str, str, int], Dict[str, object]]) -> None:
+        tmp = ledger_path.with_suffix(".jsonl.tmp")
+        tmp.write_text(
+            "".join(json.dumps(r) + "\n" for r in rows_map.values()),
+            encoding="utf-8",
+        )
+        os.replace(tmp, ledger_path)
+
     all_records: List[Dict[str, object]] = []
     for task in args.tasks:
         print(f"--- Task: {task} ---")
@@ -1077,22 +1110,26 @@ def main() -> None:
         for arch_name, cfg in suite:
             seed_recs: List[Dict[str, object]] = []
             for seed in args.seeds:
-                rec = train_one_run(
-                    arch_name=arch_name,
-                    cfg=cfg,
-                    task=task,
-                    preset=preset,
-                    seed=seed,
-                    out_dir=args.out_dir,
-                    device=device,
-                    use_bf16=use_bf16,
-                    resume=args.resume,
-                    save_every=args.save_every,
-                )
+                key = (task, arch_name, seed)
+                if args.resume and key in existing_by_key and int(existing_by_key[key].get("steps", 0)) >= preset.steps:
+                    rec = existing_by_key[key]
+                else:
+                    rec = train_one_run(
+                        arch_name=arch_name,
+                        cfg=cfg,
+                        task=task,
+                        preset=preset,
+                        seed=seed,
+                        out_dir=args.out_dir,
+                        device=device,
+                        use_bf16=use_bf16,
+                        resume=args.resume,
+                        save_every=args.save_every,
+                    )
+                    existing_by_key[key] = rec
+                    persist_ledger_atomic(existing_by_key)
                 seed_recs.append(rec)
                 all_records.append(rec)
-                with ledger_path.open("a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(rec) + "\n")
 
             accs = [float(r["eval_acc"]) * 100.0 for r in seed_recs]
             q4s = [float(r["q4_eval_acc"]) * 100.0 for r in seed_recs]

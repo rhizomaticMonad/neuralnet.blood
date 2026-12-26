@@ -39,8 +39,13 @@ sys.path.insert(0, str(REPO_ROOT / "colab"))
 sys.path.insert(0, str(REPO_ROOT / "minds"))
 
 from build_mind_corpus import CATALOG_PATH, audit_mind_dataset  # noqa: E402
+from cartridge import (  # noqa: E402
+    estimate_macbook_ram_budget,
+    verify_reply_citations,
+)
 from council_arrow import (  # noqa: E402
     build_council_system_prompt,
+    compose_adapters_additive,
     compute_adapter_prototypes,
     score_voice_note_affinity,
 )
@@ -60,15 +65,22 @@ from train_mind import (  # noqa: E402
 
 class PlaygroundState:
     def __init__(self, drive_dir: Path, base_model_id: str) -> None:
+        import threading
+
         self.drive_dir = drive_dir
         self.base_model_id = base_model_id
         self.cartridges_dir = drive_dir / "track_b" / "cartridges"
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self.dtype = (
-            torch.bfloat16
-            if (self.device.type == "cuda" and torch.cuda.is_bf16_supported())
-            else torch.float16
-        )
+        self.lock = threading.Lock()
+        # Proper device selection: CUDA A100 -> Apple Silicon MPS -> CPU fp32 (never CPU fp16!)
+        if torch.cuda.is_available():
+            self.device = torch.device("cuda")
+            self.dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            self.device = torch.device("mps")
+            self.dtype = torch.float16
+        else:
+            self.device = torch.device("cpu")
+            self.dtype = torch.float32
 
         self.catalog = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
         self.golden = json.loads(GOLDEN_EVAL_PATH.read_text(encoding="utf-8"))
@@ -79,12 +91,20 @@ class PlaygroundState:
         self.whisper_model: Any = None
 
         self.loaded_experts: List[str] = []
+        self.mounted_adapters: set[str] = set()
         self.manifests: Dict[str, Dict[str, Any]] = {}
         self.mind_dirs: Dict[str, Path] = {}
         self.adapter_dirs: Dict[str, Path] = {}
-        self.prototypes: Dict[str, torch.Tensor] = {}
+        self.prototypes: Dict[str, Any] = {}
         self.galaxy_cache: Optional[Dict[str, Any]] = None
-        self.arena_votes: Dict[str, int] = {"Base + Prompt": 0, "Solo Mind Expert": 0, "Arrow Council": 0}
+        self.arena_votes_path = drive_dir / "arena_votes.json"
+        if self.arena_votes_path.exists():
+            try:
+                self.arena_votes: Dict[str, int] = json.loads(self.arena_votes_path.read_text(encoding="utf-8"))
+            except Exception:
+                self.arena_votes = {"Base + Prompt": 0, "Solo Mind Expert": 0, "Arrow Council": 0}
+        else:
+            self.arena_votes = {"Base + Prompt": 0, "Solo Mind Expert": 0, "Arrow Council": 0}
         self.last_arena_order: List[str] = []
 
     def discover_trained_experts(self) -> List[str]:
@@ -96,11 +116,25 @@ class PlaygroundState:
                 found.append(d.name)
         return found
 
-    def ensure_models_loaded(self) -> str:
-        if self.peft_model is not None:
-            return f"Loaded `{self.base_model_id}` + {len(self.loaded_experts)} expert(s): {', '.join(self.loaded_experts)}"
-
+    def ensure_adapter_mounted(self, mind_id: str) -> None:
+        """Lazy on-demand adapter mounting (prevents OOM when library scales from 4 -> 300 minds!)."""
         from peft import PeftModel
+
+        if mind_id in self.mounted_adapters:
+            return
+        if self.peft_model is None:
+            self.peft_model = PeftModel.from_pretrained(
+                self.base_model, str(self.adapter_dirs[mind_id]), adapter_name=mind_id
+            )
+            self.peft_model.eval()
+        else:
+            self.peft_model.load_adapter(str(self.adapter_dirs[mind_id]), adapter_name=mind_id)
+        self.mounted_adapters.add(mind_id)
+
+    def ensure_models_loaded(self) -> str:
+        if self.base_model is not None:
+            return f"Loaded `{self.base_model_id}` ({self.device.type}) | {len(self.loaded_experts)} expert(s) indexed, {len(self.mounted_adapters)} mounted"
+
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         experts = self.discover_trained_experts()
@@ -108,8 +142,10 @@ class PlaygroundState:
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
         self.base_model = AutoModelForCausalLM.from_pretrained(
-            self.base_model_id, torch_dtype=self.dtype, device_map="auto"
+            self.base_model_id, dtype=self.dtype, device_map="auto" if self.device.type == "cuda" else None
         )
+        if self.device.type != "cuda":
+            self.base_model = self.base_model.to(self.device)
         self.base_model.eval()
 
         for mid in experts:
@@ -120,15 +156,10 @@ class PlaygroundState:
 
         if experts:
             self.prototypes = compute_adapter_prototypes(self.adapter_dirs, use_gks=True)
-            first = experts[0]
-            self.peft_model = PeftModel.from_pretrained(
-                self.base_model, str(self.adapter_dirs[first]), adapter_name=first
-            )
-            for mid in experts[1:]:
-                self.peft_model.load_adapter(str(self.adapter_dirs[mid]), adapter_name=mid)
-            self.peft_model.eval()
             self.loaded_experts = experts
-            return f"Ready! Loaded `{self.base_model_id}` + {len(experts)} LoRA Mind Experts: {', '.join(experts)}"
+            # Mount only the first expert lazily; remaining experts mount strictly on demand!
+            self.ensure_adapter_mounted(experts[0])
+            return f"Ready! Loaded `{self.base_model_id}` ({self.device.type}) + indexed {len(experts)} Mind Experts (on-demand mounting active)"
 
         return f"Loaded `{self.base_model_id}` (no trained LoRA adapters found yet in `{self.cartridges_dir}` — Base + SQLite RAG still works!)"
 
@@ -217,14 +248,16 @@ class PlaygroundState:
         return plain_text, xray_html
 
     @torch.no_grad()
-    def embed_texts_for_galaxy(self, texts: List[str]) -> torch.Tensor:
+    def embed_texts_for_galaxy(self, texts: List[str], batch_size: int = 16) -> torch.Tensor:
         vecs = []
-        for t in texts:
-            inp = self.tokenizer(t[:500], return_tensors="pt", truncation=True, max_length=160).to(self.device)
+        for i in range(0, len(texts), batch_size):
+            batch = [t[:500] for t in texts[i : i + batch_size]]
+            inp = self.tokenizer(batch, return_tensors="pt", padding=True, truncation=True, max_length=160).to(self.device)
             out = self.base_model(**inp, output_hidden_states=True, use_cache=False)
-            h = out.hidden_states[-1][0].float().mean(dim=0).cpu()
-            vecs.append(F.normalize(h, p=2, dim=0))
-        return torch.stack(vecs, dim=0)
+            mask = inp["attention_mask"].unsqueeze(-1).float()
+            h = (out.hidden_states[-1].float() * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1.0)
+            vecs.append(F.normalize(h.cpu(), p=2, dim=-1))
+        return torch.cat(vecs, dim=0)
 
 
 # =============================================================================
@@ -322,82 +355,101 @@ def build_gradio_app(state: PlaygroundState):
         return status_md, fig, micro_md
 
     # ---- Tab 4: Glass-Box Brain Scan & Live Mind Mixing Board ----
-    def run_brain_scan(voice_text: str, audio_file: Optional[str], mode: str, s0: float, s1: float, s2: float, s3: float, temp: float):
+    def run_brain_scan(voice_text: str, audio_file: Optional[str], mode: str, s0: float, s1: float, s2: float, s3: float, wet_scale: float, temp: float):
         if audio_file and not voice_text.strip():
             voice_text = state.transcribe_audio(audio_file)
         if not voice_text.strip():
-            return "Speak or type a voice note first!", None, "", ""
+            return "Speak or type a voice note first!", None, "", "", ""
 
-        state.ensure_models_loaded()
-        experts = state.loaded_experts
-        if not experts:
-            txt, xray = state.generate_with_token_xray(
-                state.base_model, "You are a thoughtful philosopher.", voice_text, temperature=temp
-            )
-            return txt, None, xray, "_Train at least 1 Mind Expert in Launchpad Cell 4 to activate the Mixing Board!_"
-
-        # Compute weights: Auto Arrow SVD+GenKnowSub OR Manual Sliders
-        if mode == "Auto-Route (Arrow SVD + GenKnowSub)":
-            ranked = score_voice_note_affinity(state.base_model, state.tokenizer, voice_text, state.prototypes, state.device)
-        else:
-            slider_vals = [s0, s1, s2, s3][: len(experts)]
-            tot = sum(slider_vals) or 1.0
-            ranked = sorted([(m, v / tot) for m, v in zip(experts, slider_vals)], key=lambda kv: kv[1], reverse=True)
-
-        # Resonance bar chart
-        fig = go.Figure(
-            data=[
-                go.Bar(
-                    x=[w * 100.0 for _, w in ranked],
-                    y=[state.manifests[m]["display_name"] for m, _ in ranked],
-                    orientation="h",
-                    marker_color=["#38bdf8", "#a855f7", "#10b981", "#f59e0b"][: len(ranked)],
-                    text=[f"{w*100:.0f}%" for _, w in ranked],
-                    textposition="auto",
+        with state.lock:
+            state.ensure_models_loaded()
+            experts = state.loaded_experts
+            if not experts:
+                txt, xray = state.generate_with_token_xray(
+                    state.base_model, "You are a thoughtful philosopher.", voice_text, temperature=temp
                 )
-            ]
+                return txt, None, xray, "_Train at least 1 Mind Expert in Launchpad Cell 3 to activate the Mixing Board!_", "🟢 **DARK COCKPIT NOMINAL** (Base model only)"
+
+            # Compute weights: Auto Sign-Invariant Subspace + Semantic Centroid OR Manual Sliders
+            if mode.startswith("Auto-Route"):
+                ranked = score_voice_note_affinity(
+                    state.base_model, state.tokenizer, voice_text, state.prototypes, state.device,
+                    mind_dirs=state.mind_dirs, manifests=state.manifests,
+                )
+            else:
+                slider_vals = [s0, s1, s2, s3][: len(experts)]
+                tot = sum(slider_vals) or 1.0
+                ranked = sorted([(m, v / tot) for m, v in zip(experts, slider_vals)], key=lambda kv: kv[1], reverse=True)
+
+            palette = ["#38bdf8", "#a855f7", "#10b981", "#f59e0b", "#f43f5e", "#eab308"]
+            fig = go.Figure(
+                data=[
+                    go.Bar(
+                        x=[w * 100.0 for _, w in ranked],
+                        y=[state.manifests[m]["display_name"] for m, _ in ranked],
+                        orientation="h",
+                        marker_color=[palette[i % len(palette)] for i in range(len(ranked))],
+                        text=[f"{w*100:.0f}%" for _, w in ranked],
+                        textposition="auto",
+                    )
+                ]
+            )
+            fig.update_layout(
+                title="Live Mind Mixing Board (Resonance %)",
+                xaxis=dict(range=[0, 105], title="Weight (%)"),
+                template="plotly_dark",
+                height=max(220, 48 * len(ranked)),
+                margin=dict(l=160, r=20, t=40, b=35),
+            )
+
+            top_k = min(2, len(ranked))
+            active_names = [m for m, w in ranked[:top_k] if w > 0.01]
+            active_w = [w for _, w in ranked[:top_k] if w > 0.01]
+            if not active_names:
+                active_names, active_w = [ranked[0][0]], [1.0]
+            w_sum = sum(active_w) or 1.0
+            norm_w = [w / w_sum for w in active_w]
+
+            for m in active_names:
+                state.ensure_adapter_mounted(m)
+
+            cites_by_mind = {
+                m: retrieve_verbatim_passages(state.mind_dirs[m] / "memory.sqlite", voice_text, limit=2, allow_fiction=False)
+                for m in active_names
+            }
+            sys_p = build_council_system_prompt(ranked, state.manifests, cites_by_mind, len(active_names))
+
+            combo = "live_playground_mix"
+            if wet_scale <= 0.01:
+                with state.peft_model.disable_adapter():
+                    plain, xray_html = state.generate_with_token_xray(state.peft_model, sys_p, voice_text, temperature=temp)
+            else:
+                active_name = compose_adapters_additive(state.peft_model, active_names, norm_w, combo, wet_scale=wet_scale)
+                plain, xray_html = state.generate_with_token_xray(state.peft_model, sys_p, voice_text, temperature=temp)
+                if active_name == combo and combo in getattr(state.peft_model, "peft_config", {}):
+                    state.peft_model.delete_adapter(combo)
+
+        # Dark Cockpit Invariant Check + Witness vs Scholion Audit
+        flat_cites = [c for lst in cites_by_mind.values() for c in lst]
+        audit = verify_reply_citations(plain, flat_cites)
+        lamps = list(audit["annunciators"])
+        if ranked and ranked[0][1] < 0.32 and len(ranked) >= 3:
+            lamps.append("AMBER: LOW_ROUTING_SEPARATION (prompt spans multiple traditions equally)")
+        cockpit_md = (
+            "### 🟡 Dark Cockpit Annunciators\n" + "\n".join(f"- `{l}`" for l in lamps)
+            if lamps
+            else "### 🟢 Dark Cockpit Nominal — All Quotes & Routing Invariants Verified"
         )
-        fig.update_layout(
-            title="Live Mind Mixing Board (Resonance %)",
-            xaxis=dict(range=[0, 105], title="Weight (%)"),
-            template="plotly_dark",
-            height=240,
-            margin=dict(l=160, r=20, t=40, b=35),
-        )
 
-        top_k = min(2, len(ranked))
-        active_names = [m for m, w in ranked[:top_k] if w > 0.01]
-        active_w = [w for _, w in ranked[:top_k] if w > 0.01]
-        if not active_names:
-            active_names, active_w = [ranked[0][0]], [1.0]
-        w_sum = sum(active_w) or 1.0
-        norm_w = [w / w_sum for w in active_w]
-
-        cites_by_mind = {
-            m: retrieve_verbatim_passages(state.mind_dirs[m] / "memory.sqlite", voice_text, limit=2)
-            for m in active_names
-        }
-        sys_p = build_council_system_prompt(ranked, state.manifests, cites_by_mind, len(active_names))
-
-        combo = "live_playground_mix"
-        if combo in getattr(state.peft_model, "peft_config", {}):
-            state.peft_model.delete_adapter(combo)
-        state.peft_model.add_weighted_adapter(
-            adapters=active_names, weights=norm_w, adapter_name=combo, combination_type="linear"
-        )
-        state.peft_model.set_adapter(combo)
-        plain, xray_html = state.generate_with_token_xray(state.peft_model, sys_p, voice_text, temperature=temp)
-        state.peft_model.delete_adapter(combo)
-
-        # Build Verbatim Source Drawer
+        # Build Verbatim Source Drawer with canonical URNs
         cards = []
         for m in active_names:
             for c in cites_by_mind.get(m, []):
                 cards.append(
-                    f"**{state.manifests[m]['display_name']}** — _{c['work']}_ (`{c['section']}`, ¶{c['para']})\n> {c['text']}"
+                    f"**{state.manifests[m]['display_name']}** — _{c['work']}_ (`{c['section']}`, ¶{c['para']}) · `{c.get('urn', '')}`\n> {c['text']}"
                 )
-        sources_md = "\n\n---\n\n".join(cards) if cards else "_No verbatim passages matched._"
-        return plain, fig, xray_html, sources_md
+        sources_md = "\n\n---\n\n".join(cards) if cards else "_No non-fiction witness cleared the relevance floor for this prompt._"
+        return plain, fig, xray_html, sources_md, cockpit_md
 
     # ---- Tab 3: Blind Side-by-Side Arena ----
     def run_blind_arena(prompt_choice: str, custom_text: str, solo_mind: str, hide_labels: bool):
@@ -406,43 +458,45 @@ def build_gradio_app(state: PlaygroundState):
             pid = prompt_choice.split(" — ")[0]
             vn = next(p["voice_note"] for p in state.golden["prompts"] if p["id"] == pid)
 
-        state.ensure_models_loaded()
-        experts = state.loaded_experts
-        if not experts:
-            return "Train experts in Cell 4 first!", "", "", "No experts loaded."
-        if solo_mind not in experts:
-            solo_mind = experts[0]
+        with state.lock:
+            state.ensure_models_loaded()
+            experts = state.loaded_experts
+            if not experts:
+                return "Train experts in Cell 3 first!", "", "", "No experts loaded."
+            if solo_mind not in experts:
+                solo_mind = experts[0]
+            state.ensure_adapter_mounted(solo_mind)
 
-        cites_solo = retrieve_verbatim_passages(state.mind_dirs[solo_mind] / "memory.sqlite", vn, limit=2)
+            cites_solo = retrieve_verbatim_passages(state.mind_dirs[solo_mind] / "memory.sqlite", vn, limit=2, allow_fiction=False)
 
-        # 1. Base + Prompt (disable LoRA!)
-        with state.peft_model.disable_adapter():
-            ans_base, _ = state.generate_with_token_xray(
-                state.peft_model, build_author_system_prompt(state.manifests[solo_mind], None), vn
+            with state.peft_model.disable_adapter():
+                ans_base, _ = state.generate_with_token_xray(
+                    state.peft_model, build_author_system_prompt(state.manifests[solo_mind], None), vn
+                )
+
+            state.peft_model.set_adapter(solo_mind)
+            ans_solo, _ = state.generate_with_token_xray(
+                state.peft_model, build_author_system_prompt(state.manifests[solo_mind], cites_solo), vn
             )
 
-        # 2. Solo Mind Expert + SQLite RAG
-        state.peft_model.set_adapter(solo_mind)
-        ans_solo, _ = state.generate_with_token_xray(
-            state.peft_model, build_author_system_prompt(state.manifests[solo_mind], cites_solo), vn
-        )
-
-        # 3. Arrow Council + Multi-Mind SQLite RAG
-        ranked = score_voice_note_affinity(state.base_model, state.tokenizer, vn, state.prototypes, state.device)
-        top_k = min(2, len(ranked))
-        t_names = [m for m, _ in ranked[:top_k]]
-        t_w = [w for _, w in ranked[:top_k]]
-        ws = sum(t_w) or 1.0
-        cites_c = {m: retrieve_verbatim_passages(state.mind_dirs[m] / "memory.sqlite", vn, limit=2) for m in t_names}
-        combo = "arena_council_mix"
-        if combo in getattr(state.peft_model, "peft_config", {}):
-            state.peft_model.delete_adapter(combo)
-        state.peft_model.add_weighted_adapter(adapters=t_names, weights=[w / ws for w in t_w], adapter_name=combo, combination_type="linear")
-        state.peft_model.set_adapter(combo)
-        ans_council, _ = state.generate_with_token_xray(
-            state.peft_model, build_council_system_prompt(ranked, state.manifests, cites_c, top_k), vn
-        )
-        state.peft_model.delete_adapter(combo)
+            ranked = score_voice_note_affinity(
+                state.base_model, state.tokenizer, vn, state.prototypes, state.device,
+                mind_dirs=state.mind_dirs, manifests=state.manifests,
+            )
+            top_k = min(2, len(ranked))
+            t_names = [m for m, _ in ranked[:top_k]]
+            t_w = [w for _, w in ranked[:top_k]]
+            ws = sum(t_w) or 1.0
+            for m in t_names:
+                state.ensure_adapter_mounted(m)
+            cites_c = {m: retrieve_verbatim_passages(state.mind_dirs[m] / "memory.sqlite", vn, limit=2, allow_fiction=False) for m in t_names}
+            combo = "arena_council_mix"
+            active_name = compose_adapters_additive(state.peft_model, t_names, [w / ws for w in t_w], combo, wet_scale=1.0)
+            ans_council, _ = state.generate_with_token_xray(
+                state.peft_model, build_council_system_prompt(ranked, state.manifests, cites_c, top_k), vn
+            )
+            if active_name == combo and combo in getattr(state.peft_model, "peft_config", {}):
+                state.peft_model.delete_adapter(combo)
 
         entries = [
             ("Base + Prompt", ans_base),
@@ -465,9 +519,14 @@ def build_gradio_app(state: PlaygroundState):
             return "Run an arena comparison first!"
         winner = state.last_arena_order[slot_idx]
         state.arena_votes[winner] = state.arena_votes.get(winner, 0) + 1
+        try:
+            state.arena_votes_path.parent.mkdir(parents=True, exist_ok=True)
+            state.arena_votes_path.write_text(json.dumps(state.arena_votes, indent=2) + "\n", encoding="utf-8")
+        except Exception:
+            pass
         reveal = " | ".join(f"**{lbl} = {name}**" for lbl, name in zip(["A", "B", "C"], state.last_arena_order))
         tally = " · ".join(f"{k}: `{v}`" for k, v in state.arena_votes.items())
-        return f"Voted for **{winner}**! Reveal: {reveal}\n\nScoreboard: {tally}"
+        return f"Voted for **{winner}**! Reveal: {reveal}\n\nScoreboard (persisted): {tally}"
 
     # ---- Tab 5: 2D Thought Galaxy ----
     def plot_thought_galaxy(voice_note: str):
@@ -558,20 +617,20 @@ def build_gradio_app(state: PlaygroundState):
         )
         return fig, nearest_md
 
-    # ---- Tab 6: Vault & 16 GB MacBook Check ----
+    # ---- Tab 6: Vault & Honest 16 GB Apple Silicon MacBook Governor ----
     def inspect_vault():
         experts = state.discover_trained_experts()
         if not experts:
             return "_No trained adapters found yet in Google Drive._"
         rows = [
-            "| Mind Expert | Adapter Size | Val PPL (Before → After) | Base + Adapter RAM (16 GB MacBook Q4) |",
+            "| Mind Expert | Adapter Size | Val PPL (Before → After) | `.mind` Cartridge |",
             "|---|---:|---:|---:|",
         ]
-        total_mb = 0.0
+        sizes_mb: List[float] = []
         for mid in experts:
             st_file = state.cartridges_dir / mid / "adapter" / "adapter_model.safetensors"
             mb = st_file.stat().st_size / (1024 * 1024)
-            total_mb += mb
+            sizes_mb.append(mb)
             lin_p = state.cartridges_dir / mid / "lineage.json"
             ppl_str = "-"
             if lin_p.exists():
@@ -579,12 +638,15 @@ def build_gradio_app(state: PlaygroundState):
                 tr = lin.get("training", {})
                 if "stage1_val_ppl_before" in tr:
                     ppl_str = f"`{tr['stage1_val_ppl_before']} → {tr['stage1_val_ppl_after']}`"
-            rows.append(f"| **`{mid}`** | `{mb:.1f} MB` | {ppl_str} | ~4.3 GB base + `{mb:.1f} MB` |")
+            has_mind = "✅" if (state.cartridges_dir / mid / f"{mid}.mind").exists() else "—"
+            rows.append(f"| **`{mid}`** | `{mb:.1f} MB` | {ppl_str} | {has_mind} |")
+
+        budget = estimate_macbook_ram_budget(sizes_mb, top_k_mounted=2)
         summary = (
-            f"### Local 16 GB Apple Silicon MacBook Readiness\n"
-            f"- **Shared 4-bit Base (`Qwen2.5-7B-Instruct` MLX Q4):** `~4.3 GB`\n"
-            f"- **All {len(experts)} Loaded Mind Experts Combined:** `{total_mb:.1f} MB` (`{total_mb/1024:.2f} GB`)\n"
-            f"- **Total RAM Needed on Your 16 GB MacBook:** **`~{4.3 + total_mb/1024:.2f} GB`** (leaves **`~{16.0 - 4.3 - total_mb/1024:.1f} GB`** free for Whisper voice notes, `aimodel.blood`, and macOS!)\n\n"
+            f"### Honest 16 GB Apple Silicon MacBook RAM Governor (`~10.5 GB` macOS Usable Ceiling)\n"
+            f"- **Cockpit Status:** `{budget['cockpit_state']}`\n"
+            f"- **On-Demand Top-2 Mounting (Active):** **`{budget['ondemand_topk_gb']} GB`** (`{budget['ondemand_headroom_gb']} GB` headroom left before macOS swap!)\n"
+            f"- **Legacy Preload-All ({budget['expert_count']} experts):** `{budget['preload_all_gb']} GB` ({'safe' if budget['preload_all_safe'] else 'OVER 10.5 GB CEILING — on-demand mounting required!'})\n\n"
             + "\n".join(rows)
         )
         return summary
@@ -640,7 +702,8 @@ def build_gradio_app(state: PlaygroundState):
                     scan_text = gr.Textbox(lines=3, label="Type a thought / voice note", placeholder="I keep having a dream about discovering locked rooms in my own house...")
                     scan_audio = gr.Audio(sources=["microphone", "upload"], type="filepath", label="Or Record / Upload a Voice Note")
                 with gr.Row():
-                    scan_mode = gr.Radio(["Auto-Route (Arrow SVD + GenKnowSub)", "Manual Mixing Board Sliders"], value="Auto-Route (Arrow SVD + GenKnowSub)", label="Routing Mode")
+                    scan_mode = gr.Radio(["Auto-Route (Subspace + Semantic Centroid)", "Manual Mixing Board Sliders"], value="Auto-Route (Subspace + Semantic Centroid)", label="Routing Mode")
+                    scan_wet = gr.Slider(0.0, 1.5, value=1.0, step=0.05, label="CLAP Dry/Wet Modulation (0 = Pure Base, 1 = Full Mind)")
                     scan_temp = gr.Slider(0.1, 1.3, value=0.75, step=0.05, label="Temperature")
                 e_names = (discovered_experts + ["expert_1", "expert_2", "expert_3", "expert_4"])[:4]
                 with gr.Row():
@@ -649,16 +712,17 @@ def build_gradio_app(state: PlaygroundState):
                     sl2 = gr.Slider(0, 100, value=0, label=f"Slider 3: {e_names[2]}")
                     sl3 = gr.Slider(0, 100, value=0, label=f"Slider 4: {e_names[3]}")
                 btn_scan = gr.Button("Converse & Run Brain X-Ray", variant="primary")
+                scan_cockpit = gr.Markdown()
                 scan_plot = gr.Plot()
                 scan_xray = gr.HTML(label="Token Confidence X-Ray")
                 with gr.Accordion("Plain Text Reply", open=False):
                     scan_plain = gr.Textbox(lines=5)
-                with gr.Accordion("Verbatim Source Drawer (memory.sqlite)", open=True):
+                with gr.Accordion("Verbatim Witness Drawer (memory.sqlite)", open=True):
                     scan_sources = gr.Markdown()
                 btn_scan.click(
                     run_brain_scan,
-                    inputs=[scan_text, scan_audio, scan_mode, sl0, sl1, sl2, sl3, scan_temp],
-                    outputs=[scan_plain, scan_plot, scan_xray, scan_sources],
+                    inputs=[scan_text, scan_audio, scan_mode, sl0, sl1, sl2, sl3, scan_wet, scan_temp],
+                    outputs=[scan_plain, scan_plot, scan_xray, scan_sources, scan_cockpit],
                 )
 
             with gr.Tab("5. 2D Thought Galaxy"):
@@ -677,8 +741,11 @@ def build_gradio_app(state: PlaygroundState):
 
 
 def main() -> None:
+    default_drive = Path("/content/drive/MyDrive/neuralnet_blood_runs")
+    if not default_drive.exists():
+        default_drive = REPO_ROOT / "local_runs"
     parser = argparse.ArgumentParser(description="Launch the 6-Tab Glass-Box Mind Playground")
-    parser.add_argument("--drive-dir", type=Path, default=Path("/content/drive/MyDrive/neuralnet_blood_runs"))
+    parser.add_argument("--drive-dir", type=Path, default=default_drive)
     parser.add_argument("--base-model", type=str, default="Qwen/Qwen2.5-7B-Instruct")
     parser.add_argument("--share", action="store_true", help="Create a temporary public Gradio share link")
     parser.add_argument("--port", type=int, default=7860)

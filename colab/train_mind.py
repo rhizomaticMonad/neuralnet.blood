@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import math
 import os
@@ -48,7 +49,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 try:
-    from safetensors.torch import save_file as save_safetensors
+    from safetensors.torch import load_file as load_safetensors, save_file as save_safetensors
 
     HAS_SAFETENSORS = True
 except ImportError:
@@ -60,14 +61,47 @@ MINDS_SCRIPT = REPO_ROOT / "minds" / "build_mind_corpus.py"
 MINDS_DATA_DIR = REPO_ROOT / "minds" / "data"
 GOLDEN_EVAL_PATH = REPO_ROOT / "eval" / "golden_prompts.json"
 
-# Reuse our exact 2026 FrontierModel + tqdm/status helpers from colab/scale_a100.py!
+# Reuse our exact 2026 FrontierModel + tqdm/status helpers + `.mind` cartridge primitives!
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(REPO_ROOT / "minds"))
+from cartridge import (  # noqa: E402
+    assert_public_export_allowed,
+    infer_work_genre,
+    pack_mind_cartridge,
+    retrieve_witnesses,
+    verify_reply_citations,
+)
 from scale_a100 import FrontierModel, ModelConfig, tqdm, write_status_heartbeat, wsd_lr  # noqa: E402
 
 
 # =============================================================================
-# 1. Shared Utilities: Auto-Build Corpus, Lineage, & Verbatim SQLite Retrieval
+# 1. Shared Utilities: Auto-Build Corpus, Adaptive Rank, Lineage & Retrieval
 # =============================================================================
+
+
+def select_adaptive_lora_rank(total_words: int, requested_r: int = 0) -> int:
+    """
+    Scale LoRA rank to corpus size (fixes 316 MB/adapter RAM bloat & 5.5-epoch overfitting
+    on compact thinkers like Marcus Aurelius!):
+      - < 100K words  -> r=16 (~79 MB bf16)
+      - 100K..250K    -> r=24 (~118 MB bf16)
+      - > 250K words  -> r=32 (~158 MB bf16)
+    Pass explicit `--lora-r N` (> 0) to override.
+    """
+    if requested_r and requested_r > 0:
+        return int(requested_r)
+    if total_words < 100_000:
+        return 16
+    if total_words < 250_000:
+        return 24
+    return 32
+
+
+def cap_steps_for_corpus(requested_steps: int, n_items: int, grad_accum: int, max_epochs: float) -> int:
+    if requested_steps <= 0 or n_items <= 0:
+        return requested_steps
+    max_steps = max(20, int(math.ceil((n_items * max_epochs) / max(1, grad_accum))))
+    return min(requested_steps, max_steps)
 
 
 def get_git_commit() -> str:
@@ -93,51 +127,14 @@ def ensure_mind_data(mind_id: str) -> Tuple[Path, Dict[str, Any]]:
     return mind_dir, manifest
 
 
-def retrieve_verbatim_passages(db_path: Path, query_text: str, limit: int = 3) -> List[Dict[str, str]]:
-    if not db_path.exists():
-        return []
-    stop = {
-        "the", "and", "that", "this", "with", "from", "your", "have", "what", "when",
-        "they", "them", "about", "just", "into", "like", "been", "some", "more", "very",
-        "really", "feel", "feels", "today", "people", "think", "know", "make", "would",
-    }
-    words = [re.sub(r"[^A-Za-z0-9']+", "", w).lower() for w in query_text.split()]
-    keywords = [w for w in words if len(w) >= 4 and w not in stop]
-    if not keywords:
-        keywords = [w for w in words if len(w) >= 3]
-    if not keywords:
-        return []
-    # Deduplicate keeping order, cap to 12 query terms
-    seen = set()
-    uniq = []
-    for k in keywords:
-        if k not in seen:
-            seen.add(k)
-            uniq.append(k)
-        if len(uniq) >= 12:
-            break
-    fts_expr = " OR ".join(f'"{k}"' for k in uniq)
-
-    conn = sqlite3.connect(str(db_path))
-    try:
-        rows = conn.execute(
-            """
-            SELECT p.work_title, p.section, p.para_idx, p.text
-            FROM passages_fts
-            JOIN passages p ON p.id = passages_fts.rowid
-            WHERE passages_fts MATCH ?
-            ORDER BY bm25(passages_fts) ASC
-            LIMIT ?
-            """,
-            (fts_expr, limit),
-        ).fetchall()
-    finally:
-        conn.close()
-
-    return [
-        {"work": r[0], "section": r[1], "para": str(r[2]), "text": r[3][:600]}
-        for r in rows
-    ]
+def retrieve_verbatim_passages(
+    db_path: Path,
+    query_text: str,
+    limit: int = 3,
+    allow_fiction: bool = False,
+) -> List[Dict[str, Any]]:
+    """Genre-aware, relevance-gated witness lookup (excludes novel character bleed by default)."""
+    return retrieve_witnesses(db_path, query_text, limit=limit, allow_fiction=allow_fiction)
 
 
 def write_lineage(out_dir: Path, payload: Dict[str, Any]) -> None:
@@ -244,7 +241,13 @@ def run_micro_mode(
     seed: int,
     device: torch.device,
     use_bf16: bool,
+    resume: bool = True,
 ) -> None:
+    out_dir = out_root / "micro_minds" / f"{mind_id}_{arch}"
+    if resume and (out_dir / "lineage.json").exists() and (out_dir / "model.safetensors").exists():
+        print(f"  [resume] Micro-Mind `{mind_id}_{arch}` already complete at {out_dir}; skipping.")
+        return
+
     print(f"\n=== [Mode A: Pure From-Scratch Micro-Mind] `{mind_id}` ({arch}) ===")
     torch.manual_seed(seed)
     if torch.cuda.is_available():
@@ -289,10 +292,20 @@ def run_micro_mode(
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.05)
     print(f"  Model: {n_params:,} params | ctx={ctx_len} | batch={batch_size} | steps={steps} | bf16={use_bf16}")
 
-    out_dir = out_root / "micro_minds" / f"{mind_id}_{arch}"
     out_dir.mkdir(parents=True, exist_ok=True)
     if hasattr(tok, "save"):
         tok.save(out_dir / "tokenizer.json")
+
+    start_step = 0
+    best_val = float("inf")
+    state_ckpt = out_dir / "train_state.pt"
+    if resume and state_ckpt.exists():
+        st_obj = torch.load(state_ckpt, map_location=device, weights_only=False)
+        model.load_state_dict(st_obj["model"])
+        opt.load_state_dict(st_obj["opt"])
+        start_step = int(st_obj.get("step", 0))
+        best_val = float(st_obj.get("best_val", float("inf")))
+        print(f"  [resume] Restored Mode-A checkpoint at step {start_step}/{steps} (best_val={best_val:.4f})")
 
     def sample_slice(buf: torch.Tensor, rng: torch.Generator) -> Tuple[torch.Tensor, torch.Tensor]:
         max_start = max(1, len(buf) - ctx_len - 2)
@@ -315,12 +328,11 @@ def run_micro_mode(
         model.train()
         return sum(losses) / max(1, len(losses))
 
-    train_rng = torch.Generator().manual_seed(seed)
+    train_rng = torch.Generator().manual_seed(seed + start_step * 7919)
     t0 = time.perf_counter()
-    best_val = float("inf")
     last_train_loss = 0.0
 
-    pbar = tqdm(range(1, steps + 1), desc=f"Micro {mind_id} ({arch})", dynamic_ncols=True)
+    pbar = tqdm(range(start_step + 1, steps + 1), desc=f"Micro {mind_id} ({arch})", dynamic_ncols=True)
     for step in pbar:
         lr_now = wsd_lr(step, steps, lr)
         for pg in opt.param_groups:
@@ -371,17 +383,29 @@ def run_micro_mode(
                         str(tmp),
                     )
                     os.replace(tmp, out_dir / "model.safetensors")
+            tmp_st = out_dir / "train_state.pt.tmp"
+            torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "step": step, "best_val": best_val}, tmp_st)
+            os.replace(tmp_st, state_ckpt)
 
-    # Generate pure distilled author samples!
+    # CRITICAL FIX: Reload best-validation checkpoint before generating samples (never overfit step-1200 weights!)
+    best_ckpt = out_dir / "model.safetensors"
+    if HAS_SAFETENSORS and best_ckpt.exists():
+        model.load_state_dict(load_safetensors(str(best_ckpt), device=str(device)))
+
+    # Generate pure distilled author samples from the BEST validation checkpoint!
     sample_prompts = ["The soul ", "To know ", "In the darkness "]
     samples_md = [f"# Pure From-Scratch Micro-Mind Samples: {manifest['display_name']} (`{arch}`)\n"]
-    samples_md.append(f"- Params: `{n_params:,}` | Best val CE: `{best_val:.4f}` | Best val PPL: `{math.exp(min(20.0, best_val)):.2f}`\n")
+    samples_md.append(f"- Params: `{n_params:,}` | Best val CE: `{best_val:.4f}` | Best val PPL: `{math.exp(min(20.0, best_val)):.2f}` (reloaded best checkpoint)\n")
     for pr in sample_prompts:
         gen = generate_micro_sample(model, tok, pr, max_new_tokens=180, ctx_len=ctx_len, device=device, use_bf16=use_bf16)
         samples_md.append(f"## Prompt: `{pr}`\n\n{gen}\n")
         print(f"\n  [Sample `{pr}`]\n  {gen[:320]}...\n")
 
-    (out_dir / "samples.md").write_text("\n".join(samples_md), encoding="utf-8")
+    tmp_samp = out_dir / "samples.md.tmp"
+    tmp_samp.write_text("\n".join(samples_md), encoding="utf-8")
+    os.replace(tmp_samp, out_dir / "samples.md")
+    if state_ckpt.exists():
+        state_ckpt.unlink()
     write_lineage(
         out_dir,
         {
@@ -416,6 +440,11 @@ CLICHE_BAN_RE = re.compile(
     re.I,
 )
 
+# Catches self-addressing ("remember, Du Bois,") or fictional vocative bleed ("O Zora,", "know this, Mary Taylor:")
+VOCATIVE_BLEED_RE = re.compile(
+    r"(?:\b(?:remember|know this|listen|dear|oh|o),\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?[,:\!]|\bthis passage\b|\bin this excerpt\b)",
+)
+
 GENERAL_ANCHOR_PAIRS: List[Tuple[str, str]] = [
     (
         "Can you summarize the difference between correlation and causation in plain English?",
@@ -433,7 +462,76 @@ GENERAL_ANCHOR_PAIRS: List[Tuple[str, str]] = [
         "What makes a good question better than a quick answer?",
         "A quick answer closes inquiry at the level of your current framing, whereas a sharp question exposes the hidden assumption that made the problem feel stuck in the first place.",
     ),
+    (
+        "How do I tell the difference between healthy caution and fear dressed up as prudence?",
+        "Caution asks what concrete risk you can test or bound before acting; fear invents moving goalposts so no amount of evidence is ever enough to begin.",
+    ),
+    (
+        "Why is it so hard to give honest feedback to someone you care about?",
+        "Because candor risks short-term friction in exchange for long-term respect, and most of us mistake immediate comfort for kindness.",
+    ),
+    (
+        "When I'm overwhelmed by conflicting advice, how do I find my own judgment again?",
+        "Step away from new inputs for an hour, write down what you actually observed firsthand without quoting anyone else, and choose the smallest reversible experiment that tests your own hypothesis.",
+    ),
+    (
+        "What does it mean to listen to someone without immediately trying to fix their problem?",
+        "It means holding space until they feel accurately understood—often the person already holds the answer once their thoughts are heard cleanly without interruption.",
+    ),
+    (
+        "How can two reasonable people look at the same facts and draw opposite conclusions?",
+        "They rarely disagree on the raw observation alone; they weight different costs, time horizons, and unspoken values when turning facts into priorities.",
+    ),
+    (
+        "Why do habits stick better when tied to a small daily cue than to a big burst of motivation?",
+        "Motivation fluctuates with sleep and mood, whereas a tiny anchor tied to an existing routine removes the need to renegotiate the decision every morning.",
+    ),
+    (
+        "Is silence in a conversation awkward, or is it useful?",
+        "A brief silence gives both minds room to move past rehearsed answers; rushing to fill every pause trades real thought for reflexive chatter.",
+    ),
+    (
+        "How do you recover focus after a morning full of interruptions?",
+        "Close every open tab that represents someone else's agenda, pick one concrete deliverable you can finish in forty minutes, and finish it before checking messages again.",
+    ),
+    (
+        "Why do people cling to a sunk cost even when they know the path isn't working?",
+        "Walking away forces us to admit the past effort cannot be redeemed, so the ego keeps paying new costs just to postpone that admission.",
+    ),
+    (
+        "What is the simplest way to check whether I truly understand an idea?",
+        "Explain it aloud in plain words to someone outside your field without borrowing technical jargon; wherever you hesitate or hand-wave is the exact boundary of your understanding.",
+    ),
+    (
+        "How do I stay patient on a project that takes years to bear fruit?",
+        "Measure weekly craft you control rather than distant outcomes you don't; durable work compounds quietly long before it becomes visible.",
+    ),
+    (
+        "When is it wiser to compromise, and when should you hold firm?",
+        "Compromise freely on style, sequence, and preferences; hold firm only where conceding would quietly violate the core integrity of the work or relationship.",
+    ),
 ]
+
+
+def has_character_bleed(user_txt: str, mind_txt: str, author_display_name: str, passage_work: str) -> bool:
+    """
+    Deterministic anti-contamination filter catching fictional character vocatives
+    ("Remember, Crummell,", "know this, Mary Taylor:"), meta-passage leakage
+    ("This passage really hit home"), and author self-addressing ("remember, Du Bois,").
+    """
+    if CLICHE_BAN_RE.search(mind_txt) or VOCATIVE_BLEED_RE.search(user_txt) or VOCATIVE_BLEED_RE.search(mind_txt):
+        return True
+    # Catch addressing the user by the author's own surname (e.g. "remember, Du Bois,")
+    surname_tokens = [w for w in re.findall(r"[A-Z][a-z]{2,}", author_display_name) if w not in ("Early", "Public", "Domain", "Works")]
+    for tok in surname_tokens:
+        if re.search(rf",\s*{re.escape(tok)}[,:\!\.]", mind_txt):
+            return True
+    # Reject explicit novel-character references when dialogue leaked plot characters
+    if infer_work_genre(passage_work) == "fiction":
+        # Any capitalized proper-name possessive or vocative in a fiction-sourced SFT turn is high-risk bleed
+        if re.search(r"\b(?:Zora|Alwyn|Elspeth|Bles|Iola|Gresham|Caroline|Wynn|Vanderpool|Marie|Latimer)\b", user_txt + " " + mind_txt):
+            return True
+    return False
 
 
 @torch.no_grad()
@@ -449,28 +547,38 @@ def synthesize_grounded_socratic_sft(
 ) -> List[Dict[str, str]]:
     """
     Zero-API-cost Active Reading + Grounded Socratic Dialogue generator (ADR-04).
-    Uses the base model ALREADY loaded on the A100 to read real primary passages from
-    `passages.jsonl` and generate authentic voice-note <-> thinker Q&A pairs grounded
-    strictly in each passage, rejecting any sample with corporate chatbot clichés.
+    - Samples STRICTLY from non-fiction essays/letters/philosophy first (fiction only if no non-fiction exists).
+    - Explicitly forbids adopting fictional character names or referencing "this passage".
+    - Applies deterministic `has_character_bleed` rejection + atomic `.tmp` write!
     """
     if cache_path.exists():
         cached = [json.loads(ln) for ln in cache_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        if len(cached) >= max(8, n_examples // 2):
-            print(f"  [Stage-2 SFT] Reusing {len(cached)} cached Socratic dialogues from {cache_path.name}")
-            return cached
+        clean_cached = [
+            ex for ex in cached
+            if not has_character_bleed(ex.get("user", ""), ex.get("assistant", ""), manifest["display_name"], ex.get("work", ""))
+        ]
+        if len(clean_cached) >= max(8, n_examples // 2):
+            print(f"  [Stage-2 SFT] Reusing {len(clean_cached)} verified-clean Socratic dialogues from {cache_path.name}")
+            return clean_cached
 
     passages = [
         json.loads(ln)
         for ln in (mind_dir / "passages.jsonl").read_text(encoding="utf-8").splitlines()
         if ln.strip()
     ]
-    # Prefer substantive passages (45..280 words) evenly spread across the author's entire corpus
-    good = [p for p in passages if 45 <= int(p["word_count"]) <= 280]
+    preserve_lb = bool(manifest.get("preserve_linebreaks", False))
+    nonfiction = [
+        p for p in passages
+        if infer_work_genre(str(p["work_title"]), p.get("genre"), preserve_lb) != "fiction"
+        and 45 <= int(p["word_count"]) <= 280
+    ]
+    good = nonfiction if len(nonfiction) >= 20 else [p for p in passages if 45 <= int(p["word_count"]) <= 280]
     if len(good) < 20:
         good = [p for p in passages if int(p["word_count"]) >= 25]
     rng = torch.Generator().manual_seed(seed + 4242)
     perm = torch.randperm(len(good), generator=rng).tolist()
-    picks = [good[i] for i in perm[: min(len(good), n_examples)]]
+    # Oversample slightly (1.25x) so strict bleed filtering still yields ~n_examples clean pairs
+    picks = [good[i] for i in perm[: min(len(good), int(n_examples * 1.25))]]
 
     name = manifest["display_name"]
     voice = manifest["voice_notes"]
@@ -478,17 +586,23 @@ def synthesize_grounded_socratic_sft(
         f"You are constructing high-craft training dialogues for a philosophical mind model of {name}. "
         f"Voice profile: {voice}. "
         "Given a real primary passage by this thinker, output EXACTLY two labeled blocks:\n"
-        "USER: <a candid, natural 2-3 sentence modern voice note from a human wrestling with the theme in this passage>\n"
+        "USER: <a candid, natural 2-3 sentence modern voice note from an anonymous modern listener wrestling with the universal human theme in this passage—NEVER mention the passage, book, or any character names>\n"
         "MIND: <a thoughtful, grounded 4-6 sentence response in the authentic voice, rhythm, and worldview of this thinker, "
-        "directly illuminating the user's dilemma using the core insight of the passage without reciting it word-for-word>\n"
-        "STRICT RULES: Never write 'As an AI', 'It is important to remember', numbered lists, or generic therapy clichés."
+        "speaking directly to 'you' using the core insight without reciting it word-for-word>\n"
+        "STRICT RULES:\n"
+        "1. NEVER address the user by any personal name, fictional character name, or the thinker's own name.\n"
+        "2. NEVER mention 'this passage', 'this excerpt', or fictional characters from novels.\n"
+        "3. NEVER write 'As an AI', 'It is important to remember', numbered lists, or generic therapy clichés."
     )
 
     examples: List[Dict[str, str]] = []
+    rejected_bleed = 0
     t0 = time.perf_counter()
-    print(f"  [Stage-2 SFT] Synthesizing up to {len(picks)} grounded Socratic dialogues on A100 ($0 API cost)...")
+    print(f"  [Stage-2 SFT] Synthesizing up to {n_examples} clean non-fiction Socratic dialogues on A100 ($0 API cost)...")
     base_model.eval()
     for idx, p in enumerate(picks, 1):
+        if len(examples) >= n_examples:
+            break
         prompt = f"Work: {p['work_title']} ({p['section']})\nPassage:\n\"{p['text']}\"\n\nWrite USER: and MIND: now."
         raw = chat_reply(base_model, tokenizer, synth_sys, prompt, device, max_new_tokens=300)
         m_u = re.search(r"USER:\s*(.+?)\s*MIND:", raw, re.S | re.I)
@@ -499,7 +613,8 @@ def synthesize_grounded_socratic_sft(
         mind_txt = re.sub(r"\s+", " ", m_m.group(1)).strip().strip('"')
         if len(user_txt.split()) < 8 or len(mind_txt.split()) < 20:
             continue
-        if CLICHE_BAN_RE.search(mind_txt):
+        if has_character_bleed(user_txt, mind_txt, name, str(p["work_title"])):
+            rejected_bleed += 1
             continue
         examples.append(
             {
@@ -510,13 +625,18 @@ def synthesize_grounded_socratic_sft(
                 "is_anchor": False,
             }
         )
-        if idx % 20 == 0 or idx == len(picks):
-            print(f"    synthesized {idx}/{len(picks)} -> kept {len(examples)} clean dialogues ({time.perf_counter()-t0:.1f}s)")
+        if idx % 20 == 0 or len(examples) == n_examples or idx == len(picks):
+            print(
+                f"    synthesized {idx}/{len(picks)} -> kept {len(examples)} clean "
+                f"(rejected {rejected_bleed} bleed/cliché, {time.perf_counter()-t0:.1f}s)"
+            )
 
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    with cache_path.open("w", encoding="utf-8") as fh:
+    tmp_cache = cache_path.with_suffix(".jsonl.tmp")
+    with tmp_cache.open("w", encoding="utf-8") as fh:
         for ex in examples:
             fh.write(json.dumps(ex, ensure_ascii=False) + "\n")
+    os.replace(tmp_cache, cache_path)
     return examples
 
 
@@ -607,21 +727,32 @@ def run_cartridge_mode(
     eval_prompts_limit: int,
     seed: int,
     device: torch.device,
+    resume: bool = True,
 ) -> None:
     try:
-        from peft import LoraConfig, get_peft_model
+        from peft import LoraConfig, PeftModel, get_peft_model
         from transformers import AutoModelForCausalLM, AutoTokenizer
     except ImportError as exc:
         raise RuntimeError(
             "Cartridge mode requires `transformers` and `peft` (on Colab: `!pip -q install transformers peft accelerate safetensors`)."
         ) from exc
 
-    print(f"\n=== [Mode B: Two-Stage Conversational LoRA Mind Expert] `{mind_id}` on `{base_model_id}` ===")
+    # Qubes-style Privacy Data Diode: refuse cloud training of PRIVATE personal minds!
+    if device.type == "cuda":
+        assert_public_export_allowed(manifest, context=f"Colab GPU cartridge training ({mind_id})")
+
+    out_dir = out_root / "cartridges" / f"{mind_id}"
+    adapter_dir = out_dir / "adapter"
+    if resume and (out_dir / "lineage.json").exists() and (adapter_dir / "adapter_model.safetensors").exists():
+        print(f"  [resume] Mind Expert `{mind_id}` already trained at {out_dir}; skipping.")
+        return
+
+    eff_r = select_adaptive_lora_rank(int(manifest["stats"]["total_words"]), lora_r)
+    print(f"\n=== [Mode B: Two-Stage Conversational LoRA Mind Expert] `{mind_id}` on `{base_model_id}` (r={eff_r}) ===")
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
-    out_dir = out_root / "cartridges" / f"{mind_id}"
     out_dir.mkdir(parents=True, exist_ok=True)
     db_path = mind_dir / "memory.sqlite"
 
@@ -630,7 +761,7 @@ def run_cartridge_mode(
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
-    base_model = AutoModelForCausalLM.from_pretrained(base_model_id, torch_dtype=dtype, device_map="auto")
+    base_model = AutoModelForCausalLM.from_pretrained(base_model_id, dtype=dtype, device_map="auto")
 
     # 1. Pre-training synthesis of Stage-2 Grounded Socratic SFT dialogues (using clean base model!)
     sft_cache = out_dir / "socratic_sft.jsonl"
@@ -656,28 +787,19 @@ def run_cartridge_mode(
     base_model.eval()
     ctrl_prompt: Dict[str, str] = {}
     ctrl_rag: Dict[str, str] = {}
-    ctrl_cites: Dict[str, List[Dict[str, str]]] = {}
+    ctrl_cites: Dict[str, List[Dict[str, Any]]] = {}
     for item in eval_items:
         pid = item["id"]
         vn = item["voice_note"]
-        cites = retrieve_verbatim_passages(db_path, vn, limit=3)
+        cites = retrieve_verbatim_passages(db_path, vn, limit=3, allow_fiction=False)
         ctrl_cites[pid] = cites
         ctrl_prompt[pid] = chat_reply(base_model, tokenizer, build_author_system_prompt(manifest, None), vn, device)
         ctrl_rag[pid] = chat_reply(base_model, tokenizer, build_author_system_prompt(manifest, cites), vn, device)
 
-    # 3. Attach all-linear LoRA adapter (ADR-04: q, k, v, o, gate, up, down!)
-    lora_cfg = LoraConfig(
-        r=lora_r,
-        lora_alpha=lora_r * 2,
-        lora_dropout=0.05,
-        bias="none",
-        task_type="CAUSAL_LM",
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
-    )
-    model = get_peft_model(base_model, lora_cfg)
-    model.print_trainable_parameters()
-
-    # 4. Stage-1 CPT on primary passages (`cpt.jsonl`) + held-out `val.txt` perplexity monitor
+    # 3. Attach corpus-scaled all-linear LoRA adapter (or resume from Stage-1 CPT checkpoint!)
+    ckpt_cpt_dir = out_dir / "ckpt_cpt"
+    ckpt_cpt_meta = out_dir / "ckpt_cpt_meta.json"
+    grad_accum = 4
     cpt_lines = [json.loads(ln) for ln in (mind_dir / "cpt.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
     val_text = (mind_dir / "val.txt").read_text(encoding="utf-8")
     eos_id = tokenizer.eos_token_id
@@ -692,70 +814,110 @@ def run_cartridge_mode(
     val_ids_all = tokenizer.encode(val_text, add_special_tokens=False)
     val_blocks = [val_ids_all[i : i + block_len] for i in range(0, len(val_ids_all) - 64, block_len)][:12]
 
-    @torch.no_grad()
-    def eval_cpt_val_ppl() -> float:
-        if not val_blocks:
-            return 0.0
-        model.eval()
-        tot = 0.0
-        for vb in val_blocks:
-            inp = torch.tensor([vb], dtype=torch.long, device=device)
-            tot += float(model(input_ids=inp, labels=inp).loss.item())
-        model.train()
-        return math.exp(min(20.0, tot / len(val_blocks)))
-
-    val_ppl_before = eval_cpt_val_ppl()
-    print(f"  Stage-1 CPT: {len(token_blocks):,} packed blocks | steps={cpt_steps} | lr={lr} | base val_ppl={val_ppl_before:.2f}")
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
-    model.train()
-    grad_accum = 4
+    eff_cpt_steps = cap_steps_for_corpus(cpt_steps, len(token_blocks), grad_accum, max_epochs=2.2)
     rng = torch.Generator().manual_seed(seed)
-    t0 = time.perf_counter()
-    last_cpt_loss = 0.0
 
-    pbar_cpt = tqdm(range(1, cpt_steps + 1), desc=f"CPT[{mind_id}]", leave=False, dynamic_ncols=True)
-    for step in pbar_cpt:
-        lr_now = wsd_lr(step, cpt_steps, lr, min_lr_ratio=0.1)
-        for pg in opt.param_groups:
-            pg["lr"] = lr_now
-        opt.zero_grad(set_to_none=True)
-        step_loss = 0.0
-        for _ in range(grad_accum):
-            idx = int(torch.randint(0, len(token_blocks), (1,), generator=rng).item())
-            seq = token_blocks[idx]
-            inp = torch.tensor([seq], dtype=torch.long, device=device)
-            out = model(input_ids=inp, labels=inp)
-            (out.loss / grad_accum).backward()
-            step_loss += float(out.loss.item()) / grad_accum
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        opt.step()
-        last_cpt_loss = step_loss
-        if hasattr(pbar_cpt, "set_postfix"):
-            pbar_cpt.set_postfix(loss=f"{last_cpt_loss:.3f}")
-        if step % max(25, cpt_steps // 6) == 0 or step == cpt_steps:
-            elapsed = time.perf_counter() - t0
-            eta_s = (elapsed / step) * max(0, cpt_steps - step)
-            write_status_heartbeat(
-                out_root,
+    if resume and ckpt_cpt_dir.exists() and ckpt_cpt_meta.exists():
+        meta_cpt = json.loads(ckpt_cpt_meta.read_text(encoding="utf-8"))
+        val_ppl_before = float(meta_cpt["val_ppl_before"])
+        val_ppl_after = float(meta_cpt["val_ppl_after"])
+        last_cpt_loss = float(meta_cpt["last_cpt_loss"])
+        eff_cpt_steps = int(meta_cpt["eff_cpt_steps"])
+        model = PeftModel.from_pretrained(base_model, str(ckpt_cpt_dir), is_trainable=True)
+        print(f"  [resume] Restored Stage-1 CPT checkpoint ({val_ppl_before:.2f} -> {val_ppl_after:.2f}) — jumping straight to Stage-2 SFT!")
+    else:
+        lora_cfg = LoraConfig(
+            r=eff_r,
+            lora_alpha=eff_r * 2,
+            lora_dropout=0.05,
+            bias="none",
+            task_type="CAUSAL_LM",
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+        )
+        model = get_peft_model(base_model, lora_cfg)
+        model.print_trainable_parameters()
+
+        @torch.no_grad()
+        def eval_cpt_val_ppl() -> float:
+            if not val_blocks:
+                return 0.0
+            model.eval()
+            tot = 0.0
+            for vb in val_blocks:
+                inp = torch.tensor([vb], dtype=torch.long, device=device)
+                tot += float(model(input_ids=inp, labels=inp).loss.item())
+            model.train()
+            return math.exp(min(20.0, tot / len(val_blocks)))
+
+        val_ppl_before = eval_cpt_val_ppl()
+        print(
+            f"  Stage-1 CPT: {len(token_blocks):,} packed blocks | steps={eff_cpt_steps} "
+            f"(epoch-capped from {cpt_steps}) | r={eff_r} | lr={lr} | base val_ppl={val_ppl_before:.2f}"
+        )
+        opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
+        model.train()
+        t0 = time.perf_counter()
+        last_cpt_loss = 0.0
+
+        pbar_cpt = tqdm(range(1, eff_cpt_steps + 1), desc=f"CPT[{mind_id}]", leave=False, dynamic_ncols=True)
+        for step in pbar_cpt:
+            lr_now = wsd_lr(step, eff_cpt_steps, lr, min_lr_ratio=0.1)
+            for pg in opt.param_groups:
+                pg["lr"] = lr_now
+            opt.zero_grad(set_to_none=True)
+            step_loss = 0.0
+            for _ in range(grad_accum):
+                idx = int(torch.randint(0, len(token_blocks), (1,), generator=rng).item())
+                seq = token_blocks[idx]
+                inp = torch.tensor([seq], dtype=torch.long, device=device)
+                out = model(input_ids=inp, labels=inp)
+                (out.loss / grad_accum).backward()
+                step_loss += float(out.loss.item()) / grad_accum
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            last_cpt_loss = step_loss
+            if hasattr(pbar_cpt, "set_postfix"):
+                pbar_cpt.set_postfix(loss=f"{last_cpt_loss:.3f}")
+            if step % max(25, eff_cpt_steps // 6) == 0 or step == eff_cpt_steps:
+                elapsed = time.perf_counter() - t0
+                eta_s = (elapsed / step) * max(0, eff_cpt_steps - step)
+                write_status_heartbeat(
+                    out_root,
+                    {
+                        "track": "Track B (Mind Expert CPT)",
+                        "mind_id": mind_id,
+                        "step": step,
+                        "total_steps": eff_cpt_steps,
+                        "pct": round(100.0 * step / max(1, eff_cpt_steps), 1),
+                        "loss": round(last_cpt_loss, 4),
+                        "eta_sec": round(eta_s, 1),
+                        "health": "WARNING_NAN" if not math.isfinite(last_cpt_loss) else "OK",
+                    },
+                )
+                print(f"    CPT step {step:4d}/{eff_cpt_steps} | loss={last_cpt_loss:.4f} | {elapsed:.1f}s")
+
+        val_ppl_after = eval_cpt_val_ppl()
+        print(f"  Stage-1 CPT complete: val_ppl {val_ppl_before:.2f} -> {val_ppl_after:.2f}")
+        # Save preemption-proof Stage-1 CPT checkpoint before Stage-2 SFT!
+        model.save_pretrained(str(ckpt_cpt_dir), safe_serialization=True)
+        tmp_meta = ckpt_cpt_meta.with_suffix(".json.tmp")
+        tmp_meta.write_text(
+            json.dumps(
                 {
-                    "track": "Track B (Mind Expert CPT)",
-                    "mind_id": mind_id,
-                    "step": step,
-                    "total_steps": cpt_steps,
-                    "pct": round(100.0 * step / max(1, cpt_steps), 1),
-                    "loss": round(last_cpt_loss, 4),
-                    "eta_sec": round(eta_s, 1),
-                    "health": "WARNING_NAN" if not math.isfinite(last_cpt_loss) else "OK",
-                },
-            )
-            print(f"    CPT step {step:4d}/{cpt_steps} | loss={last_cpt_loss:.4f} | {elapsed:.1f}s")
+                    "val_ppl_before": val_ppl_before,
+                    "val_ppl_after": val_ppl_after,
+                    "last_cpt_loss": last_cpt_loss,
+                    "eff_cpt_steps": eff_cpt_steps,
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.replace(tmp_meta, ckpt_cpt_meta)
 
-    val_ppl_after = eval_cpt_val_ppl()
-    print(f"  Stage-1 CPT complete: val_ppl {val_ppl_before:.2f} -> {val_ppl_after:.2f}")
-
-    # 5. Stage-2 Grounded Socratic Dialogue SFT (Response-Only Masking + 8% General Anchor!)
+    # 5. Stage-2 Grounded Socratic Dialogue SFT (Epoch-Capped, Response-Only Masking + 10% General Anchor!)
     last_sft_loss = 0.0
-    if sft_steps > 0 and sft_dialogues:
+    eff_sft_steps = cap_steps_for_corpus(sft_steps, len(sft_dialogues), grad_accum, max_epochs=2.5) if sft_dialogues else 0
+    if eff_sft_steps > 0 and sft_dialogues:
         sys_author = build_author_system_prompt(manifest, None)
         sys_anchor = "You are a clear, thoughtful, concise conversational partner."
         encoded_sft: List[Tuple[List[int], List[int]]] = []
@@ -768,17 +930,19 @@ def run_cartridge_mode(
         opt_sft = torch.optim.AdamW(model.parameters(), lr=sft_lr, weight_decay=0.01)
         model.train()
         t1 = time.perf_counter()
-        print(f"  Stage-2 Socratic SFT: {len(encoded_sft)} grounded dialogues + 8% anchor | steps={sft_steps} | lr={sft_lr}")
-        pbar_sft = tqdm(range(1, sft_steps + 1), desc=f"SFT[{mind_id}]", leave=False, dynamic_ncols=True)
+        print(
+            f"  Stage-2 Socratic SFT: {len(encoded_sft)} clean dialogues + 10% anchor ({len(encoded_anchors)} pairs) "
+            f"| steps={eff_sft_steps} (capped from {sft_steps}) | lr={sft_lr}"
+        )
+        pbar_sft = tqdm(range(1, eff_sft_steps + 1), desc=f"SFT[{mind_id}]", leave=False, dynamic_ncols=True)
         for step in pbar_sft:
-            lr_now = wsd_lr(step, sft_steps, sft_lr, min_lr_ratio=0.1)
+            lr_now = wsd_lr(step, eff_sft_steps, sft_lr, min_lr_ratio=0.1)
             for pg in opt_sft.param_groups:
                 pg["lr"] = lr_now
             opt_sft.zero_grad(set_to_none=True)
             s_loss = 0.0
             for _ in range(grad_accum):
-                # 8% general conversational anchor to prevent catastrophic forgetting (ADR-04)
-                use_anchor = (int(torch.randint(0, 100, (1,), generator=rng).item()) < 8)
+                use_anchor = (int(torch.randint(0, 100, (1,), generator=rng).item()) < 10)
                 if use_anchor:
                     ai = int(torch.randint(0, len(encoded_anchors), (1,), generator=rng).item())
                     ids, labs = encoded_anchors[ai]
@@ -795,7 +959,7 @@ def run_cartridge_mode(
             last_sft_loss = s_loss
             if hasattr(pbar_sft, "set_postfix"):
                 pbar_sft.set_postfix(loss=f"{last_sft_loss:.3f}")
-            if step % max(20, sft_steps // 4) == 0 or step == sft_steps:
+            if step % max(15, eff_sft_steps // 4) == 0 or step == eff_sft_steps:
                 elapsed = time.perf_counter() - t1
                 write_status_heartbeat(
                     out_root,
@@ -803,28 +967,39 @@ def run_cartridge_mode(
                         "track": "Track B (Mind Expert Socratic SFT)",
                         "mind_id": mind_id,
                         "step": step,
-                        "total_steps": sft_steps,
-                        "pct": round(100.0 * step / max(1, sft_steps), 1),
+                        "total_steps": eff_sft_steps,
+                        "pct": round(100.0 * step / max(1, eff_sft_steps), 1),
                         "loss": round(last_sft_loss, 4),
                         "health": "WARNING_NAN" if not math.isfinite(last_sft_loss) else "OK",
                     },
                 )
-                print(f"    SFT step {step:4d}/{sft_steps} | response_loss={last_sft_loss:.4f} | {elapsed:.1f}s")
+                print(f"    SFT step {step:4d}/{eff_sft_steps} | response_loss={last_sft_loss:.4f} | {elapsed:.1f}s")
 
-    # 6. Save portable PEFT/Arrow/MLX-compatible adapter.safetensors!
-    adapter_dir = out_dir / "adapter"
+    # 6. Save portable PEFT adapter + pack single-file `.mind` cartridge (with MLX-normalized weights!)
     model.save_pretrained(str(adapter_dir), safe_serialization=True)
+    tok_sha = hashlib.sha256(str(getattr(tokenizer, "chat_template", "") or "").encode("utf-8")).hexdigest()[:16]
+    mind_file = out_dir / f"{mind_id}.mind"
+    pack_mind_cartridge(
+        mind_dir=mind_dir,
+        out_path=mind_file,
+        adapter_dir=adapter_dir,
+        base_model=base_model_id,
+        tokenizer_sha256=tok_sha,
+        chat_template=str(getattr(tokenizer, "chat_template", "") or ""),
+        stop_tokens=[str(tokenizer.eos_token or "")],
+    )
 
-    # 7. Evaluate System C (Mind Expert LoRA + Verbatim SQLite RAG) on the EXACT same golden prompts!
+    # 7. Evaluate System C (Mind Expert LoRA + Verbatim SQLite RAG) + Witness Transclusion Gate!
     print(f"  Running post-training System C (Mind Expert + SQLite RAG) on {len(eval_items)} golden prompts...")
     model.eval()
     leaks_a = leaks_b = leaks_c = 0
+    unverified_quotes_c = 0
 
     report_lines = [
         f"# Gate B3 Blind 3-Way Evaluation: {manifest['display_name']} (`{mind_id}`)\n",
-        f"- **Base Model:** `{base_model_id}` | **LoRA:** `r={lora_r}, alpha={lora_r*2}`",
-        f"- **Stage-1 CPT:** `{cpt_steps}` steps (loss `{last_cpt_loss:.4f}`, val PPL `{val_ppl_before:.2f} -> {val_ppl_after:.2f}`)",
-        f"- **Stage-2 Socratic SFT:** `{sft_steps}` steps on `{len(sft_dialogues)}` grounded dialogues + 8% anchor (response loss `{last_sft_loss:.4f}`)",
+        f"- **Base Model:** `{base_model_id}` | **LoRA:** `r={eff_r}, alpha={eff_r*2}` (corpus-scaled)",
+        f"- **Stage-1 CPT:** `{eff_cpt_steps}` steps (loss `{last_cpt_loss:.4f}`, val PPL `{val_ppl_before:.2f} -> {val_ppl_after:.2f}`)",
+        f"- **Stage-2 Socratic SFT:** `{eff_sft_steps}` steps on `{len(sft_dialogues)}` clean dialogues + 10% anchor (response loss `{last_sft_loss:.4f}`)",
         f"- **Corpus SHA-256:** `{manifest['stats']['corpus_sha256']}` (`{manifest['stats']['total_words']:,}` words)\n",
     ]
     for item in eval_items:
@@ -840,42 +1015,52 @@ def run_cartridge_mode(
             leaks_b += 1
         if CLICHE_BAN_RE.search(ans_c):
             leaks_c += 1
+        wa = verify_reply_citations(ans_c, cites)
+        unverified_quotes_c += wa["unverified_count"]
 
         report_lines.append(f"---\n\n## {pid}: {item['theme']}\n")
         report_lines.append(f"**Voice Note:** _{vn}_\n")
         if cites:
             cite_str = ", ".join(f"{c['work']} ({c['section']})" for c in cites)
-            report_lines.append(f"**Retrieved Verbatim Context (`memory.sqlite`):** {cite_str}\n")
+            report_lines.append(f"**Retrieved Non-Fiction Witnesses (`memory.sqlite`):** {cite_str}")
+        report_lines.append(
+            f"**Witness Gate (System C):** `{wa['cockpit_state']}` "
+            f"(verified: `{wa['verified_count']}`, unverified scholia: `{wa['unverified_count']}`)\n"
+        )
         report_lines.append(f"### (A) Base + System Prompt\n{ans_a}\n")
         report_lines.append(f"### (B) Base + Verbatim `memory.sqlite` RAG\n{ans_b}\n")
         report_lines.append(f"### (C) Mind Expert LoRA (CPT+SFT) + Verbatim `memory.sqlite` RAG\n{ans_c}\n")
 
     eval_md_path = out_dir / "eval_blind_comparison.md"
-    eval_md_path.write_text("\n".join(report_lines), encoding="utf-8")
+    tmp_eval = eval_md_path.with_suffix(".md.tmp")
+    tmp_eval.write_text("\n".join(report_lines), encoding="utf-8")
+    os.replace(tmp_eval, eval_md_path)
 
     write_lineage(
         out_dir,
         {
-            "schema_version": 1,
+            "schema_version": 2,
             "mind_id": mind_id,
             "mode": "lora_mind_expert",
+            "trust_domain": str(manifest.get("trust_domain", "PUBLIC")),
             "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
             "git_commit": get_git_commit(),
             "base_model": base_model_id,
             "corpus_sha256": manifest["stats"]["corpus_sha256"],
             "corpus_words": manifest["stats"]["total_words"],
             "corpus_passages": manifest["stats"]["passages"],
+            "cartridge_file": mind_file.name,
             "training": {
                 "seed": seed,
-                "stage1_cpt_steps": cpt_steps,
+                "stage1_cpt_steps": eff_cpt_steps,
                 "stage1_val_ppl_before": round(val_ppl_before, 2),
                 "stage1_val_ppl_after": round(val_ppl_after, 2),
-                "stage2_sft_steps": sft_steps,
+                "stage2_sft_steps": eff_sft_steps,
                 "stage2_sft_dialogues": len(sft_dialogues),
                 "completion_only_sft": True,
-                "anchor_ratio": 0.08,
-                "lora_r": lora_r,
-                "lora_alpha": lora_r * 2,
+                "anchor_ratio": 0.10,
+                "lora_r": eff_r,
+                "lora_alpha": eff_r * 2,
                 "lr": lr,
                 "final_cpt_loss": round(last_cpt_loss, 4),
                 "final_sft_loss": round(last_sft_loss, 4),
@@ -886,11 +1071,12 @@ def run_cartridge_mode(
                 "corporate_leaks_base_prompt": leaks_a,
                 "corporate_leaks_base_rag": leaks_b,
                 "corporate_leaks_expert_rag": leaks_c,
-                "report_path": str(eval_md_path),
+                "unverified_quotes_expert_rag": unverified_quotes_c,
+                "report_path": eval_md_path.name,
             },
         },
     )
-    print(f"  [OK] Saved Mind Expert (`adapter/`) + `lineage.json` + `eval_blind_comparison.md` -> {out_dir}")
+    print(f"  [OK] Saved Mind Expert (`adapter/` + `{mind_file.name}` + `lineage.json` + `eval_blind_comparison.md`) -> {out_dir}")
 
 
 # =============================================================================
@@ -904,6 +1090,7 @@ def main() -> None:
     parser.add_argument("--mode", choices=["micro", "cartridge", "both"], default="both")
     parser.add_argument("--out-dir", type=Path, default=Path("colab_minds"))
     parser.add_argument("--seed", type=int, default=2026)
+    parser.add_argument("--no-resume", action="store_true", help="Force re-training from scratch instead of resuming/skipping")
 
     # Mode A (Pure From-Scratch Micro-Mind) options
     parser.add_argument("--micro-arch", choices=["causal_gqa", "gdn2_infiloop_jepa"], default="gdn2_infiloop_jepa")
@@ -917,7 +1104,7 @@ def main() -> None:
     parser.add_argument("--cpt-steps", type=int, default=220)
     parser.add_argument("--sft-steps", type=int, default=100, help="Stage-2 Grounded Socratic SFT steps (0 to disable)")
     parser.add_argument("--sft-synth-count", type=int, default=80, help="Grounded Socratic dialogues synthesized on GPU ($0 API)")
-    parser.add_argument("--lora-r", type=int, default=64)
+    parser.add_argument("--lora-r", type=int, default=0, help="0 = auto corpus-scaled rank (16/24/32); >0 overrides")
     parser.add_argument("--cpt-lr", type=float, default=1e-4)
     parser.add_argument("--eval-prompts", type=int, default=6, help="Number of frozen golden prompts to run (up to 15)")
     args = parser.parse_args()
@@ -929,6 +1116,7 @@ def main() -> None:
     mind_dir, manifest = ensure_mind_data(args.mind)
     print(f"Loaded `{args.mind}`: {manifest['display_name']} ({manifest['stats']['total_words']:,} clean words, sha256={manifest['stats']['corpus_sha256'][:12]}...)")
 
+    resume = not args.no_resume
     if args.mode in ("micro", "both"):
         run_micro_mode(
             mind_id=args.mind,
@@ -943,6 +1131,7 @@ def main() -> None:
             seed=args.seed,
             device=device,
             use_bf16=use_bf16,
+            resume=resume,
         )
 
     if args.mode in ("cartridge", "both"):
@@ -960,6 +1149,7 @@ def main() -> None:
             eval_prompts_limit=args.eval_prompts,
             seed=args.seed,
             device=device,
+            resume=resume,
         )
 
 

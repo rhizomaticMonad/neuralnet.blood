@@ -33,6 +33,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import hashlib
 import html as html_lib
 from html.parser import HTMLParser
@@ -51,6 +52,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 ROOT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT_DIR))
+from cartridge import (  # noqa: E402
+    TRUST_PRIVATE,
+    TRUST_PUBLIC,
+    infer_work_genre,
+    make_witness_urn,
+    pack_mind_cartridge,
+)
 CATALOG_PATH = ROOT_DIR / "catalog.json"
 DEFAULT_RAW_DIR = ROOT_DIR / "raw"
 DEFAULT_OUT_DIR = ROOT_DIR / "data"
@@ -80,22 +89,32 @@ def fetch_gutenberg_text(book_id: int, raw_dir: Path, force: bool = False) -> Tu
 
     last_err: Optional[Exception] = None
     for url in gutenberg_candidate_urls(book_id):
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                raw_bytes = resp.read()
+        for attempt in range(3):
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
             try:
-                text = raw_bytes.decode("utf-8-sig")
-            except UnicodeDecodeError:
-                text = raw_bytes.decode("latin-1")
-            tmp_path = cache_path.with_suffix(".txt.tmp")
-            tmp_path.write_text(text, encoding="utf-8")
-            os.replace(tmp_path, cache_path)
-            time.sleep(0.30)
-            return text, url
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            last_err = exc
-            continue
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    raw_bytes = resp.read()
+                try:
+                    text = raw_bytes.decode("utf-8-sig")
+                except UnicodeDecodeError:
+                    text = raw_bytes.decode("latin-1")
+                tmp_path = cache_path.with_suffix(".txt.tmp")
+                tmp_path.write_text(text, encoding="utf-8")
+                os.replace(tmp_path, cache_path)
+                time.sleep(0.30)
+                return text, url
+            except urllib.error.HTTPError as exc:
+                last_err = exc
+                if exc.code in (429, 500, 502, 503, 504) and attempt < 2:
+                    time.sleep(1.0 * (2 ** attempt))
+                    continue
+                break
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                last_err = exc
+                if attempt < 2:
+                    time.sleep(1.0 * (2 ** attempt))
+                    continue
+                break
 
     raise RuntimeError(f"Failed to fetch Project Gutenberg #{book_id}: {last_err}")
 
@@ -317,17 +336,22 @@ def slice_author_body(
     stop_pattern: Optional[str] = None,
     start_occurrence: int = 1,
     stop_occurrence: int = 1,
+    work_title: str = "",
 ) -> str:
     if start_pattern:
         matches = list(re.finditer(start_pattern, text, re.MULTILINE))
         if matches:
             idx = min(max(1, start_occurrence), len(matches)) - 1
             text = text[matches[idx].start() :]
+        else:
+            print(f"  [WARN] start_pattern did not match `{work_title}`: {start_pattern!r}", file=sys.stderr)
     if stop_pattern:
         matches = list(re.finditer(stop_pattern, text, re.MULTILINE))
         if matches:
             idx = min(max(1, stop_occurrence), len(matches)) - 1
             text = text[: matches[idx].start()]
+        else:
+            print(f"  [WARN] stop_pattern did not match `{work_title}`: {stop_pattern!r}", file=sys.stderr)
     return text.strip()
 
 
@@ -340,6 +364,7 @@ def clean_and_segment_work(
     stop_pattern: Optional[str] = None,
     start_occurrence: int = 1,
     stop_occurrence: int = 1,
+    min_words_override: Optional[int] = None,
 ) -> List[Tuple[str, str]]:
     body = strip_gutenberg_boilerplate(raw_text) if strip_gutenberg else raw_text.replace("\r\n", "\n").replace("\r", "\n")
     body = slice_author_body(
@@ -348,6 +373,7 @@ def clean_and_segment_work(
         stop_pattern=stop_pattern,
         start_occurrence=start_occurrence,
         stop_occurrence=stop_occurrence,
+        work_title=work_title,
     )
     body = normalize_typography(body)
 
@@ -379,7 +405,7 @@ def clean_and_segment_work(
                 section = cleaned.rstrip(".")
                 continue
 
-        min_words = 4 if preserve_linebreaks else 8
+        min_words = min_words_override if min_words_override is not None else (4 if preserve_linebreaks else 8)
         if len(cleaned.split()) < min_words:
             continue
 
@@ -702,6 +728,12 @@ def sample_mind_passages(out_dir: Path, mind_id: str, count: int = 5) -> None:
 # =============================================================================
 
 
+def _write_text_atomic(path: Path, text: str) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def emit_mind_artifacts(
     mind_id: str,
     display_name: str,
@@ -710,12 +742,21 @@ def emit_mind_artifacts(
     preserve_linebreaks: bool,
     segmented_sources: List[Dict[str, Any]],
     out_dir: Path,
+    trust_domain: str = TRUST_PUBLIC,
+    existing_passages: Optional[List[Dict[str, object]]] = None,
 ) -> Dict[str, object]:
     mind_dir = out_dir / mind_id
     mind_dir.mkdir(parents=True, exist_ok=True)
 
     seen_hashes = set()
     passages: List[Dict[str, object]] = []
+    if existing_passages:
+        for p in existing_passages:
+            h = str(p.get("sha256", ""))
+            if h:
+                seen_hashes.add(h)
+            passages.append(p)
+
     raw_bytes_total = 0
     dupes_dropped = 0
     source_summaries: List[Dict[str, object]] = []
@@ -726,6 +767,8 @@ def emit_mind_artifacts(
         work_title = str(src["title"])
         source_url = str(src["source_url"])
         lic = str(src["license"])
+        genre = infer_work_genre(work_title, explicit_genre=src.get("genre"), preserve_linebreaks=preserve_linebreaks)
+        created_at = str(src.get("created_at", ""))
         segmented: List[Tuple[str, str]] = src["passages"]
 
         kept_for_work = 0
@@ -741,10 +784,13 @@ def emit_mind_artifacts(
             passages.append(
                 {
                     "mind_id": mind_id,
+                    "urn": make_witness_urn(mind_id, work_title, idx),
                     "author": display_name,
                     "work_title": work_title,
                     "section": section,
                     "para_idx": idx,
+                    "genre": genre,
+                    "created_at": created_at,
                     "word_count": wc,
                     "sha256": h,
                     "source_url": source_url,
@@ -758,6 +804,7 @@ def emit_mind_artifacts(
         source_summaries.append(
             {
                 "title": work_title,
+                "genre": genre,
                 "source_url": source_url,
                 "license": lic,
                 "raw_bytes": raw_bytes,
@@ -802,18 +849,19 @@ def emit_mind_artifacts(
     train_text = format_passage_stream(train_items)
     val_text = format_passage_stream(val_items) if val_items else train_text[: max(512, len(train_text) // 10)]
 
-    (mind_dir / "corpus.txt").write_text(corpus_text, encoding="utf-8")
-    (mind_dir / "train.txt").write_text(train_text, encoding="utf-8")
-    (mind_dir / "val.txt").write_text(val_text, encoding="utf-8")
+    _write_text_atomic(mind_dir / "corpus.txt", corpus_text)
+    _write_text_atomic(mind_dir / "train.txt", train_text)
+    _write_text_atomic(mind_dir / "val.txt", val_text)
 
     cpt_chunks = build_cpt_chunks(mind_id, display_name, passages, target_words=500, overlap_paragraphs=1)
-    with (mind_dir / "cpt.jsonl").open("w", encoding="utf-8") as fh:
-        for ch in cpt_chunks:
-            fh.write(json.dumps(ch, ensure_ascii=False) + "\n")
-
-    with (mind_dir / "passages.jsonl").open("w", encoding="utf-8") as fh:
-        for p in passages:
-            fh.write(json.dumps(p, ensure_ascii=False) + "\n")
+    _write_text_atomic(
+        mind_dir / "cpt.jsonl",
+        "".join(json.dumps(ch, ensure_ascii=False) + "\n" for ch in cpt_chunks),
+    )
+    _write_text_atomic(
+        mind_dir / "passages.jsonl",
+        "".join(json.dumps(p, ensure_ascii=False) + "\n" for p in passages),
+    )
 
     write_sqlite_memory(mind_dir / "memory.sqlite", passages)
 
@@ -822,8 +870,11 @@ def emit_mind_artifacts(
     clean_bytes = len(corpus_text.encode("utf-8"))
     approx_bpe_tokens = int(len(all_words) * 1.32)
 
+    mind_file_name = f"{mind_id}.private.mind" if trust_domain == TRUST_PRIVATE else f"{mind_id}.mind"
     manifest: Dict[str, object] = {
+        "schema_version": 2,
         "mind_id": mind_id,
+        "trust_domain": trust_domain,
         "display_name": display_name,
         "tradition": tradition,
         "voice_notes": voice_notes,
@@ -845,15 +896,17 @@ def emit_mind_artifacts(
         },
         "sources": source_summaries,
         "artifacts": {
-            "corpus_txt": str(mind_dir / "corpus.txt"),
-            "train_txt": str(mind_dir / "train.txt"),
-            "val_txt": str(mind_dir / "val.txt"),
-            "cpt_jsonl": str(mind_dir / "cpt.jsonl"),
-            "passages_jsonl": str(mind_dir / "passages.jsonl"),
-            "memory_sqlite": str(mind_dir / "memory.sqlite"),
+            "corpus_txt": "corpus.txt",
+            "train_txt": "train.txt",
+            "val_txt": "val.txt",
+            "cpt_jsonl": "cpt.jsonl",
+            "passages_jsonl": "passages.jsonl",
+            "memory_sqlite": "memory.sqlite",
+            "mind_cartridge": mind_file_name,
         },
     }
-    (mind_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _write_text_atomic(mind_dir / "manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+    pack_mind_cartridge(mind_dir=mind_dir, out_path=mind_dir / mind_file_name, trust_domain=trust_domain)
     return manifest
 
 
@@ -923,13 +976,30 @@ def build_catalog_mind(
     )
 
 
+def _extract_iso_date(path: Path) -> str:
+    m = re.search(r"(\d{4}-\d{2}-\d{2})", path.name)
+    if m:
+        return m.group(1)
+    try:
+        return dt.datetime.fromtimestamp(path.stat().st_mtime, tz=dt.timezone.utc).strftime("%Y-%m-%d")
+    except OSError:
+        return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+
+
 def build_personal_mind(
     mind_id: str,
     input_dir: Path,
     out_dir: Path,
     display_name: Optional[str] = None,
     preserve_linebreaks: bool = False,
+    append: bool = True,
 ) -> Dict[str, object]:
+    """
+    Build or incrementally append a PRIVATE local personal voice-note mind.
+    - Preserves short spoken aphorisms (`min_words_override=2`, never drops <8w thoughts!)
+    - Stamps every passage with ISO `created_at` date & `genre="voice_note"`
+    - Marks `trust_domain="PRIVATE"` and emits `<mind_id>.private.mind` (blocked by Data Diode!)
+    """
     if not input_dir.is_dir():
         raise FileNotFoundError(f"Input directory not found: {input_dir}")
     files = sorted(
@@ -938,20 +1008,31 @@ def build_personal_mind(
     if not files:
         raise RuntimeError(f"No .txt or .md files found inside {input_dir}")
 
+    existing_passages: Optional[List[Dict[str, object]]] = None
+    prev_jsonl = out_dir / mind_id / "passages.jsonl"
+    if append and prev_jsonl.exists():
+        existing_passages = [
+            json.loads(ln) for ln in prev_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()
+        ]
+
     segmented_sources: List[Dict[str, Any]] = []
     for path in files:
         rel = path.relative_to(input_dir)
         raw_text = path.read_text(encoding="utf-8", errors="replace")
         title = rel.stem.replace("_", " ").replace("-", " ").title()
+        created_at = _extract_iso_date(path)
         passages = clean_and_segment_work(
             raw_text,
             work_title=title,
             preserve_linebreaks=preserve_linebreaks,
             strip_gutenberg=False,
+            min_words_override=2,
         )
         segmented_sources.append(
             {
                 "title": title,
+                "genre": "voice_note",
+                "created_at": created_at,
                 "source_url": f"local://{rel.as_posix()}",
                 "license": "Personal / Private",
                 "raw_bytes": len(raw_text.encode("utf-8")),
@@ -967,6 +1048,8 @@ def build_personal_mind(
         preserve_linebreaks=preserve_linebreaks,
         segmented_sources=segmented_sources,
         out_dir=out_dir,
+        trust_domain=TRUST_PRIVATE,
+        existing_passages=existing_passages,
     )
 
 

@@ -1,8 +1,9 @@
 namespace neuralnet
 
-/// Zero-allocation incremental KV-Cache supporting BOTH:
-/// - Grouped-Query Attention (`n_kv_heads <= n_heads`)
-/// - Looped Recursive Reasoning Cores (`n_loops > 1`, storing `n_loops * n_layers` KV slots!)
+/// Zero-allocation incremental state cache supporting ALL 5 sequence mixers:
+/// - `CausalGqa`: Grouped-Query Attention KV cache (`n_kv_heads <= n_heads`)
+/// - `DeltaNet` / `SurpriseDeltaNet` / `GatedDeltaNet2` / `SurpriseGdn2`: O(1) recurrent state `S` (`[n_slots, n_heads, hd, hd]`)
+/// - Looped Recursive Reasoning Cores (`n_loops > 1`, storing `n_loops * n_layers` slots!)
 pub struct KvCache {
     pub max_seq: u64
     pub seq_len: u64
@@ -11,12 +12,20 @@ pub struct KvCache {
     pub kv_dim: u64
     pub k_cache: Vec<f32>
     pub v_cache: Vec<f32>
+    pub state_cache: Vec<f32>
     priv x0: Vec<f32>
     priv h: Vec<f32>
+    priv h_prev: Vec<f32>
     priv norm_buf: Vec<f32>
     priv q_buf: Vec<f32>
     priv k_buf: Vec<f32>
     priv v_buf: Vec<f32>
+    priv alpha_buf: Vec<f32>
+    priv erase_buf: Vec<f32>
+    priv write_buf: Vec<f32>
+    priv khat_buf: Vec<f32>
+    priv aux_buf: Vec<f32>
+    priv bvec_buf: Vec<f32>
     priv attn_buf: Vec<f32>
     priv proj_buf: Vec<f32>
     priv gate_buf: Vec<f32>
@@ -32,12 +41,19 @@ priv fn alloc_zero_vec(n: u64) -> Vec<f32> {
     v
 }
 
+priv fn sig_f32_kv(x: f32) -> f32 {
+    1.0 / (1.0 + std.f32.exp(-x))
+}
+
 pub fn KvCache.new(cfg: GptConfig, max_seq: u64, loop_override: u64) -> KvCache {
     let loops: u64 = if loop_override > 0 { loop_override } else { cfg.n_loops }
     let n_slots: u64 = loops * cfg.n_layers
     let head_dim: u64 = cfg.model_dim / cfg.n_heads
-    let kv_dim: u64 = cfg.n_kv_heads * head_dim
-    let total_kv: u64 = n_slots * max_seq * kv_dim
+    let is_gqa: bool = cfg.mixer is .CausalGqa
+    let eff_kv_heads: u64 = if is_gqa { cfg.n_kv_heads } else { cfg.n_heads }
+    let kv_dim: u64 = eff_kv_heads * head_dim
+    let total_kv: u64 = if is_gqa { n_slots * max_seq * kv_dim } else { 0 }
+    let total_state: u64 = if is_gqa { 0 } else { n_slots * cfg.n_heads * head_dim * head_dim }
     KvCache {
         max_seq
         seq_len: 0
@@ -46,12 +62,20 @@ pub fn KvCache.new(cfg: GptConfig, max_seq: u64, loop_override: u64) -> KvCache 
         kv_dim
         k_cache: alloc_zero_vec(total_kv)
         v_cache: alloc_zero_vec(total_kv)
+        state_cache: alloc_zero_vec(total_state)
         x0: alloc_zero_vec(cfg.model_dim)
         h: alloc_zero_vec(cfg.model_dim)
+        h_prev: alloc_zero_vec(cfg.model_dim)
         norm_buf: alloc_zero_vec(cfg.model_dim)
         q_buf: alloc_zero_vec(cfg.model_dim)
         k_buf: alloc_zero_vec(kv_dim)
         v_buf: alloc_zero_vec(kv_dim)
+        alpha_buf: alloc_zero_vec(cfg.model_dim)
+        erase_buf: alloc_zero_vec(cfg.model_dim)
+        write_buf: alloc_zero_vec(cfg.model_dim)
+        khat_buf: alloc_zero_vec(head_dim)
+        aux_buf: alloc_zero_vec(head_dim)
+        bvec_buf: alloc_zero_vec(head_dim)
         attn_buf: alloc_zero_vec(cfg.model_dim)
         proj_buf: alloc_zero_vec(cfg.model_dim)
         gate_buf: alloc_zero_vec(cfg.ff_dim)
@@ -62,10 +86,13 @@ pub fn KvCache.new(cfg: GptConfig, max_seq: u64, loop_override: u64) -> KvCache 
     }
 }
 
-/// O(1) reset to empty sequence (keeps 100% of allocated KV buffers).
+/// O(1) reset to empty sequence (keeps 100% of allocated KV & recurrent state buffers).
 pub fn KvCache.clear(mut c: KvCache) {
     c.seq_len = 0
     c.prev_tok = 0x517C_C1B7_2722_0A95
+    for elem in mut c.state_cache {
+        elem = 0.0
+    }
 }
 
 /// O(1) rewind to an earlier prefix length—zero copies, zero recomputation!
@@ -145,12 +172,17 @@ pub fn MiniGpt.step_cached(
     let d: u64 = model.cfg.model_dim
     let ff: u64 = model.cfg.ff_dim
     let n_heads: u64 = model.cfg.n_heads
-    let n_kv: u64 = model.cfg.n_kv_heads
     let head_dim: u64 = d / n_heads
+    let is_gqa: bool = model.cfg.mixer is .CausalGqa
+    let n_kv: u64 = if is_gqa { model.cfg.n_kv_heads } else { n_heads }
     let kv_dim: u64 = n_kv * head_dim
     let group_size: u64 = n_heads / n_kv
     let attn_scale: f32 = 1.0 / std.f32.sqrt(head_dim.to_f32())
     let res_scale: f32 = if loops > 1 { 1.0 / std.f32.sqrt(loops.to_f32()) } else { 1.0 }
+    let hd2: u64 = head_dim * head_dim
+    let state_slot_stride: u64 = n_heads * hd2
+    let inv_hd: f32 = 1.0 / head_dim.to_f32()
+    let sharp: f32 = 6.0
 
     // 1. Embedding lookup (+ optional DeepSeek Engram O(1) bigram memory)
     let emb_src: [f32] = store.params[model.tok_emb.id].data.data
@@ -173,9 +205,12 @@ pub fn MiniGpt.step_cached(
     cache.prev_tok = token_id
 
     let slot_stride: u64 = cache.max_seq * kv_dim
+    let infi_beta: f32 = 0.75
+    let infi_denom: f32 = 1.0
 
     // 2. Looped Recursive Reasoning Core + Transformer layers
     for loop_idx in 0..loops {
+        for j in 0..d { cache.h_prev[j] = cache.h[j] }
         if loop_idx > 0 {
             for j in 0..d { cache.h[j] += 0.25 * cache.x0[j] }
         }
@@ -189,6 +224,7 @@ pub fn MiniGpt.step_cached(
         for l in 0..model.blocks.len() {
             let slot: u64 = loop_idx * model.blocks.len() + l
             let slot_base: u64 = slot * slot_stride
+            let st_base: u64 = slot * state_slot_stride
 
             // Pre-Norm RMSNorm
             Compute.rms_norm_into(
@@ -232,46 +268,228 @@ pub fn MiniGpt.step_cached(
             )?
             for j in 0..kv_dim { cache.k_buf[j] = cache.attn_buf[j] }
 
-            // RoPE at exact position `pos`
-            apply_rope_single_pos(mut cache.q_buf.slice_mut(0, d), n_heads, head_dim, pos, model.blocks[l].rope_theta)
-            apply_rope_single_pos(mut cache.k_buf.slice_mut(0, kv_dim), n_kv, head_dim, pos, model.blocks[l].rope_theta)
+            match model.blocks[l].mixer_params {
+                .CausalGqa => {
+                    // RoPE at exact position `pos`
+                    apply_rope_single_pos(mut cache.q_buf.slice_mut(0, d), n_heads, head_dim, pos, model.blocks[l].rope_theta)
+                    apply_rope_single_pos(mut cache.k_buf.slice_mut(0, kv_dim), n_kv, head_dim, pos, model.blocks[l].rope_theta)
 
-            // Append K and V into KV-cache at `pos`
-            let kv_pos_off: u64 = slot_base + pos * kv_dim
-            for j in 0..kv_dim {
-                cache.k_cache[kv_pos_off + j] = cache.k_buf[j]
-                cache.v_cache[kv_pos_off + j] = cache.v_buf[j]
-            }
-
-            // Incremental Causal GQA against cached 0..=pos
-            for j in 0..d { cache.attn_buf[j] = 0.0 }
-            for h_idx in 0..n_heads {
-                let kvh: u64 = h_idx / group_size
-                let qh_off: u64 = h_idx * head_dim
-                let kvh_off: u64 = kvh * head_dim
-                let max_s: f32 = std.f32.NEG_INFINITY
-                for t_idx in 0..=pos {
-                    let kj: u64 = slot_base + t_idx * kv_dim + kvh_off
-                    let dot: f32 = 0.0
-                    for dm in 0..head_dim {
-                        dot += cache.q_buf[qh_off + dm] * cache.k_cache[kj + dm]
+                    // Append K and V into KV-cache at `pos`
+                    let kv_pos_off: u64 = slot_base + pos * kv_dim
+                    for j in 0..kv_dim {
+                        cache.k_cache[kv_pos_off + j] = cache.k_buf[j]
+                        cache.v_cache[kv_pos_off + j] = cache.v_buf[j]
                     }
-                    let sc: f32 = dot * attn_scale
-                    cache.scores[t_idx] = sc
-                    if sc > max_s { max_s = sc }
+
+                    // Incremental Causal GQA against cached 0..=pos
+                    for j in 0..d { cache.attn_buf[j] = 0.0 }
+                    for h_idx in 0..n_heads {
+                        let kvh: u64 = h_idx / group_size
+                        let qh_off: u64 = h_idx * head_dim
+                        let kvh_off: u64 = kvh * head_dim
+                        let max_s: f32 = std.f32.NEG_INFINITY
+                        for t_idx in 0..=pos {
+                            let kj: u64 = slot_base + t_idx * kv_dim + kvh_off
+                            let dot: f32 = 0.0
+                            for dm in 0..head_dim {
+                                dot += cache.q_buf[qh_off + dm] * cache.k_cache[kj + dm]
+                            }
+                            let sc: f32 = dot * attn_scale
+                            cache.scores[t_idx] = sc
+                            if sc > max_s { max_s = sc }
+                        }
+                        let sum_exp: f64 = 0.0
+                        for t_idx in 0..=pos {
+                            let e: f64 = std.f64.exp((cache.scores[t_idx] - max_s).to_f64())
+                            cache.scores[t_idx] = e.to_f32()
+                            sum_exp += e
+                        }
+                        let inv_sum: f32 = (1.0 / sum_exp).to_f32()
+                        for t_idx in 0..=pos {
+                            let p: f32 = cache.scores[t_idx] * inv_sum
+                            let vj: u64 = slot_base + t_idx * kv_dim + kvh_off
+                            for dm in 0..head_dim {
+                                cache.attn_buf[qh_off + dm] += p * cache.v_cache[vj + dm]
+                            }
+                        }
+                    }
                 }
-                let sum_exp: f64 = 0.0
-                for t_idx in 0..=pos {
-                    let e: f64 = std.f64.exp((cache.scores[t_idx] - max_s).to_f64())
-                    cache.scores[t_idx] = e.to_f32()
-                    sum_exp += e
+                .FixedDelta { beta, decay } => {
+                    let b_data: [f32] = store.params[beta.id].data.data
+                    let d_data: [f32] = store.params[decay.id].data.data
+                    for h_idx in 0..n_heads {
+                        let h_off: u64 = h_idx * head_dim
+                        let s_off: u64 = st_base + h_idx * hd2
+                        let beta_h: f32 = sig_f32_kv(b_data[h_idx])
+                        let lam_h: f32 = 0.25 * sig_f32_kv(d_data[h_idx])
+                        let k_sq: f32 = 0.0
+                        for i in 0..head_dim {
+                            let kv: f32 = cache.k_buf[h_off + i]
+                            k_sq += kv * kv
+                        }
+                        let r_k: f32 = 1.0 / std.f32.sqrt(k_sq + 1e-6)
+                        for i in 0..head_dim { cache.khat_buf[i] = cache.k_buf[h_off + i] * r_k }
+                        for j in 0..head_dim {
+                            let pred: f32 = 0.0
+                            for i in 0..head_dim { pred += cache.state_cache[s_off + i * head_dim + j] * cache.khat_buf[i] }
+                            cache.aux_buf[j] = cache.v_buf[h_off + j] - pred
+                        }
+                        let alpha: f32 = 1.0 - lam_h
+                        for i in 0..head_dim {
+                            let ki_eta: f32 = beta_h * cache.khat_buf[i]
+                            let s_row: u64 = s_off + i * head_dim
+                            for j in 0..head_dim {
+                                cache.state_cache[s_row + j] = alpha * cache.state_cache[s_row + j] + ki_eta * cache.aux_buf[j]
+                            }
+                        }
+                        for j in 0..head_dim {
+                            let acc: f32 = 0.0
+                            for i in 0..head_dim { acc += cache.state_cache[s_off + i * head_dim + j] * cache.q_buf[h_off + i] }
+                            cache.attn_buf[h_off + j] = acc
+                        }
+                    }
                 }
-                let inv_sum: f32 = (1.0 / sum_exp).to_f32()
-                for t_idx in 0..=pos {
-                    let p: f32 = cache.scores[t_idx] * inv_sum
-                    let vj: u64 = slot_base + t_idx * kv_dim + kvh_off
-                    for dm in 0..head_dim {
-                        cache.attn_buf[qh_off + dm] += p * cache.v_cache[vj + dm]
+                .SurpriseDelta { beta, decay, thresh } => {
+                    let b_data: [f32] = store.params[beta.id].data.data
+                    let d_data: [f32] = store.params[decay.id].data.data
+                    let t_data: [f32] = store.params[thresh.id].data.data
+                    for h_idx in 0..n_heads {
+                        let h_off: u64 = h_idx * head_dim
+                        let s_off: u64 = st_base + h_idx * hd2
+                        let beta_h: f32 = sig_f32_kv(b_data[h_idx])
+                        let lam_h: f32 = 0.25 * sig_f32_kv(d_data[h_idx])
+                        let tau_h: f32 = sig_f32_kv(t_data[h_idx])
+                        let k_sq: f32 = 0.0
+                        for i in 0..head_dim {
+                            let kv: f32 = cache.k_buf[h_off + i]
+                            k_sq += kv * kv
+                        }
+                        let r_k: f32 = 1.0 / std.f32.sqrt(k_sq + 1e-6)
+                        for i in 0..head_dim { cache.khat_buf[i] = cache.k_buf[h_off + i] * r_k }
+                        let e_sq: f32 = 0.0
+                        for j in 0..head_dim {
+                            let pred: f32 = 0.0
+                            for i in 0..head_dim { pred += cache.state_cache[s_off + i * head_dim + j] * cache.khat_buf[i] }
+                            let ej: f32 = cache.v_buf[h_off + j] - pred
+                            cache.aux_buf[j] = ej
+                            e_sq += ej * ej
+                        }
+                        let s_t: f32 = std.f32.sqrt(e_sq * inv_hd + 1e-6)
+                        let gate: f32 = sig_f32_kv(sharp * (s_t - tau_h))
+                        let eta: f32 = beta_h * gate
+                        let alpha: f32 = 1.0 - lam_h * gate
+                        for i in 0..head_dim {
+                            let ki_eta: f32 = eta * cache.khat_buf[i]
+                            let s_row: u64 = s_off + i * head_dim
+                            for j in 0..head_dim {
+                                cache.state_cache[s_row + j] = alpha * cache.state_cache[s_row + j] + ki_eta * cache.aux_buf[j]
+                            }
+                        }
+                        for j in 0..head_dim {
+                            let acc: f32 = 0.0
+                            for i in 0..head_dim { acc += cache.state_cache[s_off + i * head_dim + j] * cache.q_buf[h_off + i] }
+                            cache.attn_buf[h_off + j] = acc
+                        }
+                    }
+                }
+                .GatedDeltaNet2 { w_alpha, w_erase, w_write } => {
+                    Compute.matmul_into(cache.norm_buf.view_of()[0..d], store.params[w_alpha.weight.id].data.data, 1, d, d, mut cache.alpha_buf.slice_mut(0, d))?
+                    Compute.matmul_into(cache.norm_buf.view_of()[0..d], store.params[w_erase.weight.id].data.data, 1, d, d, mut cache.erase_buf.slice_mut(0, d))?
+                    Compute.matmul_into(cache.norm_buf.view_of()[0..d], store.params[w_write.weight.id].data.data, 1, d, d, mut cache.write_buf.slice_mut(0, d))?
+                    if w_alpha.bias is .Some(bid) { let bv: [f32] = store.params[bid.id].data.data; for j in 0..d { cache.alpha_buf[j] += bv[j] } }
+                    if w_erase.bias is .Some(bid) { let bv: [f32] = store.params[bid.id].data.data; for j in 0..d { cache.erase_buf[j] += bv[j] } }
+                    if w_write.bias is .Some(bid) { let bv: [f32] = store.params[bid.id].data.data; for j in 0..d { cache.write_buf[j] += bv[j] } }
+                    for h_idx in 0..n_heads {
+                        let h_off: u64 = h_idx * head_dim
+                        let s_off: u64 = st_base + h_idx * hd2
+                        let k_sq: f32 = 0.0
+                        for i in 0..head_dim {
+                            let kv: f32 = cache.k_buf[h_off + i]
+                            k_sq += kv * kv
+                        }
+                        let r_k: f32 = 1.0 / std.f32.sqrt(k_sq + 1e-6)
+                        for i in 0..head_dim {
+                            cache.khat_buf[i] = cache.k_buf[h_off + i] * r_k
+                            cache.bvec_buf[i] = sig_f32_kv(cache.erase_buf[h_off + i])
+                            let ai: f32 = sig_f32_kv(cache.alpha_buf[h_off + i])
+                            let s_row: u64 = s_off + i * head_dim
+                            for j in 0..head_dim { cache.state_cache[s_row + j] *= ai }
+                        }
+                        for j in 0..head_dim {
+                            let u_j: f32 = 0.0
+                            for i in 0..head_dim {
+                                u_j += (cache.bvec_buf[i] * cache.khat_buf[i]) * cache.state_cache[s_off + i * head_dim + j]
+                            }
+                            let w_j: f32 = sig_f32_kv(cache.write_buf[h_off + j])
+                            cache.aux_buf[j] = w_j * cache.v_buf[h_off + j] - u_j
+                        }
+                        for i in 0..head_dim {
+                            let ki: f32 = cache.khat_buf[i]
+                            let s_row: u64 = s_off + i * head_dim
+                            for j in 0..head_dim { cache.state_cache[s_row + j] += ki * cache.aux_buf[j] }
+                        }
+                        for j in 0..head_dim {
+                            let acc: f32 = 0.0
+                            for i in 0..head_dim { acc += cache.state_cache[s_off + i * head_dim + j] * cache.q_buf[h_off + i] }
+                            cache.attn_buf[h_off + j] = acc
+                        }
+                    }
+                }
+                .SurpriseGdn2 { w_alpha, w_erase, w_write, thresh } => {
+                    Compute.matmul_into(cache.norm_buf.view_of()[0..d], store.params[w_alpha.weight.id].data.data, 1, d, d, mut cache.alpha_buf.slice_mut(0, d))?
+                    Compute.matmul_into(cache.norm_buf.view_of()[0..d], store.params[w_erase.weight.id].data.data, 1, d, d, mut cache.erase_buf.slice_mut(0, d))?
+                    Compute.matmul_into(cache.norm_buf.view_of()[0..d], store.params[w_write.weight.id].data.data, 1, d, d, mut cache.write_buf.slice_mut(0, d))?
+                    if w_alpha.bias is .Some(bid) { let bv: [f32] = store.params[bid.id].data.data; for j in 0..d { cache.alpha_buf[j] += bv[j] } }
+                    if w_erase.bias is .Some(bid) { let bv: [f32] = store.params[bid.id].data.data; for j in 0..d { cache.erase_buf[j] += bv[j] } }
+                    if w_write.bias is .Some(bid) { let bv: [f32] = store.params[bid.id].data.data; for j in 0..d { cache.write_buf[j] += bv[j] } }
+                    let t_data: [f32] = store.params[thresh.id].data.data
+                    for h_idx in 0..n_heads {
+                        let h_off: u64 = h_idx * head_dim
+                        let s_off: u64 = st_base + h_idx * hd2
+                        let tau_h: f32 = sig_f32_kv(t_data[h_idx])
+                        let k_sq: f32 = 0.0
+                        for i in 0..head_dim {
+                            let kv: f32 = cache.k_buf[h_off + i]
+                            k_sq += kv * kv
+                        }
+                        let r_k: f32 = 1.0 / std.f32.sqrt(k_sq + 1e-6)
+                        for i in 0..head_dim {
+                            cache.khat_buf[i] = cache.k_buf[h_off + i] * r_k
+                            cache.bvec_buf[i] = sig_f32_kv(cache.erase_buf[h_off + i])
+                        }
+                        let d_sq: f32 = 0.0
+                        for j in 0..head_dim {
+                            let pred: f32 = 0.0
+                            for i in 0..head_dim { pred += cache.state_cache[s_off + i * head_dim + j] * cache.khat_buf[i] }
+                            let dj: f32 = cache.v_buf[h_off + j] - pred
+                            d_sq += dj * dj
+                        }
+                        let s_t: f32 = std.f32.sqrt(d_sq * inv_hd + 1e-6)
+                        let gate: f32 = sig_f32_kv(sharp * (s_t - tau_h))
+                        for i in 0..head_dim {
+                            let al: f32 = sig_f32_kv(cache.alpha_buf[h_off + i])
+                            let ai: f32 = 1.0 - (1.0 - al) * gate
+                            let s_row: u64 = s_off + i * head_dim
+                            for j in 0..head_dim { cache.state_cache[s_row + j] *= ai }
+                        }
+                        for j in 0..head_dim {
+                            let u_j: f32 = 0.0
+                            for i in 0..head_dim {
+                                u_j += (cache.bvec_buf[i] * cache.khat_buf[i]) * cache.state_cache[s_off + i * head_dim + j]
+                            }
+                            let w_j: f32 = sig_f32_kv(cache.write_buf[h_off + j])
+                            cache.aux_buf[j] = w_j * cache.v_buf[h_off + j] - u_j
+                        }
+                        for i in 0..head_dim {
+                            let ki: f32 = cache.khat_buf[i]
+                            let s_row: u64 = s_off + i * head_dim
+                            for j in 0..head_dim { cache.state_cache[s_row + j] += ki * cache.aux_buf[j] }
+                        }
+                        for j in 0..head_dim {
+                            let acc: f32 = 0.0
+                            for i in 0..head_dim { acc += cache.state_cache[s_off + i * head_dim + j] * cache.q_buf[h_off + i] }
+                            cache.attn_buf[h_off + j] = acc
+                        }
                     }
                 }
             }
@@ -316,6 +534,22 @@ pub fn MiniGpt.step_cached(
                 mut cache.ffn_buf.slice_mut(0, d)
             )?
             for j in 0..d { cache.h[j] += res_scale * cache.ffn_buf[j] }
+        }
+
+        // Causal per-token InfiLoop streaming attention residual when enabled
+        if loop_idx > 0 && model.loop_scorer is .Some(sc_lin) {
+            let sw: [f32] = store.params[sc_lin.weight.id].data.data
+            let sc: f32 = 0.0
+            for j in 0..d { sc += cache.h[j] * sw[j] }
+            if sc_lin.bias is .Some(bid) { sc += store.params[bid.id].data.data[0] }
+            let clamped: f32 = std.f32.clamp(sc, -4.0, 4.0)
+            let e_t: f32 = std.f32.exp(clamped)
+            let d_new: f32 = infi_beta * infi_denom + e_t
+            let gamma: f32 = e_t / d_new
+            infi_denom = d_new
+            for j in 0..d {
+                cache.h[j] = cache.h_prev[j] + gamma * (cache.h[j] - cache.h_prev[j])
+            }
         }
     }
 
