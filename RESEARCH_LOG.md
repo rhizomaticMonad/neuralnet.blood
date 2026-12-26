@@ -124,13 +124,60 @@ To isolate *what* rescued `GatedDeltaNet-2` from the 32-token linear-recurrence 
 
 ---
 
-## Tomorrow-Morning Colab Ultra (A100) Hypotheses (`colab/scale_a100.py`)
+## Experiment 5: Colab A100 Partial Track A Scaling (`small`, ~2M Params, 2026-12-26)
 
-Our CPU experiments proved the mechanism at `9K–16K` params and `32–50` token contexts. Tomorrow on Google Colab Ultra A100, run `colab/scale_a100.py --scale small` (2M params, 384-tok haystack) and `--scale medium` (15M params, 1,536-tok haystack) to test three crisp falsifiable hypotheses:
+**Setup:** NVIDIA A100-SXM4-40GB (`bf16`), `colab/scale_a100.py --scale small --seeds 101 202 303`, `mqar_noise` (128-token haystack, 32 values → random chance = `3.1%`), `1,500` steps × batch `32`. Logged in [`results/20261226_0322_a100_council_v1/track_a/runs_small.jsonl`](results/20261226_0322_a100_council_v1/track_a/runs_small.jsonl).
 
-1. **H1 (Super-Additive Scaling):** Does `GDN2 + InfiLoop + JEPA` maintain its parameter efficiency (`~50%` fewer params) and variance stability over both `CausalGQA` and unlooped `GDN2` at `2M–15M` params and `512–2,048` context?
-2. **H2 (In-Context Novelty Separation):** Does `SurpriseGDN2` pull decisively ahead of `GatedDeltaNet-2` when haystack length scales to `384–1,536` tokens and distractor vocab overlaps with active context?
-3. **H3 (4-Bit Quantization Resilience at Scale):** Does `InfiLoop` weight-sharing + `Q4_0` quantization degrade less or more than unlooped layers on long-context recall?
+| Architecture | Params | Seeds Run | Held-Out Acc (`mean ± std`) | `Q4_0` Acc (`6.36×` smaller) | Mean Wall Time / Seed |
+|---|---:|---:|---:|---:|---:|
+| `causal_gqa` | 1,820,608 | 3 | `37.4% ± 0.6%` | `37.4%` (`0.0%` drop) | `48.6s` |
+| `causal_gqa_jepa` | 1,857,472 | 3 | `36.5% ± 0.8%` | `36.5%` (`0.0%` drop) | `50.1s` |
+| `gdn2` (unlooped 4-L, pre-chunkwise loop) | 2,265,280 | 2 (stopped early) | `3.5% ± 0.2%` *(stuck at chance)* | `3.3%` | `2,467.1s` *(slow Python loop)* |
+
+**Honest Findings:**
+1. **`Q4_0` 4-bit block quantization is lossless at ~2M params:** `causal_gqa` and `causal_gqa_jepa` both compressed **`6.36×`** with **`0.0%`** accuracy loss (`37.4% → 37.4%`, `36.5% → 36.5%`).
+2. **Unlooped `gdn2` failed to break out at 128-tok `mqar_noise` (`3.5%` ≈ `1/32` random chance, `loss = 3.47 ≈ ln 32`):** Just like our 32-tok CPU `MQAR-Boilerplate` cliff, unlooped `GDN2` stalled without `InfiLoop + JEPA`. Additionally, the initial token-by-token Python loop ran `50×` slower than FlashAttention (`2,467s` vs `49s`); we subsequently replaced it with exact block-parallel chunkwise WY solve (`_gdn2_chunkwise`, verified to `1.33e-15` max error in commit `c4b79ec`), ready to test `gdn2_infiloop_jepa` and `surprise_gdn2_infiloop_jepa` at A100 speed!
+
+---
+
+## Experiment 6: Colab A100 4-Expert Mind Council & Arrow MoE (`a100_council_v1`, 2026-12-26)
+
+**Setup:** NVIDIA A100-SXM4-40GB (`bf16`), 100% public-domain Project Gutenberg texts cleaned & SHA-256 hashed via `minds/build_mind_corpus.py`, trained via `colab/train_mind.py` (Mode A Pure Micro-Mind + Mode B Two-Stage LoRA `r=64, alpha=128` on `Qwen/Qwen2.5-7B-Instruct`: 200 CPT steps + 90 completion-only Socratic SFT steps on 70 grounded dialogues + 8% anchor), then merged into a zero-shot Arrow Mixture-of-Minds Council (`colab/council_arrow.py`). Full artifacts archived in [`results/20261226_0322_a100_council_v1/track_b/`](results/20261226_0322_a100_council_v1/track_b/).
+
+### Mode A — Pure From-Scratch Micro-Mind (`dubois_causal_gqa`)
+- **Spec:** `11,015,808` params, author-pure 2,048-vocab BPE (`527,898` train tokens, `18,317` val tokens), `1,200` steps in `55.0s` (`23 it/s`).
+- **Metrics:** Best held-out `val_ce = 4.0893` (`val_ppl = 59.70`) at step `240`, after which the 11M model memorized the 303K-word corpus (`step 1200`: `train_ce = 0.2537`, `val_ce = 6.4204`).
+- **Bug caught:** Sample printout used the final step-1200 weights instead of reloading the saved step-240 best checkpoint (trivial 3-line fix).
+
+### Mode B — 4 Independent Conversational Mind Experts (`Qwen2.5-7B-Instruct` LoRA, `2.08%` Trainable Params)
+
+| Mind Expert | Clean Words | Stage-1 CPT `val_ppl` (Before → After) | Perplexity Drop | Stage-2 SFT Final Loss | Corporate-Slop Leaks (All 3 Systems) |
+|---|---:|---:|---:|---:|---:|
+| **W. E. B. Du Bois (`dubois`)** | 303,366 | `21.95 → 16.03` | **`-27.0%`** | `0.1486` | `0 / 6` |
+| **C. G. Jung (`jung`)** | 336,871 | `20.14 → 13.82` | **`-31.4%`** | `0.1082` | `0 / 6` |
+| **Marcus Aurelius (`marcus_aurelius`)** | 57,422 | `14.79 → 3.47` | **`-76.5%`** | `0.1403` | `0 / 6` |
+| **Frances E. W. Harper (`harper`)** | 93,179 | `16.50 → 6.79` | **`-58.8%`** | `0.0584` | `0 / 6` |
+
+### Gate B3 Blind 3-Way Evaluation (`A` Base+Prompt vs `B` Base+RAG vs `C` Mind Expert LoRA+RAG) — Honest Findings
+
+1. **Smoking-Gun Anti-Contamination Proof (`harper` GP-01):**
+   In **(A) Base+Prompt**, `Qwen2.5-7B-Instruct` **hallucinated Frederick Douglass's famous 1852 speech into Frances Harper's mouth** (*"when I stood before a nation and said, 'What to the slave is the 4th of July?'"*). Prompting alone fails dangerously on historically under-represented writers. By contrast, **(C) Mind Expert LoRA + SQLite RAG** stayed 100% true to Harper's own voice and imagery (*"In this age where every shadow is a advertisement and every sound a siren, we must retreat to the quiet corners of our souls."*).
+2. **Authentic Cadence vs. ChatGPT Essay Templates:**
+   Across all 4 minds, **(A)** and **(B)** routinely fell into verbose 4-paragraph assistant templates (*"First... Second... Remember..."*) that truncated mid-sentence at the token budget, whereas **(C)** delivered complete, compact, grounded responses (e.g., Marcus GP-04 naturally integrated a verbatim *Meditations* quote without prompt-stuffing).
+3. **Honest Flaw #1 — Fictional Character-Name Bleed & Retrieval Off-Topic Drift:**
+   Because Stage-2 SFT dialogues were synthesized tightly from random passages—including novels (*The Quest of the Silver Fleece*, *Iola Leroy*)—**(C)** and the Council occasionally addressed the user as a fictional character (*"O Zora"* in Du Bois GP-01, *"Marie"* in Harper GP-02, *"Dr. Gresham's passing"* in Council GP-05) or latched onto an off-topic BM25 passage (*"incest barrier"* in Jung GP-04). **Fix:** Explicitly forbid adopting fictional character names in the SFT synthesis prompt, tag/downweight fiction vs. essays in passage retrieval, and add a minimum BM25 relevance threshold.
+4. **Honest Flaw #2 — Flat Arrow Council Routing (`~25%` Across All 4 Experts) & PEFT Arrow Fallback:**
+   In [`track_b/council/lineage.json`](results/20261226_0322_a100_council_v1/track_b/council/lineage.json), all 4 experts received nearly uniform `0.245–0.260` weights across every golden prompt because cosine-similarity softmax temperature was too warm (flattening small cosine spreads into ~25% each), and `native_peft_arrow_ran` was `false` (fell back to weighted LoRA merge). **Fix:** Z-score / sharpen router softmax temperature (`tau ≈ 0.05`) in `colab/council_arrow.py` so prompts genuinely snap onto the relevant thinkers, and inspect the PEFT `ArrowConfig` fallback reason.
+
+---
+
+## Next Colab Ultra (A100) Runs & Hypotheses
+
+Our CPU experiments proved the mechanism at `9K–16K` params and `32–50` token contexts, and `a100_council_v1` validated our end-to-end 4-Mind Expert pipeline while pinpointing two high-leverage fixes:
+
+1. **H1 (Super-Additive Scaling with Fast Chunkwise `GDN2`):** Re-run `colab/scale_a100.py --scale small` (now with exact block-parallel `_gdn2_chunkwise` from `c4b79ec`) to test whether `gdn2_infiloop_jepa` rescues the `3.5%` unlooped `gdn2` cliff at `2M` params and beats `causal_gqa` (`37.4%`).
+2. **H2 (In-Context Novelty Separation):** Test whether `surprise_gdn2_infiloop_jepa` pulls ahead of `gdn2_infiloop_jepa` at `128–1,536` token contexts where distractor vocab overlaps with active context.
+3. **H3 (Sharp Arrow Council + Clean Essay-First SFT):** Fix the Arrow router temperature (`tau ≈ 0.05`) + PEFT `ArrowConfig` branch in `colab/council_arrow.py`, add fictional-character guardrails in `colab/train_mind.py`, and test interactive voice/text sessions in `colab/Playground_Studio.ipynb`.
 
 ---
 
