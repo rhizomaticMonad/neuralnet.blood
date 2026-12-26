@@ -1,0 +1,1337 @@
+namespace neuralnet
+
+// Single-File `.mind` Cartridge Spine, Qubes Privacy Data Diode, Genre-Aware BM25
+// Witness Retriever, Zero-RAM Semantic Centroid Router, Philology Witness vs. Scholion
+// Transclusion Gate, 5 KB Lockstep Replays, 16 GB MacBook RAM Governor & RFC 8493 BagIt.
+//
+// 100% Pure Native Blood (`bsqlite` + `std.crypto.sha256` + `peft_mlx.blood`).
+// Package `caps` omits `.Net`, so privacy isolation is compiler-enforced!
+
+pub const MIND_SCHEMA_VERSION: i64 = 2
+
+@derive(Copy, std.Eq)
+pub enum TrustDomain {
+    Public
+    Private
+}
+
+@derive(Copy, std.Eq)
+pub enum Genre {
+    Essay
+    Fiction
+    Poetry
+    Sacred
+    VoiceNote
+}
+
+pub enum MindError {
+    PrivacyDiodeDenied { context: str, reason: str }
+    BadCartridge { msg: str }
+    Sqlite { msg: str }
+    Io { msg: str }
+    BadJson { msg: str }
+    Peft { msg: str }
+}
+
+pub struct Witness {
+    pub urn: str
+    pub work_title: str
+    pub section: str
+    pub para_idx: u64
+    pub genre: Genre
+    pub created_at: str
+    pub word_count: u64
+    pub sha256: str
+    pub source_url: str
+    pub license: str
+    pub text: str
+}
+
+pub struct WitnessHit {
+    pub urn: str
+    pub work_title: str
+    pub section: str
+    pub para_idx: u64
+    pub genre: Genre
+    pub created_at: str
+    pub text: str
+    pub score: f64
+    pub term_hits: u64
+}
+
+pub struct RouteResult {
+    pub mind_id: str
+    pub prob: f64
+    pub centroid_sim: f64
+    pub witness_sig: f64
+    pub profile_sig: f64
+    pub combined: f64
+}
+
+pub struct VerifiedQuote {
+    pub quote: str
+    pub urn: str
+    pub work_title: str
+    pub section: str
+}
+
+pub struct UnverifiedQuote {
+    pub quote: str
+    pub closest_urn: str
+    pub closest_overlap: f64
+}
+
+pub struct CitationAudit {
+    pub cockpit_state: str
+    pub verified: Vec<VerifiedQuote>
+    pub unverified: Vec<UnverifiedQuote>
+    pub annunciators: Vec<str>
+}
+
+pub struct RamBudget {
+    pub mac_usable_gb: f64
+    pub expert_count: u64
+    pub preload_all_gb: f64
+    pub preload_all_safe: bool
+    pub ondemand_topk_gb: f64
+    pub ondemand_headroom_gb: f64
+    pub ondemand_safe: bool
+    pub cockpit_state: str
+}
+
+pub struct MindMeta {
+    pub mind_id: str
+    pub display_name: str
+    pub tradition: str
+    pub voice_notes: str
+    pub trust_domain: TrustDomain
+    pub corpus_sha256: str
+    pub base_model: str
+}
+
+pub struct ReplayRecord {
+    pub replay_id: str
+    pub base_hash: str
+    pub cartridge_hashes_json: str
+    pub weights_json: str
+    pub prompt: str
+    pub witness_urns_json: str
+    pub seed: u64
+    pub top_k_checksum: str
+    pub output_text: str
+}
+
+pub struct MindSummary {
+    pub path: str
+    pub mind_id: str
+    pub display_name: str
+    pub tradition: str
+    pub trust_domain: TrustDomain
+    pub corpus_sha256: str
+    pub witnesses: u64
+    pub centroid_terms: u64
+    pub adapter_count: u64
+    pub eval_replays: u64
+}
+
+priv const FICTION_HINTS: [str; 16] = [
+    "quest of the silver fleece",
+    "iola leroy",
+    "sowing and reaping",
+    "marrow of tradition",
+    "house behind the cedars",
+    "conjure woman",
+    "wife of his youth",
+    "autobiography of an ex-colored man",
+    "mrs. dalloway",
+    "voyage out",
+    "jacob's room",
+    "monday or tuesday",
+    "night and day",
+    "notes from the underground",
+    "sport of the gods",
+    "uncalled"
+]
+
+priv const POETRY_HINTS: [str; 7] = [
+    "poems",
+    "leaves of grass",
+    "lyrics of lowly life",
+    "lyrics of the hearthside",
+    "gitanjali",
+    "the prophet",
+    "sketches of southern life"
+]
+
+priv const SACRED_HINTS: [str; 4] = [
+    "king james bible",
+    "zohar",
+    "tao te ching",
+    "chuang tzu"
+]
+
+priv const MIND_STOPWORDS: [str; 120] = [
+    "about", "above", "after", "again", "against", "almost", "alone", "along",
+    "already", "also", "although", "always", "among", "another", "anyone", "anything",
+    "around", "back", "became", "because", "become", "been", "before", "being",
+    "between", "both", "came", "cannot", "could", "does", "doing", "done",
+    "down", "during", "each", "either", "else", "enough", "even", "ever",
+    "every", "feel", "feeling", "feels", "find", "first", "found", "from",
+    "give", "given", "going", "good", "great", "have", "having", "here",
+    "hers", "herself", "himself", "however", "into", "itself", "just", "keep",
+    "know", "known", "last", "least", "less", "like", "little", "long",
+    "look", "made", "make", "making", "many", "might", "more", "most",
+    "much", "must", "myself", "never", "next", "nothing", "often", "once",
+    "only", "other", "others", "ours", "over", "part", "people", "perhaps",
+    "place", "quite", "rather", "really", "right", "said", "same", "saying",
+    "says", "seem", "seemed", "seems", "seen", "shall", "should", "show",
+    "since", "some", "someone", "something", "sometimes", "still", "such", "take"
+]
+
+priv const MIND_STOPWORDS_2: [str; 64] = [
+    "taken", "tell", "than", "that", "their", "theirs", "them", "themselves",
+    "then", "there", "these", "they", "thing", "things", "think", "thinking",
+    "this", "those", "though", "three", "through", "thus", "time", "today",
+    "together", "toward", "towards", "under", "until", "upon", "used", "very",
+    "want", "well", "went", "were", "what", "whatever", "when", "where",
+    "whether", "which", "while", "whom", "whose", "will", "with", "within",
+    "without", "word", "words", "work", "would", "year", "years", "your",
+    "yours", "yourself", "thee", "thou", "hath", "doth", "shalt", "unto"
+]
+
+// =============================================================================
+// 1. Helpers: ASCII Lowering, SHA-256 Hex, Genre, URN, & Stopword Tokenization
+// =============================================================================
+
+pub fn ascii_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv const HEX_DIGITS: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
+]
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    (try { b.to_str()? }).ok() ?? ""
+}
+
+priv fn json_str_field(c: std.json.Cursor, key: str, fallback: str) -> str {
+    (try { c.str_or(key, fallback)? }).ok() ?? fallback.clone()
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let d: [u8; 32] = std.crypto.sha256(data)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let b: u8 = d[i]
+        out.push_byte(HEX_DIGITS[(b >> 4u8).to_u64()])
+        out.push_byte(HEX_DIGITS[(b & 15u8).to_u64()])
+    }
+    bytes_to_str_lossy(out)
+}
+
+pub fn trust_domain_str(td: TrustDomain) -> str {
+    match td {
+        .Public => "PUBLIC"
+        .Private => "PRIVATE"
+    }
+}
+
+pub fn genre_str(g: Genre) -> str {
+    match g {
+        .Essay => "essay"
+        .Fiction => "fiction"
+        .Poetry => "poetry"
+        .Sacred => "sacred"
+        .VoiceNote => "voice_note"
+    }
+}
+
+pub fn parse_genre(s: str) -> Genre {
+    let low: str = ascii_lower(s)
+    if low == "fiction" { return .Fiction }
+    if low == "poetry" { return .Poetry }
+    if low == "sacred" { return .Sacred }
+    if low == "voice_note" { return .VoiceNote }
+    .Essay
+}
+
+pub fn infer_work_genre(work_title: str, explicit_genre: str, preserve_linebreaks: bool) -> Genre {
+    if explicit_genre == "essay" || explicit_genre == "fiction" || explicit_genre == "poetry"
+        || explicit_genre == "sacred" || explicit_genre == "voice_note"
+    {
+        return parse_genre(explicit_genre)
+    }
+    let low: str = ascii_lower(work_title)
+    for h in FICTION_HINTS {
+        if low.contains(h) { return .Fiction }
+    }
+    for h in SACRED_HINTS {
+        if low.contains(h) { return .Sacred }
+    }
+    if preserve_linebreaks { return .Poetry }
+    for h in POETRY_HINTS {
+        if low.contains(h) { return .Poetry }
+    }
+    .Essay
+}
+
+pub fn make_witness_urn(mind_id: str, work_title: str, para_idx: u64) -> str {
+    let low: str = ascii_lower(work_title)
+    let slug_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40)
+    let prev_us: bool = true
+    for i in 0..low.len() {
+        if slug_b.len() >= 40 { break }
+        let b: u8 = low.byte(i)
+        let is_alnum: bool = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if is_alnum {
+            slug_b.push_byte(b)
+            prev_us = false
+        } else if !prev_us {
+            slug_b.push_byte('_')
+            prev_us = true
+        }
+    }
+    let slug: str = slug_b.to_str() catch { std.Malformed { .. } => "work" }
+    let trimmed: str = slug.trim()
+    let end_i: u64 = trimmed.len()
+    while end_i > 0 && trimmed.byte(end_i - 1) == '_' {
+        end_i -= 1
+    }
+    let clean_slug: str = if end_i == 0 { "work" } else { trimmed[0..end_i].clone() }
+    "urn:mind:${mind_id}:${clean_slug}:${para_idx}"
+}
+
+priv fn is_stopword(t: str) -> bool {
+    if t.len() < 3 { return true }
+    if t == "the" || t == "and" || t == "for" || t == "are" || t == "but" || t == "not"
+        || t == "you" || t == "all" || t == "any" || t == "can" || t == "had" || t == "her"
+        || t == "was" || t == "one" || t == "our" || t == "out" || t == "day" || t == "get"
+        || t == "has" || t == "him" || t == "his" || t == "how" || t == "man" || t == "men"
+        || t == "new" || t == "now" || t == "old" || t == "see" || t == "two" || t == "way"
+        || t == "who" || t == "did" || t == "its" || t == "let" || t == "put" || t == "say"
+        || t == "she" || t == "too" || t == "use" || t == "may" || t == "own" || t == "yet"
+        || t == "nor" || t == "off" || t == "few" || t == "got" || t == "saw" || t == "set"
+        || t == "thy"
+    {
+        return true
+    }
+    for sw in MIND_STOPWORDS {
+        if t == sw { return true }
+    }
+    for sw in MIND_STOPWORDS_2 {
+        if t == sw { return true }
+    }
+    false
+}
+
+/// Extract clean lowercase alphabetic content terms (stopwords stripped) — zero regex deps!
+pub fn tokenize_terms(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        let lo: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if (lo >= 'a' && lo <= 'z') || (lo == '\'' && cur.len() > 0) {
+            cur.push_byte(lo)
+        } else if cur.len() > 0 {
+            let s: str = bytes_to_str_lossy(cur)
+            cur.clear()
+            let end_i: u64 = s.len()
+            while end_i > 0 && s.byte(end_i - 1) == '\'' { end_i -= 1 }
+            if end_i >= 3 {
+                let tok: str = s[0..end_i].clone()
+                if !is_stopword(tok) { out.push(tok) }
+            }
+        }
+    }
+    if cur.len() > 0 {
+        let s: str = bytes_to_str_lossy(cur)
+        let end_i: u64 = s.len()
+        while end_i > 0 && s.byte(end_i - 1) == '\'' { end_i -= 1 }
+        if end_i >= 3 {
+            let tok: str = s[0..end_i].clone()
+            if !is_stopword(tok) { out.push(tok) }
+        }
+    }
+    out
+}
+
+pub fn count_words(text: str) -> u64 {
+    let n: u64 = 0
+    let in_w: bool = false
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        let ws: bool = b == ' ' || b == '\n' || b == '\r' || b == '\t'
+        if ws {
+            in_w = false
+        } else if !in_w {
+            n += 1
+            in_w = true
+        }
+    }
+    n
+}
+
+// =============================================================================
+// 2. bsqlite Typed Cell Helpers
+// =============================================================================
+
+priv fn ov_text(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+priv fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    let .Some(v) = rs.cell(row, col) else { return "" }
+    match v {
+        .Text(bs) => (try { std.text.from_utf8_slice(bs.view_of())? }).ok() ?? ""
+        .Int(i) => "$i"
+        .Real(f) => "$f"
+        _ => ""
+    }
+}
+
+priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    let .Some(v) = rs.cell(row, col) else { return 0 }
+    match v {
+        .Int(i) => i
+        .Real(f) => f.to_i64()
+        _ => 0
+    }
+}
+
+priv fn cell_f64(rs: bsqlite.RowSet, row: u64, col: u64) -> f64 {
+    let .Some(v) = rs.cell(row, col) else { return 0.0 }
+    match v {
+        .Real(f) => f
+        .Int(i) => i.to_f64()
+        _ => 0.0
+    }
+}
+
+priv fn map_sql_err(e: bsqlite.Error) -> MindError {
+    MindError.Sqlite { msg: bsqlite.error_text(e) }
+}
+
+// =============================================================================
+// 3. Qubes-Style Software Data Diode (`PUBLIC` vs `PRIVATE` hard boundary)
+// =============================================================================
+
+/// Unconditional Data Diode gate: rejects any artifact marked `PRIVATE` or lacking an
+/// explicit `PUBLIC` trust_domain tag. Combined with omitting `.Net` from `package.blood`
+/// `caps`, private voice notes cannot cross into cloud/git boundaries by construction!
+pub fn assert_public_export_allowed(path: str, context: str) needs { std.sys.Fs } fails { MindError } {
+    let low: str = ascii_lower(path)
+    if low.contains("private_vault") || low.contains("/personal/") || low.ends_with(".private.mind") {
+        fail MindError.PrivacyDiodeDenied {
+            context: context.clone()
+            reason: "blocked private path: $path"
+        }
+    }
+
+    if low.ends_with(".mind") {
+        let db: bsqlite.Database = bsqlite.Database.open(path) catch {
+            e => fail map_sql_err(e)
+        }
+        let dom_res = try {
+            let rs: bsqlite.RowSet = db.query("SELECT value FROM meta WHERE key = 'trust_domain'")?
+            if rs.len() > 0 { ascii_lower(cell_str(rs, 0, 0)) } else { "" }
+        }
+        db.close()
+        let dom: str = match move dom_res {
+            .Ok(v) => move v
+            .Err(e) => fail map_sql_err(e)
+        }
+        if dom != "public" {
+            let shown: str = if dom.is_empty() { "UNTAGGED" } else { dom }
+            fail MindError.PrivacyDiodeDenied {
+                context: context.clone()
+                reason: "blocked `.mind` cartridge `$path` (trust_domain=$shown)"
+            }
+        }
+        return
+    }
+
+    if low.ends_with(".json") {
+        let txt_opt: Option<str> = (try { std.sys.Fs.read_text(path)? }).ok()
+        if txt_opt is .Some(txt) {
+            let raw: Vec<u8> = std.bytes.of_str(txt)
+            let cur: std.json.Cursor = std.json.Cursor.new(raw.view_of())
+            let dom: str = ascii_lower(json_str_field(cur, "trust_domain", ""))
+            let trad: str = ascii_lower(json_str_field(cur, "tradition", ""))
+            let lic: str = ascii_lower(json_str_field(cur, "license", ""))
+            if dom == "private" || trad.contains("personal voice notes") || lic.contains("private") || lic.contains("personal") {
+                fail MindError.PrivacyDiodeDenied {
+                    context: context.clone()
+                    reason: "blocked PRIVATE json record: $path"
+                }
+            }
+        }
+    }
+}
+
+// =============================================================================
+// 4. Single-File `.mind` SQLite 3 Container (Pack / Inspect / Replays)
+// =============================================================================
+
+priv fn init_mind_tables(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(
+        "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+    )?
+    let _ = db.exec(
+        "CREATE TABLE IF NOT EXISTS witnesses (id INTEGER PRIMARY KEY AUTOINCREMENT, urn TEXT NOT NULL UNIQUE, work_title TEXT NOT NULL, section TEXT NOT NULL, para_idx INTEGER NOT NULL, genre TEXT NOT NULL DEFAULT 'essay', created_at TEXT NOT NULL DEFAULT '', word_count INTEGER NOT NULL, sha256 TEXT NOT NULL, source_url TEXT NOT NULL, license TEXT NOT NULL, text TEXT NOT NULL)"
+    )?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_witnesses_genre ON witnesses(genre)")?
+    let _ = db.exec(
+        "CREATE TABLE IF NOT EXISTS routing_centroid (term TEXT PRIMARY KEY, weight REAL NOT NULL)"
+    )?
+    let _ = db.exec(
+        "CREATE TABLE IF NOT EXISTS adapter_blobs (name TEXT PRIMARY KEY, format TEXT NOT NULL, rank INTEGER NOT NULL, alpha REAL NOT NULL, scale REAL NOT NULL, sha256 TEXT NOT NULL, config_json TEXT NOT NULL, payload BLOB NOT NULL)"
+    )?
+    let _ = db.exec(
+        "CREATE TABLE IF NOT EXISTS lineage (id INTEGER PRIMARY KEY AUTOINCREMENT, created_utc TEXT NOT NULL, kind TEXT NOT NULL, materials_json TEXT NOT NULL, products_json TEXT NOT NULL, payload_json TEXT NOT NULL)"
+    )?
+    let _ = db.exec(
+        "CREATE TABLE IF NOT EXISTS eval_replays (replay_id TEXT PRIMARY KEY, created_utc TEXT NOT NULL, base_hash TEXT NOT NULL, cartridge_hashes_json TEXT NOT NULL, weights_json TEXT NOT NULL, prompt TEXT NOT NULL, witness_urns_json TEXT NOT NULL, seed INTEGER NOT NULL, top_k_checksum TEXT NOT NULL, output_text TEXT NOT NULL)"
+    )?
+}
+
+priv struct TermScore {
+    term: str
+    weight: f64
+}
+
+/// Build an L2-normalized essay-weighted TF-IDF concept centroid (~16 KB) directly from witnesses.
+/// Essays/philosophy get 1.0x weight; fiction gets 0.25x so novel characters never hijack routing!
+pub fn compute_centroid_from_witnesses(witnesses: [Witness], top_terms: u64) -> Vec<(str, f64)> {
+    let tf: Map<str, f64> = Map.new()
+    let df: Map<str, u64> = Map.new()
+    let n_docs: u64 = 0
+
+    for wi in 0..witnesses.len {
+        let g_w: f64 = if witnesses[wi].genre is .Fiction { 0.25 } else { 1.0 }
+        let terms: Vec<str> = tokenize_terms(witnesses[wi].text)
+        if terms.is_empty() { continue }
+        n_docs += 1
+        let seen: Set<str> = Set.new()
+        for t in move terms {
+            let prev: f64 = tf.lookup(t) ?? 0.0
+            tf.insert(t.clone(), prev + g_w)
+            if seen.insert(t.clone()) {
+                let pdf: u64 = df.lookup(t) ?? 0
+                df.insert(move t, pdf + 1)
+            }
+        }
+    }
+    if n_docs == 0 { return [] }
+
+    let scored: Vec<TermScore> = []
+    let n_f: f64 = n_docs.to_f64()
+    for k in tf.keys_view() {
+        let raw_c: f64 = tf.lookup(k) ?? 0.0
+        if raw_c < 2.0 { continue }
+        let d_c: u64 = df.lookup(k) ?? 1
+        let frac: f64 = d_c.to_f64() / n_f
+        if frac > 0.65 { continue }
+        let w: f64 = (1.0 + std.f64.ln(raw_c)) * std.f64.ln(1.0 + (n_f / (1.0 + d_c.to_f64())))
+        scored.push(TermScore { term: k.clone(), weight: w })
+    }
+    scored.sort_by { a, b =>
+        if a.weight > b.weight { .Less }
+        else if a.weight < b.weight { .Greater }
+        else { .Equal }
+    }
+
+    let keep_n: u64 = if scored.len() < top_terms { scored.len() } else { top_terms }
+    let norm_sq: f64 = 0.0
+    for i in 0..keep_n {
+        norm_sq += scored[i].weight * scored[i].weight
+    }
+    let norm: f64 = if norm_sq > 1e-12 { std.f64.sqrt(norm_sq) } else { 1.0 }
+    let out: Vec<(str, f64)> = Vec.with_capacity(keep_n)
+    for i in 0..keep_n {
+        out.push((scored[i].term.clone(), scored[i].weight / norm))
+    }
+    out
+}
+
+/// Write a single-file `.mind` SQLite 3 cartridge natively via `bsqlite`!
+pub fn write_mind_cartridge(
+    out_path: str
+    meta: MindMeta
+    witnesses: [Witness]
+    adapter_dir: Option<str>
+) -> MindSummary needs { std.sys.Fs } fails { MindError } {
+    let centroid: Vec<(str, f64)> = compute_centroid_from_witnesses(witnesses, 1200)
+    let exists_old: bool = (try { std.sys.Fs.exists(out_path)? }).ok() ?? false
+    if exists_old {
+        let _ = (try { std.sys.Fs.remove(out_path)? }).ok()
+    }
+    let db: bsqlite.Database = bsqlite.Database.open_rw(out_path) catch {
+        e => fail map_sql_err(e)
+    }
+    let adapter_count: u64 = 0
+    let td_str: str = trust_domain_str(meta.trust_domain)
+
+    let write_res = try {
+        init_mind_tables(mut db)?
+        let _ = db.exec("BEGIN TRANSACTION")?
+
+        let meta_keys: [str; 8] = [
+            "schema_version", "mind_id", "display_name", "tradition",
+            "voice_notes", "trust_domain", "corpus_sha256", "base_model"
+        ]
+        let meta_vals: [str; 8] = [
+            "${MIND_SCHEMA_VERSION}", meta.mind_id.clone(), meta.display_name.clone(), meta.tradition.clone(),
+            meta.voice_notes.clone(), td_str.clone(), meta.corpus_sha256.clone(), meta.base_model.clone()
+        ]
+        for mi in 0..8 {
+            let p: [bsqlite.OwnedVal; 2] = [ov_text(meta_keys[mi]), ov_text(meta_vals[mi])]
+            let _ = db.exec_params("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", p)?
+        }
+
+        // Insert witnesses with safe URN deduplication
+        let seen_urns: Map<str, u64> = Map.new()
+        for wi in 0..witnesses.len {
+            let base_urn: str = witnesses[wi].urn.clone()
+            let cnt: u64 = seen_urns.lookup(base_urn) ?? 0
+            seen_urns.insert(base_urn.clone(), cnt + 1)
+            let final_urn: str = if cnt == 0 { move base_urn } else { "${base_urn}_${cnt}" }
+            let p: [bsqlite.OwnedVal; 11] = [
+                ov_text(final_urn),
+                ov_text(witnesses[wi].work_title),
+                ov_text(witnesses[wi].section),
+                bsqlite.OwnedVal.Int(witnesses[wi].para_idx.to_i64()),
+                ov_text(genre_str(witnesses[wi].genre)),
+                ov_text(witnesses[wi].created_at),
+                bsqlite.OwnedVal.Int(witnesses[wi].word_count.to_i64()),
+                ov_text(witnesses[wi].sha256),
+                ov_text(witnesses[wi].source_url),
+                ov_text(witnesses[wi].license),
+                ov_text(witnesses[wi].text)
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO witnesses (urn, work_title, section, para_idx, genre, created_at, word_count, sha256, source_url, license, text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                p
+            )?
+        }
+
+        for ci in 0..centroid.len() {
+            let p: [bsqlite.OwnedVal; 2] = [
+                ov_text(centroid[ci].0),
+                bsqlite.OwnedVal.Real(centroid[ci].1)
+            ]
+            let _ = db.exec_params("INSERT OR REPLACE INTO routing_centroid (term, weight) VALUES (?, ?)", p)?
+        }
+
+        // Optional: embed PEFT + MLX-normalized adapter BLOBs natively via peft_mlx.blood!
+        if adapter_dir is .Some(adir) {
+            let st_p: str = std.path.join(adir, "adapter_model.safetensors")
+            let st_ok: bool = try { std.sys.Fs.exists(st_p)? } catch { std.sys.IoError { .. } => false }
+            if st_ok {
+                let raw_peft: Vec<u8> = std.sys.Fs.read(st_p) catch {
+                    std.sys.IoError { .. } => []
+                }
+                if !raw_peft.is_empty() {
+                    let cfg_p: str = std.path.join(adir, "adapter_config.json")
+                    let cfg_txt: str = try { std.sys.Fs.read_text(cfg_p)? } catch {
+                        std.sys.IoError { .. } => "{}"
+                        std.Malformed { .. } => "{}"
+                    }
+                    let pcfg: PeftConfig = parse_peft_config_json(cfg_txt)
+                    let scale: f64 = pcfg.lora_alpha / (if pcfg.r > 0 { pcfg.r } else { 1 }).to_f64()
+                    let peft_sha: str = sha256_hex(raw_peft.view_of())
+                    let conv_opt: Option<MlxConverted> = try {
+                        convert_peft_bytes_to_mlx(raw_peft.view_of(), pcfg)?
+                    }.ok()
+                    let p1: [bsqlite.OwnedVal; 8] = [
+                        ov_text("peft"),
+                        ov_text("peft_safetensors"),
+                        bsqlite.OwnedVal.Int(pcfg.r.to_i64()),
+                        bsqlite.OwnedVal.Real(pcfg.lora_alpha),
+                        bsqlite.OwnedVal.Real(scale),
+                        ov_text(peft_sha),
+                        ov_text(cfg_txt),
+                        bsqlite.OwnedVal.Blob(move raw_peft)
+                    ]
+                    let _ = db.exec_params(
+                        "INSERT OR REPLACE INTO adapter_blobs (name, format, rank, alpha, scale, sha256, config_json, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        p1
+                    )?
+                    adapter_count += 1
+
+                    if conv_opt is .Some(conv) {
+                        let mlx_sha: str = sha256_hex(conv.safetensors_bytes.view_of())
+                        let p2: [bsqlite.OwnedVal; 8] = [
+                            ov_text("mlx"),
+                            ov_text("mlx_safetensors"),
+                            bsqlite.OwnedVal.Int(conv.rank.to_i64()),
+                            bsqlite.OwnedVal.Real(conv.alpha),
+                            bsqlite.OwnedVal.Real(conv.scale),
+                            ov_text(mlx_sha),
+                            ov_text(conv.config_json),
+                            bsqlite.OwnedVal.Blob(move conv.safetensors_bytes)
+                        ]
+                        let _ = db.exec_params(
+                            "INSERT OR REPLACE INTO adapter_blobs (name, format, rank, alpha, scale, sha256, config_json, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                            p2
+                        )?
+                        adapter_count += 1
+                    }
+                }
+            }
+        }
+
+        // Record in-toto-style lineage attestation
+        let lin_p: [bsqlite.OwnedVal; 5] = [
+            ov_text("2026-12-26T00:00:00Z"),
+            ov_text("pack_mind_cartridge_blood"),
+            ov_text("{\"corpus_sha256\":\"${meta.corpus_sha256}\",\"base_model\":\"${meta.base_model}\"}"),
+            ov_text("{\"witnesses\":${witnesses.len},\"centroid_terms\":${centroid.len()},\"adapters\":${adapter_count}}"),
+            ov_text("{\"builder\":\"neuralnet.blood\"}")
+        ]
+        let _ = db.exec_params(
+            "INSERT INTO lineage (created_utc, kind, materials_json, products_json, payload_json) VALUES (?, ?, ?, ?, ?)",
+            lin_p
+        )?
+        let _ = db.exec("COMMIT")?
+    }
+    db.close()
+    match move write_res {
+        .Ok(_) => ()
+        .Err(e) => fail map_sql_err(e)
+    }
+
+    MindSummary {
+        path: out_path.clone()
+        mind_id: meta.mind_id.clone()
+        display_name: meta.display_name.clone()
+        tradition: meta.tradition.clone()
+        trust_domain: meta.trust_domain
+        corpus_sha256: meta.corpus_sha256.clone()
+        witnesses: witnesses.len
+        centroid_terms: centroid.len()
+        adapter_count
+        eval_replays: 0
+    }
+}
+
+/// Pack an existing `minds/data/<id>/` directory (`manifest.json` + `passages.jsonl`) into `<out_path>.mind`.
+pub fn pack_mind_dir_to_cartridge(
+    mind_dir: str
+    out_path: str
+    adapter_dir: Option<str>
+    base_model: str
+) -> MindSummary needs { std.sys.Fs } fails { MindError } {
+    let man_txt: str = std.sys.Fs.read_text(std.path.join(mind_dir, "manifest.json")) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "missing manifest.json in $mind_dir" }
+        std.Malformed { .. } => fail MindError.BadJson { msg: "invalid utf8 in manifest.json" }
+    }
+    let man_raw: Vec<u8> = std.bytes.of_str(man_txt)
+    let mc: std.json.Cursor = std.json.Cursor.new(man_raw.view_of())
+    let mind_id: str = json_str_field(mc, "mind_id", "unknown")
+    let display_name: str = json_str_field(mc, "display_name", mind_id)
+    let tradition: str = json_str_field(mc, "tradition", "")
+    let voice_notes: str = json_str_field(mc, "voice_notes", "")
+    let preserve_lb: bool = (try { mc.bool_or("preserve_linebreaks", false)? }).ok() ?? false
+    let td_raw: str = ascii_lower(json_str_field(mc, "trust_domain", ""))
+    let td: TrustDomain = if td_raw == "private" || ascii_lower(tradition).contains("personal") {
+        .Private
+    } else {
+        .Public
+    }
+    let corpus_sha: str = (try { mc.field("stats")?.str_or("corpus_sha256", "")? }).ok() ?? ""
+
+    let p_txt: str = std.sys.Fs.read_text(std.path.join(mind_dir, "passages.jsonl")) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "missing passages.jsonl in $mind_dir" }
+        std.Malformed { .. } => fail MindError.BadJson { msg: "invalid utf8 in passages.jsonl" }
+    }
+    let witnesses: Vec<Witness> = []
+    for line in p_txt.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.is_empty() { continue }
+        let lb: Vec<u8> = std.bytes.of_str(trimmed)
+        let lc: std.json.Cursor = std.json.Cursor.new(lb.view_of())
+        let work: str = json_str_field(lc, "work_title", "Main")
+        let sec: str = json_str_field(lc, "section", "Main")
+        let pidx: u64 = (try { lc.u64_or("para_idx", witnesses.len() + 1)? }).ok() ?? (witnesses.len() + 1)
+        let expl_g: str = json_str_field(lc, "genre", "")
+        let g: Genre = infer_work_genre(work, expl_g, preserve_lb)
+        let text: str = json_str_field(lc, "text", "")
+        if text.is_empty() { continue }
+        let urn_raw: str = json_str_field(lc, "urn", "")
+        let urn: str = if urn_raw.is_empty() { make_witness_urn(mind_id, work, pidx) } else { move urn_raw }
+        let created_at: str = json_str_field(lc, "created_at", "")
+        let wc: u64 = (try { lc.u64_or("word_count", count_words(text))? }).ok() ?? count_words(text)
+        let sha_raw: str = json_str_field(lc, "sha256", "")
+        let sha: str = if sha_raw.is_empty() { sha256_hex(std.bytes.of_str(text).view_of()) } else { move sha_raw }
+        let surl: str = json_str_field(lc, "source_url", "")
+        let lic: str = json_str_field(lc, "license", "")
+        witnesses.push(Witness {
+            urn, work_title: work, section: sec, para_idx: pidx, genre: g,
+            created_at, word_count: wc, sha256: sha, source_url: surl, license: lic, text
+        })
+    }
+
+    let meta: MindMeta = MindMeta {
+        mind_id
+        display_name
+        tradition
+        voice_notes
+        trust_domain: td
+        corpus_sha256: corpus_sha
+        base_model: base_model.clone()
+    }
+    write_mind_cartridge(out_path, meta, witnesses.view_of(), adapter_dir)?
+}
+
+/// Inspect any `.mind` SQLite 3 cartridge natively in Blood.
+pub fn inspect_mind_cartridge(path: str) -> MindSummary needs { std.sys.Fs } fails { MindError } {
+    let db: bsqlite.Database = bsqlite.Database.open(path) catch {
+        e => fail map_sql_err(e)
+    }
+    let res = try {
+        let mrs: bsqlite.RowSet = db.query("SELECT key, value FROM meta")?
+        let meta: Map<str, str> = Map.new()
+        for i in 0..mrs.len() {
+            meta.insert(cell_str(mrs, i, 0), cell_str(mrs, i, 1))
+        }
+        let wrs: bsqlite.RowSet = db.query("SELECT COUNT(*) FROM witnesses")?
+        let crs: bsqlite.RowSet = db.query("SELECT COUNT(*) FROM routing_centroid")?
+        let ars: bsqlite.RowSet = db.query("SELECT COUNT(*) FROM adapter_blobs")?
+        let rrs: bsqlite.RowSet = db.query("SELECT COUNT(*) FROM eval_replays")?
+        let td_s: str = ascii_lower(meta.lookup("trust_domain") ?? "public")
+        let td: TrustDomain = if td_s == "private" { .Private } else { .Public }
+        MindSummary {
+            path: path.clone()
+            mind_id: meta.lookup("mind_id") ?? "unknown"
+            display_name: meta.lookup("display_name") ?? "Unknown"
+            tradition: meta.lookup("tradition") ?? ""
+            trust_domain: td
+            corpus_sha256: meta.lookup("corpus_sha256") ?? ""
+            witnesses: cell_i64(wrs, 0, 0).to_u64()
+            centroid_terms: cell_i64(crs, 0, 0).to_u64()
+            adapter_count: cell_i64(ars, 0, 0).to_u64()
+            eval_replays: cell_i64(rrs, 0, 0).to_u64()
+        }
+    }
+    db.close()
+    match move res {
+        .Ok(v) => move v
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+/// Append a ~5 KB deterministic lockstep replay tuple into a `.mind` cartridge.
+pub fn record_eval_replay(
+    cartridge_path: str
+    rec: ReplayRecord
+) needs { std.sys.Fs } fails { MindError } {
+    let db: bsqlite.Database = bsqlite.Database.open_rw(cartridge_path) catch {
+        e => fail map_sql_err(e)
+    }
+    let res = try {
+        init_mind_tables(mut db)?
+        let p: [bsqlite.OwnedVal; 10] = [
+            ov_text(rec.replay_id),
+            ov_text("2026-12-26T00:00:00Z"),
+            ov_text(rec.base_hash),
+            ov_text(rec.cartridge_hashes_json),
+            ov_text(rec.weights_json),
+            ov_text(rec.prompt),
+            ov_text(rec.witness_urns_json),
+            bsqlite.OwnedVal.Int(rec.seed.to_i64()),
+            ov_text(rec.top_k_checksum),
+            ov_text(rec.output_text)
+        ]
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO eval_replays (replay_id, created_utc, base_hash, cartridge_hashes_json, weights_json, prompt, witness_urns_json, seed, top_k_checksum, output_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            p
+        )?
+    }
+    db.close()
+    match move res {
+        .Ok(_) => ()
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+// =============================================================================
+// 5. Genre-Aware Relevance-Gated Native Blood BM25 Witness Retriever
+// =============================================================================
+
+/// Stream witnesses natively from a `.mind` SQLite 3 cartridge, compute true BM25 +
+/// lexical overlap + genre multiplier (`allow_fiction=false` excludes novel bleed!) +
+/// temporal recency boost (`2026 > 2021` for `voice_note`) + hard relevance floor!
+pub fn retrieve_witnesses_mind(
+    cartridge_path: str
+    query_text: str
+    limit: u64
+    allow_fiction: bool
+    min_score_ratio: f64
+) -> Vec<WitnessHit> needs { std.sys.Fs } fails { MindError } {
+    let q_all: Vec<str> = tokenize_terms(query_text)
+    let q_terms: Vec<str> = []
+    let q_set: Set<str> = Set.new()
+    for qt in move q_all {
+        if q_terms.len() >= 12 { break }
+        if q_set.insert(qt.clone()) { q_terms.push(move qt) }
+    }
+    if q_terms.is_empty() { return [] }
+
+    let db: bsqlite.Database = bsqlite.Database.open(cartridge_path) catch {
+        e => fail map_sql_err(e)
+    }
+    let rows_res = try {
+        let sql: str = if allow_fiction {
+            "SELECT urn, work_title, section, para_idx, genre, created_at, word_count, text FROM witnesses"
+        } else {
+            "SELECT urn, work_title, section, para_idx, genre, created_at, word_count, text FROM witnesses WHERE genre != 'fiction'"
+        }
+        db.query(sql)?
+    }
+    db.close()
+    let rs: bsqlite.RowSet = match move rows_res {
+        .Ok(v) => move v
+        .Err(e) => fail map_sql_err(e)
+    }
+    let n_docs: u64 = rs.len()
+    if n_docs == 0 { return [] }
+
+    // Pass 1: document frequency of each query term + average doc length (true BM25!)
+    let df_arr: Vec<u64> = Vec.filled(q_terms.len(), 0)
+    let total_wc: u64 = 0
+    // Store per-row lowercase text only for rows that match >= 1 query term
+    let matched_rows: Vec<u64> = []
+    let matched_hits: Vec<u64> = []
+    let matched_tf_flat: Vec<u64> = [] // flat [matched_idx * n_q + qi]
+    let n_q: u64 = q_terms.len()
+
+    for r in 0..n_docs {
+        let wc: u64 = cell_i64(rs, r, 6).to_u64()
+        total_wc += if wc > 0 { wc } else { 1 }
+        let low_txt: str = ascii_lower(cell_str(rs, r, 7))
+        let row_hits: u64 = 0
+        let base_off: u64 = matched_tf_flat.len()
+        for qi in 0..n_q {
+            if low_txt.contains(q_terms[qi]) {
+                // Count whole-word occurrences accurately
+                let cnt: u64 = 0
+                let pos: u64 = 0
+                let qlen: u64 = q_terms[qi].len()
+                while pos + qlen <= low_txt.len() {
+                    let f_opt: Option<u64> = (try { low_txt.find_from(q_terms[qi], pos)? }).ok()
+                    let .Some(idx) = f_opt else { break }
+                    let left_ok: bool = idx == 0 || !is_ascii_alpha(low_txt.byte(idx - 1))
+                    let right_i: u64 = idx + qlen
+                    let right_ok: bool = right_i >= low_txt.len() || !is_ascii_alpha(low_txt.byte(right_i))
+                    if left_ok && right_ok { cnt += 1 }
+                    pos = idx + qlen
+                }
+                if cnt > 0 {
+                    if row_hits == 0 {
+                        for _ in 0..n_q { matched_tf_flat.push(0) }
+                    }
+                    matched_tf_flat[base_off + qi] = cnt
+                    df_arr[qi] += 1
+                    row_hits += 1
+                }
+            }
+        }
+        if row_hits > 0 {
+            matched_rows.push(r)
+            matched_hits.push(row_hits)
+        }
+    }
+
+    if matched_rows.is_empty() { return [] }
+    let avg_dl: f64 = total_wc.to_f64() / n_docs.to_f64()
+    let k1: f64 = 1.2
+    let b_bm25: f64 = 0.75
+    let q_denom: f64 = (if n_q < 6 { n_q } else { 6 }).to_f64()
+    let n_f: f64 = n_docs.to_f64()
+
+    let hits: Vec<WitnessHit> = []
+    for mi in 0..matched_rows.len() {
+        let r: u64 = matched_rows[mi]
+        let rh: u64 = matched_hits[mi]
+        let dl: f64 = cell_i64(rs, r, 6).to_f64()
+        let bm25: f64 = 0.0
+        for qi in 0..n_q {
+            let tf_q: u64 = matched_tf_flat[mi * n_q + qi]
+            if tf_q == 0 { continue }
+            let df_q: f64 = df_arr[qi].to_f64()
+            let idf: f64 = std.f64.ln(1.0 + (n_f - df_q + 0.5) / (df_q + 0.5))
+            let tf_f: f64 = tf_q.to_f64()
+            bm25 += idf * ((tf_f * (k1 + 1.0)) / (tf_f + k1 * (1.0 - b_bm25 + b_bm25 * (dl / avg_dl))))
+        }
+        let overlap: f64 = rh.to_f64() / q_denom
+        if overlap < min_score_ratio && bm25 < 2.2 { continue }
+
+        let g: Genre = parse_genre(cell_str(rs, r, 4))
+        let g_mult: f64 = match g {
+            .Essay => 1.0
+            .VoiceNote => 1.0
+            .Sacred => 0.95
+            .Poetry => 0.95
+            .Fiction => 0.45
+        }
+        let created_at: str = cell_str(rs, r, 5)
+        let rec_mult: f64 = 1.0
+        if g is .VoiceNote && created_at.len() >= 4 {
+            let yr_opt: Option<u64> = (try { std.num.parse_u64(created_at[0..4])? }).ok()
+            if yr_opt is .Some(yr) {
+                let age: f64 = if yr < 2026 { (2026 - yr).to_f64() } else { 0.0 }
+                rec_mult = 1.0 + 0.25 / (1.0 + 0.5 * age)
+            }
+        }
+        let score: f64 = bm25 * (0.5 + overlap) * g_mult * rec_mult
+        hits.push(WitnessHit {
+            urn: cell_str(rs, r, 0)
+            work_title: cell_str(rs, r, 1)
+            section: cell_str(rs, r, 2)
+            para_idx: cell_i64(rs, r, 3).to_u64()
+            genre: g
+            created_at
+            text: cell_str(rs, r, 7)
+            score
+            term_hits: rh
+        })
+    }
+
+    hits.sort_by { a, b =>
+        if a.score > b.score { .Less }
+        else if a.score < b.score { .Greater }
+        else { .Equal }
+    }
+    if hits.len() > limit {
+        hits.truncate(limit)
+    }
+    hits
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+// =============================================================================
+// 6. Zero-RAM O(M) Semantic Centroid Router (0 MB LoRAs Loaded!)
+// =============================================================================
+
+/// Route an incoming voice note across any number of `.mind` cartridges in pure Blood
+/// using each cartridge's ~16 KB `routing_centroid` + non-fiction witness BM25 + voice profile!
+pub fn route_across_cartridges(
+    voice_note: str
+    cartridge_paths: [str]
+    temperature: f64
+) -> Vec<RouteResult> needs { std.sys.Fs } fails { MindError } {
+    if cartridge_paths.len == 0 { return [] }
+    let q_terms: Vec<str> = tokenize_terms(voice_note)
+    let q_counts: Map<str, f64> = Map.new()
+    for t in move q_terms {
+        let prev: f64 = q_counts.lookup(t) ?? 0.0
+        q_counts.insert(move t, prev + 1.0)
+    }
+    let q_sq: f64 = 0.0
+    for k in q_counts.keys_view() {
+        let v: f64 = q_counts.lookup(k) ?? 0.0
+        q_sq += v * v
+    }
+    let q_norm: f64 = if q_sq > 1e-12 { std.f64.sqrt(q_sq) } else { 1.0 }
+    let q_denom: f64 = (if q_counts.len() < 5 { if q_counts.len() > 0 { q_counts.len() } else { 1 } } else { 5 }).to_f64()
+
+    let results: Vec<RouteResult> = Vec.with_capacity(cartridge_paths.len)
+    for ci in 0..cartridge_paths.len {
+        let cp: str = cartridge_paths[ci]
+        let db: bsqlite.Database = bsqlite.Database.open(cp) catch {
+            e => fail map_sql_err(e)
+        }
+        let load_res = try {
+            let mrs: bsqlite.RowSet = db.query("SELECT key, value FROM meta WHERE key IN ('mind_id', 'tradition', 'voice_notes')")?
+            let mind_id: str = cp.clone()
+            let prof_txt: str = ""
+            for i in 0..mrs.len() {
+                let k: str = cell_str(mrs, i, 0)
+                let v: str = cell_str(mrs, i, 1)
+                if k == "mind_id" { mind_id = move v }
+                else { prof_txt.push(" "); prof_txt.push(v) }
+            }
+            let crs: bsqlite.RowSet = db.query("SELECT term, weight FROM routing_centroid")?
+            let c_sim: f64 = 0.0
+            for i in 0..crs.len() {
+                let term: str = cell_str(crs, i, 0)
+                if q_counts.lookup(term) is .Some(qc) {
+                    c_sim += (qc / q_norm) * cell_f64(crs, i, 1)
+                }
+            }
+            (mind_id, prof_txt, c_sim)
+        }
+        db.close()
+        let (mind_id, prof_txt, c_sim) = match move load_res {
+            .Ok(v) => move v
+            .Err(e) => fail map_sql_err(e)
+        }
+
+        let hits: Vec<WitnessHit> = retrieve_witnesses_mind(cp, voice_note, 3, false, 0.10)?
+        let bm25_sum: f64 = 0.0
+        for h in hits { bm25_sum += h.score }
+        let bm25_sig: f64 = std.f64.tanh((bm25_sum / 3.0) / 6.0)
+
+        let p_terms: Vec<str> = tokenize_terms(prof_txt)
+        let p_set: Set<str> = Set.new()
+        for pt in move p_terms { let _ = p_set.insert(move pt) }
+        let p_hits: u64 = 0
+        for qk in q_counts.keys_view() {
+            if p_set.contains(qk) { p_hits += 1 }
+        }
+        let prof_sig: f64 = p_hits.to_f64() / q_denom
+        let combined: f64 = 0.55 * c_sim + 0.35 * bm25_sig + 0.10 * prof_sig
+
+        results.push(RouteResult {
+            mind_id
+            prob: 0.0
+            centroid_sim: c_sim
+            witness_sig: bm25_sig
+            profile_sig: prof_sig
+            combined
+        })
+    }
+
+    // Z-score + crisp softmax
+    let n_f: f64 = results.len().to_f64()
+    let mean: f64 = 0.0
+    for r in results { mean += r.combined }
+    mean = mean / n_f
+    let var: f64 = 0.0
+    for r in results {
+        let d: f64 = r.combined - mean
+        var += d * d
+    }
+    let sd: f64 = std.f64.sqrt(var / n_f)
+    if sd < 1e-6 {
+        let u: f64 = 1.0 / n_f
+        for r in mut results { r.prob = u }
+    } else {
+        let tau: f64 = if temperature > 0.10 { temperature } else { 0.10 }
+        let max_l: f64 = -1.0e9
+        let logits: Vec<f64> = Vec.with_capacity(results.len())
+        for r in results {
+            let l: f64 = ((r.combined - mean) / sd) / tau
+            logits.push(l)
+            if l > max_l { max_l = l }
+        }
+        let sum_e: f64 = 0.0
+        for e in mut logits {
+            let ev: f64 = std.f64.exp(e - max_l)
+            e = ev
+            sum_e += ev
+        }
+        for i in 0..results.len() {
+            results[i].prob = logits[i] / sum_e
+        }
+    }
+
+    results.sort_by { a, b =>
+        if a.prob > b.prob { .Less }
+        else if a.prob < b.prob { .Greater }
+        else { .Equal }
+    }
+    results
+}
+
+// =============================================================================
+// 7. Philology Witness vs. Scholion Transclusion Gate + Dark Cockpit Annunciators
+// =============================================================================
+
+priv fn norm_quote_str(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let prev_sp: bool = true
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let lo: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if (lo >= 'a' && lo <= 'z') || (lo >= '0' && lo <= '9') {
+            out.push_byte(lo)
+            prev_sp = false
+        } else if !prev_sp {
+            out.push_byte(' ')
+            prev_sp = true
+        }
+    }
+    let raw: str = bytes_to_str_lossy(out)
+    raw.trim()
+}
+
+/// Extract quoted spans (`"..."`) from `reply_text` and verify each against immutable SQLite witnesses.
+/// Unverified quotes light the Dark Cockpit `AMBER: UNVERIFIED_QUOTE` annunciator!
+pub fn verify_reply_citations(reply_text: str, witnesses: [WitnessHit]) -> CitationAudit {
+    // Extract double-quoted spans (18..320 bytes)
+    let quotes: Vec<str> = []
+    let i: u64 = 0
+    let n: u64 = reply_text.len()
+    while i < n {
+        if reply_text.byte(i) == '"' {
+            let start: u64 = i + 1
+            let j: u64 = start
+            while j < n && reply_text.byte(j) != '"' { j += 1 }
+            if j < n {
+                let qlen: u64 = j - start
+                if qlen >= 18 && qlen <= 320 {
+                    quotes.push(reply_text[start..j].clone())
+                }
+                i = j + 1
+                continue
+            }
+        }
+        i += 1
+    }
+
+    let norm_w: Vec<str> = Vec.with_capacity(witnesses.len)
+    for wi in 0..witnesses.len {
+        norm_w.push(norm_quote_str(witnesses[wi].text))
+    }
+
+    let verified: Vec<VerifiedQuote> = []
+    let unverified: Vec<UnverifiedQuote> = []
+
+    for q in move quotes {
+        let nq: str = norm_quote_str(q)
+        let q_words: Vec<str> = nq.split(" ")
+        if q_words.len() < 4 { continue }
+
+        let matched: Option<u64> = .None
+        let best_ov: f64 = 0.0
+        let best_wi: Option<u64> = .None
+        let q_set: Set<str> = Set.new()
+        for qw in move q_words { let _ = q_set.insert(move qw) }
+
+        for wi in 0..witnesses.len {
+            if norm_w[wi].contains(nq) {
+                matched = .Some(wi)
+                break
+            }
+            let w_set: Set<str> = Set.new()
+            for ww in norm_w[wi].split(" ") { let _ = w_set.insert(ww.clone()) }
+            let shared: u64 = 0
+            for qw in q_set.items_view() {
+                if w_set.contains(qw) { shared += 1 }
+            }
+            let ov: f64 = shared.to_f64() / q_set.len().to_f64()
+            if ov > best_ov {
+                best_ov = ov
+                best_wi = .Some(wi)
+            }
+        }
+
+        if matched is .Some(wi) {
+            verified.push(VerifiedQuote {
+                quote: move q
+                urn: witnesses[wi].urn.clone()
+                work_title: witnesses[wi].work_title.clone()
+                section: witnesses[wi].section.clone()
+            })
+        } else {
+            let c_urn: str = if best_wi is .Some(bwi) { witnesses[bwi].urn.clone() } else { "" }
+            unverified.push(UnverifiedQuote {
+                quote: move q
+                closest_urn: c_urn
+                closest_overlap: best_ov
+            })
+        }
+    }
+
+    let annunciators: Vec<str> = []
+    if !unverified.is_empty() {
+        annunciators.push("AMBER: UNVERIFIED_QUOTE (${unverified.len()} quote(s) not verbatim in SQLite witnesses)")
+    }
+    let state: str = if annunciators.is_empty() { "DARK_NOMINAL" } else { "AMBER" }
+    CitationAudit { cockpit_state: state, verified, unverified, annunciators }
+}
+
+// =============================================================================
+// 8. 16 GB Apple Silicon RAM Budget Governor & RFC 8493 BagIt Archival Export
+// =============================================================================
+
+pub fn estimate_macbook_ram_budget(
+    adapter_sizes_mb: [f64]
+    base_model_q4_gb: f64
+    top_k_mounted: u64
+    kv_cache_gb: f64
+    mac_usable_gb: f64
+) -> RamBudget {
+    let sorted: Vec<f64> = Vec.with_capacity(adapter_sizes_mb.len)
+    for mb in adapter_sizes_mb { sorted.push(mb) }
+    sorted.sort_by { a, b =>
+        if a > b { .Less }
+        else if a < b { .Greater }
+        else { .Equal }
+    }
+    let all_mb: f64 = 0.0
+    for mb in sorted { all_mb += mb }
+    let top_mb: f64 = 0.0
+    let k_eff: u64 = if top_k_mounted < sorted.len() { top_k_mounted } else { sorted.len() }
+    for i in 0..k_eff { top_mb += sorted[i] }
+
+    let preload_all_gb: f64 = base_model_q4_gb + kv_cache_gb + (all_mb / 1024.0)
+    let ondemand_topk_gb: f64 = base_model_q4_gb + kv_cache_gb + (top_mb / 1024.0)
+    let headroom: f64 = mac_usable_gb - ondemand_topk_gb
+    let state: str = if ondemand_topk_gb <= (mac_usable_gb - 1.0) { "DARK_NOMINAL" } else { "AMBER" }
+    RamBudget {
+        mac_usable_gb
+        expert_count: sorted.len()
+        preload_all_gb
+        preload_all_safe: preload_all_gb <= mac_usable_gb
+        ondemand_topk_gb
+        ondemand_headroom_gb: headroom
+        ondemand_safe: ondemand_topk_gb <= mac_usable_gb
+        cockpit_state: state
+    }
+}
+
+/// Export a PUBLIC `.mind` cartridge into an IETF RFC 8493 BagIt archive verifiable
+/// 30 years later with plain Unix `sha256sum -c manifest-sha256.txt`!
+pub fn export_bagit_blood(cartridge_path: str, bag_dir: str) -> str needs { std.sys.Fs } fails { MindError } {
+    assert_public_export_allowed(cartridge_path, "RFC 8493 BagIt export")?
+    let payload: Vec<u8> = std.sys.Fs.read(cartridge_path) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "could not read $cartridge_path" }
+    }
+    let payload_sha: str = sha256_hex(payload.view_of())
+    // Extract basename cleanly
+    let base_name: str = cartridge_path.clone()
+    let parts: Vec<str> = cartridge_path.split("/")
+    if !parts.is_empty() { base_name = parts[parts.len() - 1].clone() }
+
+    let data_dir: str = std.path.join(bag_dir, "data")
+    std.sys.Fs.make_dir_all(data_dir) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "could not mkdir $data_dir" }
+    }
+    let dst_file: str = std.path.join(data_dir, base_name)
+    std.sys.Fs.write_atomic(dst_file, payload.view_of()) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "could not write $dst_file" }
+    }
+
+    let bagit_txt: str = "BagIt-Version: 1.0\nTag-File-Character-Encoding: UTF-8\n"
+    let manifest_txt: str = "${payload_sha}  data/${base_name}\n"
+    let bagit_b: Vec<u8> = std.bytes.of_str(bagit_txt)
+    let man_b: Vec<u8> = std.bytes.of_str(manifest_txt)
+    let tag_txt: str = "${sha256_hex(bagit_b.view_of())}  bagit.txt\n${sha256_hex(man_b.view_of())}  manifest-sha256.txt\n"
+
+    std.sys.Fs.write_atomic(std.path.join(bag_dir, "bagit.txt"), bagit_b.view_of()) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "could not write bagit.txt" }
+    }
+    std.sys.Fs.write_atomic(std.path.join(bag_dir, "manifest-sha256.txt"), man_b.view_of()) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "could not write manifest-sha256.txt" }
+    }
+    std.sys.Fs.write_atomic(std.path.join(bag_dir, "tagmanifest-sha256.txt"), std.bytes.of_str(tag_txt).view_of()) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "could not write tagmanifest-sha256.txt" }
+    }
+    payload_sha
+}

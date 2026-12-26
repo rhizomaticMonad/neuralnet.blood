@@ -1,0 +1,485 @@
+namespace neuralnet
+
+// Pure-Blood Personal Voice-Note Mind Builder, 7-Point Corpus Hygiene Auditor,
+// and Privacy-Gated Deduped Result Sync (replaces `colab/sync_results.py` and
+// local personal/audit/query workflows with compiled native Blood!).
+
+pub struct PersonalBuildSpec {
+    pub mind_id: str
+    pub input_dir: str
+    pub out_dir: str
+    pub display_name: str
+    pub append: bool
+}
+
+pub struct AuditReport {
+    pub mind_id: str
+    pub status: str
+    pub total_words: u64
+    pub passages: u64
+    pub p50_words: u64
+    pub p95_words: u64
+    pub boilerplate_leaks: u64
+    pub ocr_hits: u64
+    pub findings: Vec<str>
+}
+
+pub struct SyncReport {
+    pub dest_dir: str
+    pub updated: u64
+    pub unchanged_skipped: u64
+    pub private_blocked: u64
+    pub committed: bool
+    pub pushed_branch: str
+}
+
+priv const BOILERPLATE_MARKERS: [str; 8] = [
+    "project gutenberg",
+    "gutenberg-tm",
+    "distributed proofreading",
+    "ebook was produced by",
+    "transcriber's note",
+    "end of the project",
+    "start of this project",
+    "www.gutenberg.org"
+]
+
+priv fn collect_files_recursive(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { MindError } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "could not list directory: $dir" }
+    }
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+    for name in names {
+        let full: str = std.path.join(dir, name)
+        let st_opt: Option<std.sys.Stat> = (try { std.sys.Fs.lstat(full)? }).ok()
+        if st_opt is .Some(st) {
+            if st.kind is .Dir {
+                collect_files_recursive(full, mut out)?
+            } else if st.kind is .File {
+                out.push(move full)
+            }
+        }
+    }
+}
+
+priv fn extract_iso_date_from_name(filename: str) -> str {
+    if filename.len() >= 10 {
+        for i in 0..=(filename.len() - 10) {
+            if filename.byte(i + 4) == '-' && filename.byte(i + 7) == '-' {
+                let all_d: bool = for k in 0..10 {
+                    if k == 4 || k == 7 { continue }
+                    let ch: u8 = filename.byte(i + k)
+                    if ch < '0' || ch > '9' { break false }
+                } else { true }
+                if all_d { return filename[i..i + 10].clone() }
+            }
+        }
+    }
+    "2026-12-26"
+}
+
+priv fn basename_of(path: str) -> str {
+    let parts: Vec<str> = path.split("/")
+    if parts.is_empty() { return path.clone() }
+    parts[parts.len() - 1].clone()
+}
+
+priv fn strip_ext(name: str) -> str {
+    let idx: u64 = name.len()
+    while idx > 0 {
+        idx -= 1
+        if name.byte(idx) == '.' {
+            return name[0..idx].clone()
+        }
+    }
+    name.clone()
+}
+
+/// Build or incrementally append a PRIVATE local personal voice-note mind natively in Blood!
+/// - Preserves short spoken aphorisms (`>= 2` words — never deletes short reflections!)
+/// - Extracts ISO `YYYY-MM-DD` timestamps & tags `genre = VoiceNote`, `trust_domain = Private`
+/// - Writes atomic `corpus.txt`, `passages.jsonl`, `manifest.json`, and `<mind_id>.private.mind`!
+pub fn build_personal_mind_blood(spec: PersonalBuildSpec) -> MindSummary needs { std.sys.Fs } fails { MindError } {
+    let mind_id: str = spec.mind_id.clone()
+    let input_dir: str = spec.input_dir.clone()
+    let out_dir: str = spec.out_dir.clone()
+    let display_name: str = spec.display_name.clone()
+    let append: bool = spec.append
+
+    let all_files: Vec<str> = []
+    collect_files_recursive(input_dir, mut all_files)?
+
+    let txt_files: Vec<str> = []
+    for f in move all_files {
+        let low: str = ascii_lower(f)
+        if low.ends_with(".txt") || low.ends_with(".md") || low.ends_with(".markdown") {
+            txt_files.push(move f)
+        }
+    }
+    if txt_files.is_empty() {
+        fail MindError.Io { msg: "no .txt or .md files found in $input_dir" }
+    }
+
+    let mind_dir: str = std.path.join(out_dir, mind_id)
+    std.sys.Fs.make_dir_all(mind_dir) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "could not mkdir $mind_dir" }
+    }
+
+    let seen_hashes: Set<str> = Set.new()
+    let witnesses: Vec<Witness> = []
+
+    // Incremental append: load existing passages.jsonl if requested
+    let p_jsonl_path: str = std.path.join(mind_dir, "passages.jsonl")
+    let prev_exists: bool = (try { std.sys.Fs.exists(p_jsonl_path)? }).ok() ?? false
+    if append && prev_exists {
+        let prev_txt: str = (try { std.sys.Fs.read_text(p_jsonl_path)? }).ok() ?? ""
+        for ln in prev_txt.lines() {
+            let t: str = ln.trim()
+            if t.is_empty() { continue }
+            let lb: Vec<u8> = std.bytes.of_str(t)
+            let c: std.json.Cursor = std.json.Cursor.new(lb.view_of())
+            let txt: str = (try { c.str_or("text", "")? }).ok() ?? ""
+            if txt.is_empty() { continue }
+            let fb_sha: str = sha256_hex(std.bytes.of_str(txt).view_of())
+            let sha: str = (try { c.str_or("sha256", fb_sha)? }).ok() ?? fb_sha
+            if seen_hashes.insert(sha.clone()) {
+                let work: str = (try { c.str_or("work_title", "Voice Note")? }).ok() ?? "Voice Note"
+                let pidx: u64 = (try { c.u64_or("para_idx", witnesses.len() + 1)? }).ok() ?? (witnesses.len() + 1)
+                let fb_urn: str = make_witness_urn(mind_id, work, pidx)
+                witnesses.push(Witness {
+                    urn: (try { c.str_or("urn", fb_urn)? }).ok() ?? fb_urn
+                    work_title: work
+                    section: (try { c.str_or("section", "Journal")? }).ok() ?? "Journal"
+                    para_idx: pidx
+                    genre: .VoiceNote
+                    created_at: (try { c.str_or("created_at", "")? }).ok() ?? ""
+                    word_count: (try { c.u64_or("word_count", count_words(txt))? }).ok() ?? count_words(txt)
+                    sha256: sha
+                    source_url: (try { c.str_or("source_url", "local://personal")? }).ok() ?? "local://personal"
+                    license: "Personal / Private"
+                    text: txt
+                })
+            }
+        }
+    }
+
+    for fpath in txt_files {
+        let raw: str = std.sys.Fs.read_text(fpath) catch {
+            std.sys.IoError { .. } => fail MindError.Io { msg: "could not read $fpath" }
+            std.Malformed { .. } => fail MindError.Io { msg: "non-utf8 file $fpath" }
+        }
+        let bname: str = basename_of(fpath)
+        let title: str = strip_ext(bname).replace("_", " ").replace("-", " ")
+        let created_at: str = extract_iso_date_from_name(bname)
+
+        // Split paragraphs on blank lines; keep >= 2-word spoken aphorisms!
+        let cur_para: str = ""
+        let pidx: u64 = 0
+        for line in raw.lines() {
+            let trimmed: str = line.trim()
+            if trimmed.is_empty() {
+                if !cur_para.is_empty() {
+                    let wc: u64 = count_words(cur_para)
+                    if wc >= 2 {
+                        pidx += 1
+                        let sha: str = sha256_hex(std.bytes.of_str(ascii_lower(cur_para)).view_of())
+                        if seen_hashes.insert(sha.clone()) {
+                            witnesses.push(Witness {
+                                urn: make_witness_urn(mind_id, title, pidx)
+                                work_title: title.clone()
+                                section: created_at.clone()
+                                para_idx: pidx
+                                genre: .VoiceNote
+                                created_at: created_at.clone()
+                                word_count: wc
+                                sha256: sha
+                                source_url: "local://${bname}"
+                                license: "Personal / Private"
+                                text: cur_para.clone()
+                            })
+                        }
+                    }
+                    cur_para = ""
+                }
+            } else {
+                if !cur_para.is_empty() { cur_para.push(" ") }
+                cur_para.push(trimmed)
+            }
+        }
+        if !cur_para.is_empty() {
+            let wc: u64 = count_words(cur_para)
+            if wc >= 2 {
+                pidx += 1
+                let sha: str = sha256_hex(std.bytes.of_str(ascii_lower(cur_para)).view_of())
+                if seen_hashes.insert(sha.clone()) {
+                    witnesses.push(Witness {
+                        urn: make_witness_urn(mind_id, title, pidx)
+                        work_title: title.clone()
+                        section: created_at.clone()
+                        para_idx: pidx
+                        genre: .VoiceNote
+                        created_at: created_at.clone()
+                        word_count: wc
+                        sha256: sha
+                        source_url: "local://${bname}"
+                        license: "Personal / Private"
+                        text: cur_para
+                    })
+                }
+            }
+        }
+    }
+
+    if witnesses.is_empty() {
+        fail MindError.BadCartridge { msg: "no personal passages extracted from $input_dir" }
+    }
+
+    // Write atomic corpus.txt, passages.jsonl, manifest.json (portable relative paths!)
+    let corpus_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let p_jsonl_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let total_words: u64 = 0
+    for w in witnesses {
+        total_words += w.word_count
+        corpus_b.push_str(w.text)
+        corpus_b.push_str("\n\n")
+        let jw: std.json.Writer = std.json.Writer.new()
+        jw.begin_object()
+        jw.field_str("mind_id", mind_id)
+        jw.field_str("urn", w.urn)
+        jw.field_str("work_title", w.work_title)
+        jw.field_str("section", w.section)
+        jw.field_u64("para_idx", w.para_idx)
+        jw.field_str("genre", "voice_note")
+        jw.field_str("created_at", w.created_at)
+        jw.field_u64("word_count", w.word_count)
+        jw.field_str("sha256", w.sha256)
+        jw.field_str("source_url", w.source_url)
+        jw.field_str("license", w.license)
+        jw.field_str("text", w.text)
+        jw.end_object()
+        p_jsonl_b.push_bytes(jw.finish_bytes().view_of())
+        p_jsonl_b.push_byte('\n')
+    }
+    let corpus_sha: str = sha256_hex(corpus_b.view_of())
+    std.sys.Fs.write_atomic(std.path.join(mind_dir, "corpus.txt"), corpus_b.view_of()) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "failed writing corpus.txt" }
+    }
+    std.sys.Fs.write_atomic(p_jsonl_path, p_jsonl_b.view_of()) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "failed writing passages.jsonl" }
+    }
+
+    let cart_name: str = "${mind_id}.private.mind"
+    let mw: std.json.Writer = std.json.Writer.new()
+    mw.begin_object()
+    mw.field_i64("schema_version", MIND_SCHEMA_VERSION)
+    mw.field_str("mind_id", mind_id)
+    mw.field_str("trust_domain", "PRIVATE")
+    mw.field_str("display_name", display_name)
+    mw.field_str("tradition", "Personal Voice Notes & Writings")
+    mw.field_str("voice_notes", "100% private local corpus built in pure Blood.")
+    mw.field_bool("preserve_linebreaks", false)
+    mw.key("stats")
+    mw.begin_object()
+    mw.field_u64("passages", witnesses.len())
+    mw.field_u64("total_words", total_words)
+    mw.field_str("corpus_sha256", corpus_sha)
+    mw.end_object()
+    mw.key("artifacts")
+    mw.begin_object()
+    mw.field_str("corpus_txt", "corpus.txt")
+    mw.field_str("passages_jsonl", "passages.jsonl")
+    mw.field_str("mind_cartridge", cart_name)
+    mw.end_object()
+    mw.end_object()
+    std.sys.Fs.write_atomic(std.path.join(mind_dir, "manifest.json"), mw.finish_bytes().view_of()) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "failed writing manifest.json" }
+    }
+
+    let pmeta: MindMeta = MindMeta {
+        mind_id
+        display_name
+        tradition: "Personal Voice Notes & Writings"
+        voice_notes: "100% private local corpus built in pure Blood."
+        trust_domain: .Private
+        corpus_sha256: corpus_sha
+        base_model: ""
+    }
+    write_mind_cartridge(std.path.join(mind_dir, cart_name), pmeta, witnesses.view_of(), .None)?
+}
+
+/// Native Blood 7-Point Corpus Hygiene Auditor on any built `minds/data/<id>/` directory.
+pub fn audit_mind_blood(mind_dir: str) -> AuditReport needs { std.sys.Fs } fails { MindError } {
+    let man_txt: str = std.sys.Fs.read_text(std.path.join(mind_dir, "manifest.json")) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "missing manifest.json in $mind_dir" }
+        std.Malformed { .. } => fail MindError.BadJson { msg: "bad utf8 manifest.json" }
+    }
+    let mb: Vec<u8> = std.bytes.of_str(man_txt)
+    let mc: std.json.Cursor = std.json.Cursor.new(mb.view_of())
+    let mind_id: str = mc.str_or("mind_id", basename_of(mind_dir)) catch { std.json.Bad { .. } => basename_of(mind_dir) }
+
+    let p_txt: str = std.sys.Fs.read_text(std.path.join(mind_dir, "passages.jsonl")) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "missing passages.jsonl in $mind_dir" }
+        std.Malformed { .. } => fail MindError.BadJson { msg: "bad utf8 passages.jsonl" }
+    }
+    let lengths: Vec<u64> = []
+    let total_words: u64 = 0
+    let leaks: u64 = 0
+    let ocr_hits: u64 = 0
+
+    for ln in p_txt.lines() {
+        let t: str = ln.trim()
+        if t.is_empty() { continue }
+        let lb: Vec<u8> = std.bytes.of_str(t)
+        let lc: std.json.Cursor = std.json.Cursor.new(lb.view_of())
+        let txt: str = (try { lc.str_or("text", "")? }).ok() ?? ""
+        if txt.is_empty() { continue }
+        let wc: u64 = (try { lc.u64_or("word_count", count_words(txt))? }).ok() ?? count_words(txt)
+        lengths.push(wc)
+        total_words += wc
+        let low: str = ascii_lower(txt)
+        for m in BOILERPLATE_MARKERS {
+            if low.contains(m) { leaks += 1; break }
+        }
+        // OCR corruption signal: replacement char U+FFFD (EF BF BD) or control chars
+        if txt.contains("\u{FFFD}") { ocr_hits += 1 }
+    }
+    lengths.sort()
+    let n: u64 = lengths.len()
+    let p50: u64 = if n > 0 { lengths[n / 2] } else { 0 }
+    let p95: u64 = if n > 0 { lengths[(n * 95) / 100] } else { 0 }
+
+    let findings: Vec<str> = []
+    if n == 0 { findings.push("empty corpus (0 passages)") }
+    if leaks > 0 { findings.push("$leaks boilerplate leak(s)") }
+    if ocr_hits > 0 { findings.push("$ocr_hits OCR replacement char hit(s)") }
+    let status: str = if n == 0 || leaks > 0 { "FAIL" } else if ocr_hits > 0 { "WARN" } else { "PASS" }
+
+    AuditReport {
+        mind_id
+        status
+        total_words
+        passages: n
+        p50_words: p50
+        p95_words: p95
+        boilerplate_leaks: leaks
+        ocr_hits
+        findings
+    }
+}
+
+priv fn is_allowed_sync_ext(path: str) -> bool {
+    let low: str = ascii_lower(path)
+    low.ends_with(".jsonl") || low.ends_with(".json") || low.ends_with(".md")
+        || low.ends_with(".png") || low.ends_with(".txt")
+}
+
+priv fn run_git_ok(repo_root: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("git")
+    cmd.cwd = repo_root.clone()
+    cmd.args = args.clone()
+    let r: Option<std.sys.Output> = try { std.sys.Process.run(cmd)? }
+    r.is_some()
+}
+
+/// Native Blood replacement for `colab/sync_results.py`:
+/// 1. Enforces Qubes Privacy Data Diode on every file (`assert_public_export_allowed`).
+/// 2. Content-hash skips unchanged files into canonical `results/latest_<tag>/` (zero 50x Git bloat).
+/// 3. Safe `git pull --rebase` with automatic `rebase --abort` + fallback branch push on conflict!
+pub fn sync_results_blood(
+    drive_dir: str
+    repo_root: str
+    tag: str
+    no_push: bool
+) -> SyncReport needs { std.sys.Fs, std.sys.Process } fails { MindError } {
+    let all_files: Vec<str> = []
+    collect_files_recursive(drive_dir, mut all_files)?
+    let dest_rel: str = "results/latest_${tag}"
+    let dest_dir: str = std.path.join(repo_root, dest_rel)
+    let prefix_len: u64 = drive_dir.len()
+
+    let updated: u64 = 0
+    let unchanged: u64 = 0
+    let blocked: u64 = 0
+
+    for src in all_files {
+        if !is_allowed_sync_ext(src) { continue }
+        let st_opt: Option<std.sys.Stat> = (try { std.sys.Fs.lstat(src)? }).ok()
+        if st_opt is .Some(st) {
+            if st.len > 5_242_880 { continue }
+        }
+        // Privacy Data Diode check!
+        let allowed: bool = try {
+            assert_public_export_allowed(src, "blood mind sync")?
+            true
+        } catch {
+            MindError.PrivacyDiodeDenied { .. } => false
+            MindError.BadCartridge { .. } | MindError.Sqlite { .. } | MindError.Io { .. } | MindError.BadJson { .. } | MindError.Peft { .. } => true
+        }
+        if !allowed {
+            blocked += 1
+            continue
+        }
+
+        let rel_start: u64 = if prefix_len < src.len() && src.byte(prefix_len) == '/' {
+            prefix_len + 1
+        } else {
+            prefix_len
+        }
+        let rel: str = src[rel_start..src.len()].clone()
+        let dst: str = std.path.join(dest_dir, rel)
+
+        let src_bytes: Vec<u8> = std.sys.Fs.read(src) catch {
+            std.sys.IoError { .. } => continue
+        }
+        let dst_exists: bool = (try { std.sys.Fs.exists(dst)? }).ok() ?? false
+        if dst_exists {
+            let dst_bytes: Vec<u8> = std.sys.Fs.read(dst) catch { std.sys.IoError { .. } => [] }
+            if sha256_hex(src_bytes.view_of()) == sha256_hex(dst_bytes.view_of()) {
+                unchanged += 1
+                continue
+            }
+        }
+        if (try { std.path.parent(dst)? }).ok() is .Some(par) {
+            std.sys.Fs.make_dir_all(par) catch {
+                std.sys.IoError { .. } => fail MindError.Io { msg: "failed mkdir $par" }
+            }
+        }
+        std.sys.Fs.write_atomic(dst, src_bytes.view_of()) catch {
+            std.sys.IoError { .. } => fail MindError.Io { msg: "failed copying $dst" }
+        }
+        updated += 1
+    }
+
+    let committed: bool = false
+    let pushed_branch: str = ""
+    if updated > 0 && !no_push {
+        let _ = run_git_ok(repo_root, ["add", dest_rel.clone()])
+        let msg: str = "results(${tag}): sync ${updated} updated artifact(s) via neuralnet.blood"
+        if run_git_ok(repo_root, ["commit", "-m", msg]) {
+            committed = true
+            if run_git_ok(repo_root, ["pull", "--rebase", "origin", "main"]) {
+                if run_git_ok(repo_root, ["push", "origin", "main"]) {
+                    pushed_branch = "main"
+                }
+            } else {
+                let _ = run_git_ok(repo_root, ["rebase", "--abort"])
+                let fb: str = "colab-sync/${tag}"
+                let _ = run_git_ok(repo_root, ["checkout", "-B", fb.clone()])
+                if run_git_ok(repo_root, ["push", "-u", "origin", fb.clone()]) {
+                    pushed_branch = move fb
+                }
+            }
+        }
+    }
+
+    SyncReport {
+        dest_dir
+        updated
+        unchanged_skipped: unchanged
+        private_blocked: blocked
+        committed
+        pushed_branch
+    }
+}

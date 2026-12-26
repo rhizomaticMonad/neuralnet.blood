@@ -555,7 +555,122 @@ priv fn parse_opt_u64(args: [str], idx: u64, fallback: u64) -> u64 fails { std.M
     if args.len() > idx { std.num.parse_u64(args[idx])? } else { fallback }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+priv fn run_mind_cli(args: [str]) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, MindError, PeftMlxError, std.Malformed, std.Overflow } {
+    if args.len < 2 {
+        std.sys.Stdio.write_out(
+            """
+neuralnet.blood — Native Mind Cartridge CLI (`caps`: NO .Net!)
+  mind pack <mind_dir> <out.mind> [adapter_dir]
+  mind inspect <cartridge.mind>
+  mind route <query> <c1.mind> <c2.mind> [...]
+  mind query <cartridge.mind> <query>
+  mind audit <mind_dir>
+  mind personal <mind_id> <input_dir> <out_dir>
+  mind convert-mlx <peft_dir> <mlx_out_dir>
+  mind verify-quotes <cartridge.mind> <reply_text>
+  mind replay <cartridge.mind> <replay_id> <prompt> <output>
+  mind bagit <cartridge.mind> <bag_dir>
+  mind sync <drive_dir> <tag> [--no-push]
+  mind ram-check <n_experts> <avg_mb>
+"""
+        )?
+        return
+    }
+    let verb: str = args[1]
+    if verb == "pack" && args.len >= 4 {
+        let adir: Option<str> = if args.len >= 5 { .Some(args[4].clone()) } else { .None }
+        let s: MindSummary = pack_mind_dir_to_cartridge(args[2], args[3], adir, "Qwen/Qwen2.5-7B-Instruct")?
+        std.sys.Stdio.write_out("[OK] Packed `${s.mind_id}` (${trust_domain_str(s.trust_domain)}) -> ${s.path} | witnesses=${s.witnesses} | centroid=${s.centroid_terms} | adapters=${s.adapter_count}\n")?
+    } else if verb == "inspect" && args.len >= 3 {
+        let s: MindSummary = inspect_mind_cartridge(args[2])?
+        std.sys.Stdio.write_out("Mind: ${s.display_name} (`${s.mind_id}`) | domain=${trust_domain_str(s.trust_domain)}\n")?
+        std.sys.Stdio.write_out("  Tradition : ${s.tradition}\n")?
+        std.sys.Stdio.write_out("  Witnesses : ${s.witnesses} | Centroid terms: ${s.centroid_terms} | Adapters: ${s.adapter_count} | Replays: ${s.eval_replays}\n")?
+        std.sys.Stdio.write_out("  SHA-256   : ${s.corpus_sha256}\n")?
+    } else if verb == "route" && args.len >= 4 {
+        let q: str = args[2]
+        let paths: Vec<str> = []
+        for i in 3..args.len { paths.push(args[i].clone()) }
+        let t0: u64 = std.perf.now_ns()
+        let ranked: Vec<RouteResult> = route_across_cartridges(q, paths.view_of(), 0.55)?
+        let dt_ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        std.sys.Stdio.write_out("=== Zero-RAM Native Blood Router (${fmt_fixed2(dt_ms)} ms, 0 MB LoRAs loaded) ===\n")?
+        for r in ranked {
+            std.sys.Stdio.write_out("  ${r.mind_id} : ${fmt_pct(r.prob.to_f32())} (centroid=${fmt_fixed4(r.centroid_sim.to_f32())}, witness=${fmt_fixed4(r.witness_sig.to_f32())})\n")?
+        }
+    } else if verb == "query" && args.len >= 4 {
+        let hits: Vec<WitnessHit> = retrieve_witnesses_mind(args[2], args[3], 3, false, 0.20)?
+        std.sys.Stdio.write_out("=== Non-Fiction Witnesses (${hits.len()} hit(s)) ===\n")?
+        for h in hits {
+            let preview_end: u64 = if h.text.len() > 260 { h.text.floor_char_boundary(260) } else { h.text.len() }
+            std.sys.Stdio.write_out("  [${h.urn}] ${h.work_title} (${h.section}) score=${fmt_fixed2(h.score)}\n    ${h.text[0..preview_end]}...\n")?
+        }
+    } else if verb == "audit" && args.len >= 3 {
+        let rep: AuditReport = audit_mind_blood(args[2])?
+        std.sys.Stdio.write_out(
+            "[${rep.status}] `${rep.mind_id}` | words=${rep.total_words} | passages=${rep.passages} | p50/p95=${rep.p50_words}/${rep.p95_words} | leaks=${rep.boilerplate_leaks} | ocr=${rep.ocr_hits}\n"
+        )?
+    } else if verb == "personal" && args.len >= 5 {
+        let pspec: PersonalBuildSpec = PersonalBuildSpec {
+            mind_id: args[2].clone()
+            input_dir: args[3].clone()
+            out_dir: args[4].clone()
+            display_name: args[2].clone()
+            append: true
+        }
+        let s: MindSummary = build_personal_mind_blood(pspec)?
+        std.sys.Stdio.write_out("[OK] Built PRIVATE personal mind `${s.mind_id}` -> ${s.path} (${s.witnesses} passages, Data Diode locked!)\n")?
+    } else if verb == "convert-mlx" && args.len >= 4 {
+        let conv: MlxConverted = convert_peft_dir_to_mlx(args[2], args[3])?
+        let peft_raw: Vec<u8> = std.sys.Fs.read(std.path.join(args[2], "adapter_model.safetensors"))?
+        let cfg_raw: str = (try { std.sys.Fs.read_text(std.path.join(args[2], "adapter_config.json"))? }).ok() ?? "{}"
+        let err: f64 = verify_peft_mlx_f32_parity(peft_raw.view_of(), conv.safetensors_bytes.view_of(), parse_peft_config_json(cfg_raw))?
+        std.sys.Stdio.write_out("[OK] Converted PEFT -> MLX (${conv.tensor_count} tensors, r=${conv.rank}, scale=${fmt_fixed2(conv.scale)}, parity_err=${fmt_fixed4(err.to_f32())}) -> ${args[3]}\n")?
+    } else if verb == "verify-quotes" && args.len >= 4 {
+        let hits: Vec<WitnessHit> = retrieve_witnesses_mind(args[2], args[3], 5, true, 0.05)?
+        let audit: CitationAudit = verify_reply_citations(args[3], hits.view_of())
+        std.sys.Stdio.write_out("[${audit.cockpit_state}] verified=${audit.verified.len()} unverified=${audit.unverified.len()}\n")?
+        for vq in audit.verified {
+            std.sys.Stdio.write_out("  [VERIFIED] ${vq.urn} (${vq.work_title} — ${vq.section}): \"${vq.quote}\"\n")?
+        }
+        for uq in audit.unverified {
+            std.sys.Stdio.write_out("  [SCHOLION] closest=${uq.closest_urn} (overlap=${fmt_fixed2(uq.closest_overlap)}): \"${uq.quote}\"\n")?
+        }
+    } else if verb == "replay" && args.len >= 6 {
+        let rec: ReplayRecord = ReplayRecord {
+            replay_id: args[3].clone()
+            base_hash: "local"
+            cartridge_hashes_json: "{}"
+            weights_json: "{}"
+            prompt: args[4].clone()
+            witness_urns_json: "[]"
+            seed: 2026
+            top_k_checksum: sha256_hex(std.bytes.of_str(args[5]).view_of())
+            output_text: args[5].clone()
+        }
+        record_eval_replay(args[2], rec)?
+        std.sys.Stdio.write_out("[OK] Recorded 5 KB lockstep replay `${args[3]}` -> ${args[2]}\n")?
+    } else if verb == "bagit" && args.len >= 4 {
+        let sha: str = export_bagit_blood(args[2], args[3])?
+        std.sys.Stdio.write_out("[OK] Exported RFC 8493 BagIt -> ${args[3]} (sha256=$sha)\n")?
+    } else if verb == "sync" && args.len >= 4 {
+        let no_push: bool = args.len >= 5 && args[4] == "--no-push"
+        let sr: SyncReport = sync_results_blood(args[2], ".", args[3], no_push)?
+        std.sys.Stdio.write_out("[OK] Sync -> ${sr.dest_dir} | updated=${sr.updated} | unchanged=${sr.unchanged_skipped} | private_blocked=${sr.private_blocked}\n")?
+    } else if verb == "ram-check" && args.len >= 4 {
+        let n_exp: u64 = std.num.parse_u64(args[2])?
+        let avg_mb: f64 = std.num.parse_u64(args[3])?.to_f64()
+        let sizes: Vec<f64> = Vec.filled(n_exp, avg_mb)
+        let b: RamBudget = estimate_macbook_ram_budget(sizes.view_of(), 4.3, 2, 0.8, 10.5)
+        std.sys.Stdio.write_out("16 GB MacBook Governor (${b.expert_count} experts @ ${fmt_fixed2(avg_mb)} MB | 10.5 GB usable):\n")?
+        std.sys.Stdio.write_out("  Preload-All    : ${fmt_fixed2(b.preload_all_gb)} GB (safe=${b.preload_all_safe})\n")?
+        std.sys.Stdio.write_out("  On-Demand Top-2: ${fmt_fixed2(b.ondemand_topk_gb)} GB (headroom=${fmt_fixed2(b.ondemand_headroom_gb)} GB, state=${b.cockpit_state})\n")?
+    } else {
+        std.sys.Stdio.eprintln("unknown or incomplete `mind` subcommand: $verb")
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let args: Vec<str> = std.os.args()
     provide { std.tasks.PoolTasks } {
         try {
@@ -566,6 +681,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             } else if args.len() >= 2 && args[0] == "train" {
                 let out_ckpt: str = if args.len() >= 4 { args[3].clone() } else { "trained.safetensors" }
                 run_cli_train(args[1], parse_opt_u64(args, 2, 120)?, out_ckpt)?
+            } else if args.len() >= 1 && args[0] == "mind" {
+                run_mind_cli(args.view_of())?
             } else {
                 run_discovery_lab()?
             }
@@ -595,6 +712,28 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             | SafetensorsError.ShapeMismatch { name, .. }
             | SafetensorsError.BoundsViolation { name, .. } => {
                 std.sys.Stdio.eprintln("safetensors tensor error: $name")
+                1
+            }
+            MindError.PrivacyDiodeDenied { context, reason } => {
+                std.sys.Stdio.eprintln("[DATA DIODE DENY] $context: $reason")
+                1
+            }
+            MindError.BadCartridge { msg }
+            | MindError.Sqlite { msg }
+            | MindError.Io { msg }
+            | MindError.BadJson { msg }
+            | MindError.Peft { msg } => {
+                std.sys.Stdio.eprintln("mind error: $msg")
+                1
+            }
+            PeftMlxError.BadHeader { msg }
+            | PeftMlxError.ShapeMismatch { msg }
+            | PeftMlxError.Io { msg } => {
+                std.sys.Stdio.eprintln("peft->mlx error: $msg")
+                1
+            }
+            PeftMlxError.UnsupportedDtype { dtype } => {
+                std.sys.Stdio.eprintln("peft->mlx unsupported dtype: $dtype")
                 1
             }
             e => {

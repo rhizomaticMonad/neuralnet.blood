@@ -1,0 +1,282 @@
+namespace neuralnet
+
+// Native Pure-Blood Proof Suite for the Mind Cartridge Spine (replaces `tests/verify_mind_stack.py`!)
+// Proves every invariant natively inside `blood test`:
+//   1. PEFT -> Apple Silicon MLX Safetensors conversion (F32 `0.00` parity, BF16 transpose, `scale=alpha/r`)
+//   2. Single-file `.mind` SQLite 3 cartridge packing, inspection, replay recording & BagIt SHA-256 export
+//   3. Qubes Privacy Data Diode (hard-denies `.private.mind` & PRIVATE JSON, allows PUBLIC)
+//   4. Personal voice-note builder preserves short 3-word aphorisms, timestamps & incremental append
+//   5. Genre-aware Witness retrieval (0.0% fiction bleed) + Zero-RAM semantic centroid routing
+//   6. Philology Witness Transclusion Gate (catches Harper GP-01 Douglass hallucination, verifies Marcus quote)
+//   7. Native 7-point Corpus Hygiene Auditor + Privacy-Gated `sync_results_blood` + 16 GB Mac RAM Governor
+
+test "Blood PEFT->MLX normalizer achieves bit-exact F32 parity, BF16 transpose, and exact scale=alpha/r" {
+    let r: u64 = 8
+    let d_in: u64 = 16
+    let d_out: u64 = 12
+    let a_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(r * d_in * 4)
+    for i in 0..(r * d_in) {
+        let v: f32 = (std.f64.sin(i.to_f64() * 0.19) * 0.2).to_f32()
+        a_bytes.push_u32_le(std.f32.to_bits(v))
+    }
+    let b_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d_out * r * 4)
+    for i in 0..(d_out * r) {
+        let v: f32 = (std.f64.cos(i.to_f64() * 0.23) * 0.2).to_f32()
+        b_bytes.push_u32_le(std.f32.to_bits(v))
+    }
+    let bf16_bytes: Vec<u8> = Vec.with_capacity(r * d_in * 2)
+    for i in 0..(r * d_in * 2) {
+        bf16_bytes.push((i % 251).to_u8())
+    }
+
+    let raw_list: Vec<RawStTensor> = [
+        RawStTensor {
+            name: "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight"
+            dtype: "F32"
+            shape: [r, d_in]
+            data: std.bytes.Bytes.into_vec(move a_bytes)
+        }
+        RawStTensor {
+            name: "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight"
+            dtype: "F32"
+            shape: [d_out, r]
+            data: std.bytes.Bytes.into_vec(move b_bytes)
+        }
+        RawStTensor {
+            name: "base_model.model.model.layers.1.mlp.gate_proj.lora_A.weight"
+            dtype: "BF16"
+            shape: [r, d_in]
+            data: move bf16_bytes
+        }
+    ]
+    let peft_blob: Vec<u8> = encode_raw_safetensors(raw_list.view_of(), [])
+    let cfg: PeftConfig = PeftConfig {
+        r
+        lora_alpha: 64.0
+        lora_dropout: 0.05
+        base_model: "Qwen/Qwen2.5-7B-Instruct"
+    }
+    let conv: MlxConverted = convert_peft_bytes_to_mlx(peft_blob.view_of(), cfg)?
+    assert conv.rank == 8 && conv.scale == 8.0 && conv.num_layers == 2 && conv.tensor_count == 3
+    assert conv.config_json.contains("\"scale\":8")
+
+    let max_err: f64 = verify_peft_mlx_f32_parity(peft_blob.view_of(), conv.safetensors_bytes.view_of(), cfg)?
+    assert max_err < 1e-6
+
+    let parsed_mlx: Vec<RawStTensor> = parse_raw_safetensors(conv.safetensors_bytes.view_of())?
+    let saw_bf16_transposed: bool = false
+    for t in parsed_mlx {
+        if t.name == "model.layers.1.mlp.gate_proj.lora_a" {
+            assert t.dtype == "BF16" && t.shape.len() == 2 && t.shape[0] == d_in && t.shape[1] == r
+            saw_bf16_transposed = true
+        }
+    }
+    assert saw_bf16_transposed
+}
+
+test "Blood .mind bsqlite cartridge, Data Diode, Personal aphorisms, BagIt, Witness Gate, Routing & Sync" {
+    provide { std.sys.Host } {
+    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("nn_blood_mind_")?
+    let root: str = td.path().clone()
+    let run_ok: Option<()> = try {
+
+    // 1. Personal voice-note mind: preserves 3-word spoken aphorism, stamps PRIVATE, blocks Data Diode!
+    let notes_dir: str = std.path.join(root, "notes")
+    std.sys.Fs.make_dir_all(notes_dir)?
+    let note_txt: str = "Stillness reveals truth.\n\nNotice how the mind rushes before listening carefully to sorrow."
+    std.sys.Fs.write_atomic(std.path.join(notes_dir, "2026-12-25_evening.md"), std.bytes.of_str(note_txt).view_of())?
+
+    let pers_out: str = std.path.join(root, "personal_vault")
+    let pspec1: PersonalBuildSpec = PersonalBuildSpec {
+        mind_id: "my_voice"
+        input_dir: notes_dir.clone()
+        out_dir: pers_out.clone()
+        display_name: "My Voice"
+        append: true
+    }
+    let pers_sum: MindSummary = build_personal_mind_blood(pspec1)?
+    assert pers_sum.trust_domain == .Private
+    assert pers_sum.witnesses == 2
+
+    // Incremental append adds 1 new note without losing previous 2!
+    let note2: str = "Courage begins quietly when no one is watching."
+    std.sys.Fs.write_atomic(std.path.join(notes_dir, "2026-12-26_morning.md"), std.bytes.of_str(note2).view_of())?
+    let pspec2: PersonalBuildSpec = PersonalBuildSpec {
+        mind_id: "my_voice"
+        input_dir: notes_dir.clone()
+        out_dir: pers_out.clone()
+        display_name: "My Voice"
+        append: true
+    }
+    let pers_sum2: MindSummary = build_personal_mind_blood(pspec2)?
+    assert pers_sum2.witnesses == 3
+
+    // Data Diode MUST reject `.private.mind`!
+    let diode_blocked: bool = try {
+        assert_public_export_allowed(pers_sum2.path, "test_export")?
+        false
+    } catch {
+        MindError.PrivacyDiodeDenied { .. } => true
+        MindError.BadCartridge { .. } | MindError.Sqlite { .. } | MindError.Io { .. } | MindError.BadJson { .. } | MindError.Peft { .. } => false
+    }
+    assert diode_blocked
+
+    // 2. Build two PUBLIC `.mind` cartridges (Jung-style dreams + Marcus-style stoicism + fiction trap!)
+    let jung_w: Vec<Witness> = [
+        Witness {
+            urn: "urn:mind:jung:dreams:1"
+            work_title: "Psychology of the Unconscious"
+            section: "Ch I"
+            para_idx: 1
+            genre: .Essay
+            created_at: ""
+            word_count: 26
+            sha256: "a1"
+            source_url: "gutenberg"
+            license: "Public Domain"
+            text: "The recurring dream of locked rooms in an unfamiliar house reveals the shadow archetype within the unconscious psyche waiting to be integrated."
+        }
+        Witness {
+            urn: "urn:mind:jung:dreams:2"
+            work_title: "Collected Papers"
+            section: "Ch II"
+            para_idx: 2
+            genre: .Essay
+            created_at: ""
+            word_count: 22
+            sha256: "a2"
+            source_url: "gutenberg"
+            license: "Public Domain"
+            text: "Dreams speak in symbols of shadow, house, locked rooms, and unconscious tension whenever waking consciousness refuses integration."
+        }
+    ]
+    let marcus_w: Vec<Witness> = [
+        Witness {
+            urn: "urn:mind:marcus:meditations:1"
+            work_title: "Meditations"
+            section: "Book IV"
+            para_idx: 1
+            genre: .Essay
+            created_at: ""
+            word_count: 24
+            sha256: "b1"
+            source_url: "gutenberg"
+            license: "Public Domain"
+            text: "Waste no more time arguing what a good citizen ought to be; govern your own reason, duty, and stillness amidst impermanence."
+        }
+        Witness {
+            urn: "urn:mind:marcus:novel:2"
+            work_title: "Iola Leroy"
+            section: "Ch X"
+            para_idx: 2
+            genre: .Fiction
+            created_at: ""
+            word_count: 18
+            sha256: "b2"
+            source_url: "gutenberg"
+            license: "Public Domain"
+            text: "Dr. Gresham spoke of locked rooms and shadow in the drawing room while mourning his passing."
+        }
+    ]
+
+    let jung_path: str = std.path.join(root, "jung.mind")
+    let marcus_path: str = std.path.join(root, "marcus.mind")
+    let jmeta: MindMeta = MindMeta {
+        mind_id: "jung"
+        display_name: "C. G. Jung"
+        tradition: "Analytical Psychology"
+        voice_notes: "dreams shadow unconscious symbols"
+        trust_domain: .Public
+        corpus_sha256: "sha_jung"
+        base_model: "Qwen/Qwen2.5-7B-Instruct"
+    }
+    let mmeta: MindMeta = MindMeta {
+        mind_id: "marcus"
+        display_name: "Marcus Aurelius"
+        tradition: "Stoic Philosophy"
+        voice_notes: "duty stillness impermanence reason"
+        trust_domain: .Public
+        corpus_sha256: "sha_marcus"
+        base_model: "Qwen/Qwen2.5-7B-Instruct"
+    }
+    let js: MindSummary = write_mind_cartridge(jung_path, jmeta, jung_w.view_of(), .None)?
+    let ms: MindSummary = write_mind_cartridge(marcus_path, mmeta, marcus_w.view_of(), .None)?
+    assert js.witnesses == 2 && ms.witnesses == 2
+
+    // Lockstep 5 KB replay round-trip + inspect
+    let rrec: ReplayRecord = ReplayRecord {
+        replay_id: "rp1"
+        base_hash: "qwen7b-q4"
+        cartridge_hashes_json: "{\"marcus\":\"sha_marcus\"}"
+        weights_json: "{\"marcus\":1.0}"
+        prompt: "How do I stay calm?"
+        witness_urns_json: "[\"urn:mind:marcus:meditations:1\"]"
+        seed: 2026
+        top_k_checksum: "deadbeef"
+        output_text: "Govern your own reason."
+    }
+    record_eval_replay(marcus_path, rrec)?
+    let insp: MindSummary = inspect_mind_cartridge(marcus_path)?
+    assert insp.eval_replays == 1 && insp.trust_domain == .Public
+
+    // 3. Genre-aware Witness retrieval: ZERO fiction bleed (Dr. Gresham blocked!)
+    let m_hits: Vec<WitnessHit> = retrieve_witnesses_mind(marcus_path, "locked rooms shadow passing", 3, false, 0.15)?
+    assert m_hits.is_empty()
+
+    let m_good: Vec<WitnessHit> = retrieve_witnesses_mind(marcus_path, "reason duty stillness impermanence", 3, false, 0.15)?
+    assert m_good.len() == 1 && m_good[0].urn == "urn:mind:marcus:meditations:1"
+
+    // 4. Zero-RAM semantic routing snaps cleanly onto Jung for dream prompt!
+    let cpaths: [str; 2] = [jung_path.clone(), marcus_path.clone()]
+    let routed: Vec<RouteResult> = route_across_cartridges("I keep having a recurring dream of locked rooms in a house", cpaths, 0.55)?
+    assert routed.len() == 2 && routed[0].mind_id == "jung" && routed[0].prob > 0.75
+
+    // 5. Philology Witness Transclusion Gate: catches Douglass hallucination & verifies Marcus verbatim quote!
+    let bad_reply: str = "I stood before a nation and said, \"What to the slave is the 4th of July?\" to all."
+    let audit_bad: CitationAudit = verify_reply_citations(bad_reply, m_good.view_of())
+    assert audit_bad.cockpit_state == "AMBER" && audit_bad.unverified.len() == 1
+
+    let good_reply: str = "Recall this rule: \"Waste no more time arguing what a good citizen ought to be\" today."
+    let audit_good: CitationAudit = verify_reply_citations(good_reply, m_good.view_of())
+    assert audit_good.cockpit_state == "DARK_NOMINAL" && audit_good.verified.len() == 1
+
+    // 6. RFC 8493 BagIt export works on PUBLIC `.mind` (and verifies SHA-256!)
+    let bag_dir: str = std.path.join(root, "bag_marcus")
+    let bag_sha: str = export_bagit_blood(marcus_path, bag_dir)?
+    assert bag_sha.len() == 64
+    let man_txt: str = std.sys.Fs.read_text(std.path.join(bag_dir, "manifest-sha256.txt"))?
+    assert man_txt.contains(bag_sha)
+
+    // 7. Native 7-point Corpus Hygiene Auditor on personal mind dir
+    let audit_rep: AuditReport = audit_mind_blood(std.path.join(pers_out, "my_voice"))?
+    assert audit_rep.status == "PASS" && audit_rep.passages == 3 && audit_rep.boilerplate_leaks == 0
+
+    // 8. Privacy-gated deduped sync_results_blood blocks private JSON & deduplicates unchanged copies!
+    let fake_drive: str = std.path.join(root, "fake_drive")
+    let fake_repo: str = std.path.join(root, "fake_repo")
+    std.sys.Fs.make_dir_all(fake_drive)?
+    std.sys.Fs.make_dir_all(fake_repo)?
+    std.sys.Fs.write_atomic(std.path.join(fake_drive, "eval.md"), std.bytes.of_str("# Eval OK\n").view_of())?
+    std.sys.Fs.write_atomic(
+        std.path.join(fake_drive, "secret.json"),
+        std.bytes.of_str("{\"trust_domain\":\"PRIVATE\",\"note\":\"my diary\"}").view_of()
+    )?
+    let sr1: SyncReport = sync_results_blood(fake_drive, fake_repo, "test", true)?
+    assert sr1.updated == 1 && sr1.private_blocked == 1 && sr1.unchanged_skipped == 0
+    let sr2: SyncReport = sync_results_blood(fake_drive, fake_repo, "test", true)?
+    assert sr2.updated == 0 && sr2.unchanged_skipped == 1 && sr2.private_blocked == 1
+
+    // 9. Honest 16 GB MacBook RAM Budget Governor
+    let legacy_35: Vec<f64> = Vec.filled(35, 316.0)
+    let b_leg: RamBudget = estimate_macbook_ram_budget(legacy_35.view_of(), 4.3, 2, 0.8, 10.5)
+    assert !b_leg.preload_all_safe && b_leg.preload_all_gb > 15.0
+    let adapt_35: Vec<f64> = Vec.filled(35, 118.0)
+    let b_ad: RamBudget = estimate_macbook_ram_budget(adapt_35.view_of(), 4.3, 2, 0.8, 10.5)
+    assert b_ad.ondemand_safe && b_ad.ondemand_topk_gb < 6.0 && b_ad.cockpit_state == "DARK_NOMINAL"
+
+    ()
+    }
+    td.close()?
+    assert run_ok.is_some()
+    }
+}

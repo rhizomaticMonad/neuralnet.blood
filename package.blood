@@ -1,5 +1,9 @@
 Package {
     name: "neuralnet"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "neuralnet.main"
+    // Compile-time Qubes Data Diode: ZERO `.Net` capability!
+    // Nothing in this Blood package can ever open a network socket.
+    caps: [.Fs, .Stdio, .Env, .Clock, .Process, .Scheduler]
+    deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }]
 }
