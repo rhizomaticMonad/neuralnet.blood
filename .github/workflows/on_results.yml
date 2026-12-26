@@ -1,0 +1,82 @@
+name: Notify on Colab A100 Results
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "results/**"
+
+jobs:
+  summarize-and-notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build concise run summary
+        id: summary
+        shell: python
+        run: |
+          import json, os, pathlib, subprocess
+
+          changed = subprocess.check_output(
+              ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+              text=True,
+          ).splitlines()
+          res_files = [f for f in changed if f.startswith("results/")]
+          runs = sorted({f.split("/")[1] for f in res_files if len(f.split("/")) >= 2})
+          run_tag = runs[0] if runs else "a100_run"
+
+          lines = [f"### Colab A100 Results Synced: `{run_tag}`", ""]
+          lines.append(f"- **Commit:** `{os.environ.get('GITHUB_SHA', '')[:7]}`")
+          lines.append(f"- **Files synced:** `{len(res_files)}`")
+
+          # Summarize any lineage.json files found in this push
+          highlights = []
+          for f in res_files:
+              p = pathlib.Path(f)
+              if p.name == "lineage.json" and p.exists():
+                  try:
+                      d = json.loads(p.read_text(encoding="utf-8"))
+                      mode = d.get("mode", "run")
+                      mind = d.get("mind_id") or ",".join(d.get("experts", []))
+                      tr = d.get("training", {})
+                      if "stage1_val_ppl_after" in tr:
+                          highlights.append(f"{mind} ({mode}: val_ppl={tr['stage1_val_ppl_after']})")
+                      elif "best_val_ppl" in d:
+                          highlights.append(f"{mind} ({mode}: val_ppl={d['best_val_ppl']})")
+                      else:
+                          highlights.append(f"{mind} ({mode})")
+                  except Exception:
+                      pass
+              elif p.name.startswith("runs_") and p.suffix == ".jsonl" and p.exists():
+                  n_lines = sum(1 for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip())
+                  highlights.append(f"{p.name} ({n_lines} seed runs)")
+
+          if highlights:
+              lines.append("- **Highlights:** " + " | ".join(highlights))
+
+          summary_md = "\n".join(lines) + "\n"
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              with open(step_summary, "a", encoding="utf-8") as fh:
+                  fh.write(summary_md)
+
+          short_msg = f"Run {run_tag} synced ({len(res_files)} files): " + ("; ".join(highlights[:4]) or "ready for review")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"short_msg={short_msg[:280]}\n")
+              fh.write(f"run_tag={run_tag}\n")
+
+      - name: Send phone push notification via ntfy.sh (optional)
+        if: ${{ secrets.NTFY_TOPIC != '' }}
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          RUN_TAG: ${{ steps.summary.outputs.run_tag }}
+          SHORT_MSG: ${{ steps.summary.outputs.short_msg }}
+        run: |
+          curl -fsSL \
+            -H "Title: Colab A100 Done (${RUN_TAG})" \
+            -H "Priority: default" \
+            -H "Tags: rocket,brain" \
+            -d "${SHORT_MSG}" \
+            "https://ntfy.sh/${NTFY_TOPIC}"
