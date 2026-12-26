@@ -51,6 +51,21 @@ try:
 except ImportError:
     HAS_SAFETENSORS = False
 
+try:
+    from tqdm.auto import tqdm
+except ImportError:
+    def tqdm(it, **kwargs):  # type: ignore[misc]
+        return it
+
+
+def write_status_heartbeat(out_dir: Path, payload: Dict[str, object]) -> None:
+    """Atomic 5-line `status.json` heartbeat readable anytime from Google Drive or the Playground."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tmp = out_dir / "status.json.tmp"
+    dst = out_dir / "status.json"
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, dst)
+
 
 # =============================================================================
 # 1. Scaling Presets & Configuration
@@ -794,7 +809,13 @@ def train_one_run(
     t0 = time.perf_counter()
     last_loss = 0.0
 
-    for step in range(start_step + 1, preset.steps + 1):
+    pbar = tqdm(
+        range(start_step + 1, preset.steps + 1),
+        desc=f"{task}:{arch_name}[s{seed}]",
+        leave=False,
+        dynamic_ncols=True,
+    )
+    for step in pbar:
         lr_now = wsd_lr(step, preset.steps, preset.lr)
         for pg in opt.param_groups:
             pg["lr"] = lr_now
@@ -821,6 +842,28 @@ def train_one_run(
         if step % max(50, preset.steps // 10) == 0 or step == preset.steps:
             acc = evaluate_model(model, task, preset, seed, device, use_bf16)
             history.append({"step": step, "loss": round(last_loss, 4), "eval_acc": round(acc, 4)})
+            if hasattr(pbar, "set_postfix"):
+                pbar.set_postfix(loss=f"{last_loss:.3f}", acc=f"{acc*100:.1f}%")
+            elapsed = time.perf_counter() - t0
+            done = max(1, step - start_step)
+            eta_s = (elapsed / done) * max(0, preset.steps - step)
+            write_status_heartbeat(
+                out_dir,
+                {
+                    "track": "Track A (Architecture Scaling)",
+                    "scale": preset.name,
+                    "task": task,
+                    "arch": arch_name,
+                    "seed": seed,
+                    "step": step,
+                    "total_steps": preset.steps,
+                    "pct": round(100.0 * step / max(1, preset.steps), 1),
+                    "loss": round(last_loss, 4),
+                    "eval_acc": round(acc, 4),
+                    "eta_sec": round(eta_s, 1),
+                    "health": "WARNING_NAN" if not math.isfinite(last_loss) else "OK",
+                },
+            )
 
         if save_every > 0 and (step % save_every == 0 or step == preset.steps):
             atomic_save_checkpoint(ckpt_dir, model, opt, step, history)

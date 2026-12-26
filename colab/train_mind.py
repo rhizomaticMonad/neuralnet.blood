@@ -60,9 +60,9 @@ MINDS_SCRIPT = REPO_ROOT / "minds" / "build_mind_corpus.py"
 MINDS_DATA_DIR = REPO_ROOT / "minds" / "data"
 GOLDEN_EVAL_PATH = REPO_ROOT / "eval" / "golden_prompts.json"
 
-# Reuse our exact 2026 FrontierModel from colab/scale_a100.py for `--mode micro`!
+# Reuse our exact 2026 FrontierModel + tqdm/status helpers from colab/scale_a100.py!
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from scale_a100 import FrontierModel, ModelConfig, wsd_lr  # noqa: E402
+from scale_a100 import FrontierModel, ModelConfig, tqdm, write_status_heartbeat, wsd_lr  # noqa: E402
 
 
 # =============================================================================
@@ -694,7 +694,8 @@ def run_cartridge_mode(
     t0 = time.perf_counter()
     last_cpt_loss = 0.0
 
-    for step in range(1, cpt_steps + 1):
+    pbar_cpt = tqdm(range(1, cpt_steps + 1), desc=f"CPT[{mind_id}]", leave=False, dynamic_ncols=True)
+    for step in pbar_cpt:
         lr_now = wsd_lr(step, cpt_steps, lr, min_lr_ratio=0.1)
         for pg in opt.param_groups:
             pg["lr"] = lr_now
@@ -710,8 +711,25 @@ def run_cartridge_mode(
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
         last_cpt_loss = step_loss
+        if hasattr(pbar_cpt, "set_postfix"):
+            pbar_cpt.set_postfix(loss=f"{last_cpt_loss:.3f}")
         if step % max(25, cpt_steps // 6) == 0 or step == cpt_steps:
-            print(f"    CPT step {step:4d}/{cpt_steps} | loss={last_cpt_loss:.4f} | {time.perf_counter() - t0:.1f}s")
+            elapsed = time.perf_counter() - t0
+            eta_s = (elapsed / step) * max(0, cpt_steps - step)
+            write_status_heartbeat(
+                out_root,
+                {
+                    "track": "Track B (Mind Expert CPT)",
+                    "mind_id": mind_id,
+                    "step": step,
+                    "total_steps": cpt_steps,
+                    "pct": round(100.0 * step / max(1, cpt_steps), 1),
+                    "loss": round(last_cpt_loss, 4),
+                    "eta_sec": round(eta_s, 1),
+                    "health": "WARNING_NAN" if not math.isfinite(last_cpt_loss) else "OK",
+                },
+            )
+            print(f"    CPT step {step:4d}/{cpt_steps} | loss={last_cpt_loss:.4f} | {elapsed:.1f}s")
 
     val_ppl_after = eval_cpt_val_ppl()
     print(f"  Stage-1 CPT complete: val_ppl {val_ppl_before:.2f} -> {val_ppl_after:.2f}")
@@ -732,7 +750,8 @@ def run_cartridge_mode(
         model.train()
         t1 = time.perf_counter()
         print(f"  Stage-2 Socratic SFT: {len(encoded_sft)} grounded dialogues + 8% anchor | steps={sft_steps} | lr={sft_lr}")
-        for step in range(1, sft_steps + 1):
+        pbar_sft = tqdm(range(1, sft_steps + 1), desc=f"SFT[{mind_id}]", leave=False, dynamic_ncols=True)
+        for step in pbar_sft:
             lr_now = wsd_lr(step, sft_steps, sft_lr, min_lr_ratio=0.1)
             for pg in opt_sft.param_groups:
                 pg["lr"] = lr_now
@@ -755,8 +774,23 @@ def run_cartridge_mode(
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt_sft.step()
             last_sft_loss = s_loss
+            if hasattr(pbar_sft, "set_postfix"):
+                pbar_sft.set_postfix(loss=f"{last_sft_loss:.3f}")
             if step % max(20, sft_steps // 4) == 0 or step == sft_steps:
-                print(f"    SFT step {step:4d}/{sft_steps} | response_loss={last_sft_loss:.4f} | {time.perf_counter() - t1:.1f}s")
+                elapsed = time.perf_counter() - t1
+                write_status_heartbeat(
+                    out_root,
+                    {
+                        "track": "Track B (Mind Expert Socratic SFT)",
+                        "mind_id": mind_id,
+                        "step": step,
+                        "total_steps": sft_steps,
+                        "pct": round(100.0 * step / max(1, sft_steps), 1),
+                        "loss": round(last_sft_loss, 4),
+                        "health": "WARNING_NAN" if not math.isfinite(last_sft_loss) else "OK",
+                    },
+                )
+                print(f"    SFT step {step:4d}/{sft_steps} | response_loss={last_sft_loss:.4f} | {elapsed:.1f}s")
 
     # 6. Save portable PEFT/Arrow/MLX-compatible adapter.safetensors!
     adapter_dir = out_dir / "adapter"
