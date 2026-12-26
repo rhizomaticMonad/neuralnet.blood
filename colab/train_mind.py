@@ -320,7 +320,8 @@ def run_micro_mode(
     best_val = float("inf")
     last_train_loss = 0.0
 
-    for step in range(1, steps + 1):
+    pbar = tqdm(range(1, steps + 1), desc=f"Micro {mind_id} ({arch})", dynamic_ncols=True)
+    for step in pbar:
         lr_now = wsd_lr(step, steps, lr)
         for pg in opt.param_groups:
             pg["lr"] = lr_now
@@ -337,12 +338,30 @@ def run_micro_mode(
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
         last_train_loss = float(ce.item())
+        if hasattr(pbar, "set_postfix") and (step == 1 or step % 10 == 0 or step == steps):
+            pbar.set_postfix(ce=f"{last_train_loss:.3f}")
 
-        if step % max(100, steps // 10) == 0 or step == steps:
+        if step % max(50, steps // 10) == 0 or step == steps:
             vl = eval_val_loss()
             ppl = math.exp(min(20.0, vl))
             dt_s = time.perf_counter() - t0
+            eta_s = (dt_s / step) * max(0, steps - step)
             print(f"    step {step:5d}/{steps} | train_ce={last_train_loss:.4f} | val_ce={vl:.4f} (ppl={ppl:.2f}) | {dt_s:.1f}s")
+            write_status_heartbeat(
+                out_root,
+                {
+                    "track": "Track B (Pure From-Scratch Micro-Mind)",
+                    "mind": mind_id,
+                    "arch": arch,
+                    "step": step,
+                    "total_steps": steps,
+                    "pct": round(100.0 * step / max(1, steps), 1),
+                    "loss": round(last_train_loss, 4),
+                    "val_ce": round(vl, 4),
+                    "eta_sec": round(eta_s, 1),
+                    "health": "WARNING_NAN" if not math.isfinite(last_train_loss) else "OK",
+                },
+            )
             if vl < best_val:
                 best_val = vl
                 if HAS_SAFETENSORS:
