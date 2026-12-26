@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "mind_id": "harper",
+  "mode": "lora_mind_expert",
+  "created_utc": "2026-12-26T03:20:23.150567+00:00",
+  "git_commit": "c4b79ecfc9abf200f9b6daebcd5054976a69d556",
+  "base_model": "Qwen/Qwen2.5-7B-Instruct",
+  "corpus_sha256": "4677e4a082c1f186f6325ffd3f309736bf4c1d53aff05796c91f9a3a7ff75e96",
+  "corpus_words": 93179,
+  "corpus_passages": 2187,
+  "training": {
+    "seed": 2026,
+    "stage1_cpt_steps": 200,
+    "stage1_val_ppl_before": 16.5,
+    "stage1_val_ppl_after": 6.79,
+    "stage2_sft_steps": 90,
+    "stage2_sft_dialogues": 70,
+    "completion_only_sft": true,
+    "anchor_ratio": 0.08,
+    "lora_r": 64,
+    "lora_alpha": 128,
+    "lr": 0.0001,
+    "final_cpt_loss": 1.4107,
+    "final_sft_loss": 0.0584
+  },
+  "eval": {
+    "golden_suite": "eval/golden_prompts.json",
+    "prompts_evaluated": 6,
+    "corporate_leaks_base_prompt": 0,
+    "corporate_leaks_base_rag": 0,
+    "corporate_leaks_expert_rag": 0,
+    "report_path": "/content/drive/MyDrive/neuralnet_blood_runs/track_b/cartridges/harper/eval_blind_comparison.md"
+  }
+}
