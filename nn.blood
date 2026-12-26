@@ -119,6 +119,34 @@ pub fn global_grad_norm(store: ParamStore, tape: Tape, vars: [Var]) -> f32 {
     std.f64.sqrt(sq).to_f32()
 }
 
+/// Shared single-parameter AdamW update kernel (used by `adamw_step`, `muon_step`, and `GradAccum`).
+priv fn adamw_update_param(
+    mut p: Param
+    grads: [f32]
+    scale: f32
+    lr: f32
+    beta1: f32
+    beta2: f32
+    eps: f32
+    bc1: f32
+    bc2: f32
+    weight_decay: f32
+) {
+    let decay: f32 = if p.weight_decay_exempt { 0.0 } else { weight_decay }
+    for j in 0..p.data.data.len() {
+        let grad: f32 = grads[j] * scale
+        let m_new: f32 = beta1 * p.m[j] + (1.0 - beta1) * grad
+        let v_new: f32 = beta2 * p.v[j] + (1.0 - beta2) * grad * grad
+        p.m[j] = m_new
+        p.v[j] = v_new
+        let m_hat: f32 = m_new / bc1
+        let v_hat: f32 = v_new / bc2
+        let w: f32 = p.data.data[j]
+        let decayed: f32 = if decay > 0.0 { w * (1.0 - lr * decay) } else { w }
+        p.data.data[j] = decayed - lr * m_hat / (std.f32.sqrt(v_hat) + eps)
+    }
+}
+
 /// Run one AdamW update step in-place on `store` (zero heap allocations).
 pub fn adamw_step(mut store: ParamStore, tape: Tape, vars: [Var], cfg: AdamWConfig) -> f32 {
     store.step += 1
@@ -129,25 +157,12 @@ pub fn adamw_step(mut store: ParamStore, tape: Tape, vars: [Var], cfg: AdamWConf
         1.0
     }
     let t_f: f64 = store.step.to_f64()
-    let bias_corr1: f32 = (1.0 - std.f64.pow(cfg.beta1.to_f64(), t_f)).to_f32()
-    let bias_corr2: f32 = (1.0 - std.f64.pow(cfg.beta2.to_f64(), t_f)).to_f32()
+    let bc1: f32 = (1.0 - std.f64.pow(cfg.beta1.to_f64(), t_f)).to_f32()
+    let bc2: f32 = (1.0 - std.f64.pow(cfg.beta2.to_f64(), t_f)).to_f32()
 
     for i in 0..store.params.len() {
         let g: [f32] = tape.grad_slice(vars[i])
-        let n: u64 = store.params[i].data.data.len()
-        let decay: f32 = if store.params[i].weight_decay_exempt { 0.0 } else { cfg.weight_decay }
-        for j in 0..n {
-            let grad: f32 = g[j] * clip_scale
-            let m_new: f32 = cfg.beta1 * store.params[i].m[j] + (1.0 - cfg.beta1) * grad
-            let v_new: f32 = cfg.beta2 * store.params[i].v[j] + (1.0 - cfg.beta2) * grad * grad
-            store.params[i].m[j] = m_new
-            store.params[i].v[j] = v_new
-            let m_hat: f32 = m_new / bias_corr1
-            let v_hat: f32 = v_new / bias_corr2
-            let w: f32 = store.params[i].data.data[j]
-            let decayed: f32 = w * (1.0 - cfg.lr * decay)
-            store.params[i].data.data[j] = decayed - cfg.lr * m_hat / (std.f32.sqrt(v_hat) + cfg.eps)
-        }
+        adamw_update_param(mut store.params[i], g, clip_scale, cfg.lr, cfg.beta1, cfg.beta2, cfg.eps, bc1, bc2, cfg.weight_decay)
     }
     gnorm
 }
@@ -274,13 +289,13 @@ pub fn muon_step(
         let g: [f32] = tape.grad_slice(vars[i])
         let n: u64 = store.params[i].data.data.len()
         let is_2d: bool = !store.params[i].weight_decay_exempt
-            && store.params[i].data.shape.rank() == 2
-            && store.params[i].data.shape.axes[0].size > 1
-            && store.params[i].data.shape.axes[1].size > 1
+            && store.params[i].data.shape.rank == 2
+            && store.params[i].data.shape.ax0_size > 1
+            && store.params[i].data.shape.ax1_size > 1
 
         if is_2d {
-            let r: u64 = store.params[i].data.shape.axes[0].size
-            let c: u64 = store.params[i].data.shape.axes[1].size
+            let r: u64 = store.params[i].data.shape.ax0_size
+            let c: u64 = store.params[i].data.shape.ax1_size
             let tall: bool = r > c
             let ns_r: u64 = if tall { c } else { r }
             let ns_c: u64 = if tall { r } else { c }
@@ -316,17 +331,7 @@ pub fn muon_step(
                 }
             }
         } else {
-            // 1D biases / RMSNorm weights -> AdamW
-            for j in 0..n {
-                let grad: f32 = g[j] * clip_scale
-                let m_new: f32 = cfg.adam_beta1 * store.params[i].m[j] + (1.0 - cfg.adam_beta1) * grad
-                let v_new: f32 = cfg.adam_beta2 * store.params[i].v[j] + (1.0 - cfg.adam_beta2) * grad * grad
-                store.params[i].m[j] = m_new
-                store.params[i].v[j] = v_new
-                let m_hat: f32 = m_new / bias_corr1
-                let v_hat: f32 = v_new / bias_corr2
-                store.params[i].data.data[j] -= cfg.adam_lr * m_hat / (std.f32.sqrt(v_hat) + cfg.adam_eps)
-            }
+            adamw_update_param(mut store.params[i], g, clip_scale, cfg.adam_lr, cfg.adam_beta1, cfg.adam_beta2, cfg.adam_eps, bias_corr1, bias_corr2, 0.0)
         }
     }
     gnorm
@@ -527,14 +532,18 @@ pub fn GradAccum.add_from(mut acc: GradAccum, tape: Tape, vars: [Var]) {
     }
 }
 
-/// Apply one averaged AdamW update from accumulated mini-batch gradients, returning pre-clip norm.
-pub fn GradAccum.step_adamw(mut acc: GradAccum, mut store: ParamStore, cfg: AdamWConfig) -> f32 {
+/// Apply one AdamW update from accumulated gradients scaled by `grad_scale` (e.g. `1/count` or `1.0`).
+pub fn GradAccum.step_adamw_scaled(
+    mut acc: GradAccum
+    mut store: ParamStore
+    cfg: AdamWConfig
+    grad_scale: f32
+) -> f32 {
     if acc.count == 0 { return 0.0 }
-    let inv_b: f32 = 1.0 / acc.count.to_f32()
     let sq: f64 = 0.0
     for i in 0..acc.grads.len() {
         for j in 0..acc.grads[i].len() {
-            let g: f64 = (acc.grads[i][j] * inv_b).to_f64()
+            let g: f64 = (acc.grads[i][j] * grad_scale).to_f64()
             sq += g * g
         }
     }
@@ -548,30 +557,25 @@ pub fn GradAccum.step_adamw(mut acc: GradAccum, mut store: ParamStore, cfg: Adam
     let t_f: f64 = store.step.to_f64()
     let bc1: f32 = (1.0 - std.f64.pow(cfg.beta1.to_f64(), t_f)).to_f32()
     let bc2: f32 = (1.0 - std.f64.pow(cfg.beta2.to_f64(), t_f)).to_f32()
-    let scale: f32 = inv_b * clip_scale
+    let scale: f32 = grad_scale * clip_scale
 
     for i in 0..store.params.len() {
-        let decay: f32 = if store.params[i].weight_decay_exempt { 0.0 } else { cfg.weight_decay }
-        for j in 0..store.params[i].data.data.len() {
-            let grad: f32 = acc.grads[i][j] * scale
-            let m_new: f32 = cfg.beta1 * store.params[i].m[j] + (1.0 - cfg.beta1) * grad
-            let v_new: f32 = cfg.beta2 * store.params[i].v[j] + (1.0 - cfg.beta2) * grad * grad
-            store.params[i].m[j] = m_new
-            store.params[i].v[j] = v_new
-            let m_hat: f32 = m_new / bc1
-            let v_hat: f32 = v_new / bc2
-            let w: f32 = store.params[i].data.data[j]
-            store.params[i].data.data[j] = w * (1.0 - cfg.lr * decay) - cfg.lr * m_hat / (std.f32.sqrt(v_hat) + cfg.eps)
-        }
+        adamw_update_param(mut store.params[i], acc.grads[i], scale, cfg.lr, cfg.beta1, cfg.beta2, cfg.eps, bc1, bc2, cfg.weight_decay)
     }
     acc.zero()
     gnorm
 }
 
+/// Apply one averaged AdamW update from accumulated mini-batch gradients, returning pre-clip norm.
+pub fn GradAccum.step_adamw(mut acc: GradAccum, mut store: ParamStore, cfg: AdamWConfig) -> f32 {
+    if acc.count == 0 { return 0.0 }
+    acc.step_adamw_scaled(mut store, cfg, 1.0 / acc.count.to_f32())
+}
+
 /// Compile-time linear mini-batch guard (ADR-09).
 /// Opening a batch via `accum.begin_batch()` zeroes previous gradients automatically and
 /// returns a `linear struct` that the Blood compiler forces you to consume exactly once via
-/// `commit_adamw(...)` or `discard(...)` — making forgotten `.zero()` or forgotten steps impossible!
+/// `commit_adamw(...)`, `commit_adamw_sum(...)`, or `discard(...)`.
 pub linear struct GradBatch {
     pub micro_steps: u64
 }
@@ -594,6 +598,16 @@ pub fn GradBatch.commit_adamw(
 ) -> f32 {
     let GradBatch { .. } = move b
     acc.step_adamw(mut store, cfg)
+}
+
+pub fn GradBatch.commit_adamw_sum(
+    move b: GradBatch
+    mut acc: GradAccum
+    mut store: ParamStore
+    cfg: AdamWConfig
+) -> f32 {
+    let GradBatch { .. } = move b
+    acc.step_adamw_scaled(mut store, cfg, 1.0)
 }
 
 pub fn GradBatch.discard(move b: GradBatch, mut acc: GradAccum) {

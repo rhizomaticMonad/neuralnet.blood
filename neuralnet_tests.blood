@@ -574,18 +574,27 @@ test "KvCache step_cached matches full MiniGpt.forward on Looped + Engram model 
             }
         }
 
-        // Prefix snapshot + rewind produces exact same logits for a branched continuation!
+        // Zero-copy O(1) linear KvBranchGuard rewind produces exact same logits for a branched continuation!
         cache.rewind(3, seq[2])
-        let snap: KvSnapshot = cache.snapshot()
-        model.step_cached(store, mut cache, seq[3], 0)?
-        let branch1: Vec<f32> = []
-        for v in 0..cfg.vocab_size { branch1.push(cache.logits_view()[v]) }
+        let b1 = cache.begin_branch()
+        try {
+            model.step_cached(store, mut cache, seq[3], 0)?
+        } catch {
+            e => { b1.rewind(mut cache); fail e }
+        }
+        let branch1: Vec<f32> = [v for v in cache.logits_view()]
+        b1.rewind(mut cache)
 
-        cache.restore(snap)?
-        model.step_cached(store, mut cache, seq[3], 0)?
+        let b2 = cache.begin_branch()
+        try {
+            model.step_cached(store, mut cache, seq[3], 0)?
+        } catch {
+            e => { b2.rewind(mut cache); fail e }
+        }
         for v in 0..cfg.vocab_size {
             assert_close(cache.logits_view()[v], branch1[v], 1e-6)
         }
+        b2.commit()
     }
 }
 
@@ -896,23 +905,27 @@ test "finite-difference gradcheck passes for differentiable SurpriseDeltaNet and
 }
 
 test "MQAR, RULER-VT, and MQAR-Boilerplate diagnostic suite + runs.jsonl work end-to-end" {
-    provide { std.sys.MemFs, Compute.Simd } {
+    provide { std.sys.MemFs, Compute.Simd, std.tasks.PoolTasks } {
         let records: Vec<SeedRunRecord> = []
-        let seeds: Vec<u64> = [42]
-        let rep: MultiSeedReport = run_multi_seed_ablation(AblationSpec {
-            label: "SurpriseGDN2"
-            task: .MqarBoilerplate
-            mixer: .SurpriseGdn2
-            n_layers: 1
-            n_loops: 2
-            use_infiloop: true
-            use_jepa: true
-            opt_steps: 10
-            batch_size: 2
-            eval_episodes: 6
-        }, seeds, mut records)?
-        assert rep.n_seeds == 1
-        assert rep.sample_thresholds.len() == 4
+        let seeds: [u64; 1] = [42]
+        let specs: Vec<AblationSpec> = [
+            AblationSpec {
+                label: "SurpriseGDN2"
+                task: .MqarBoilerplate
+                mixer: .SurpriseGdn2
+                n_layers: 1
+                n_loops: 2
+                use_infiloop: true
+                use_jepa: true
+                opt_steps: 10
+                batch_size: 2
+                eval_episodes: 6
+            }
+        ]
+        let reps: Vec<MultiSeedReport> = run_ablation_suite_parallel(specs, seeds, mut records)?
+        assert reps.len() == 1
+        assert reps[0].n_seeds == 1
+        assert reps[0].sample_thresholds.len() == 4
         assert records.len() == 1
         write_experiment_ledger("runs.jsonl", records)?
         let text: str = std.sys.Fs.read_text("runs.jsonl")?
@@ -1175,7 +1188,7 @@ test "ADR-09 Blood-native MixerParams, linear KvBranchGuard/GradBatch, and paral
         assert cache.seq_len == before_len + 1
     }
 
-    // 3. Multi-core std.tasks.par_map matches single-threaded ablation bit-for-bit!
+    // 3. Multi-core std.tasks.par_map matches single-threaded train_and_eval_one_seed bit-for-bit!
     let spec = AblationSpec {
         label: "GDN2-Par"
         task: .Mqar
@@ -1188,10 +1201,11 @@ test "ADR-09 Blood-native MixerParams, linear KvBranchGuard/GradBatch, and paral
         batch_size: 2
         eval_episodes: 6
     }
-    let seeds: Vec<u64> = [101, 202]
-    let seq_recs: Vec<SeedRunRecord> = []
-    let seq_rep = provide { Compute.Simd } {
-        run_multi_seed_ablation(spec, seeds, mut seq_recs)?
+    let seeds: [u64; 2] = [101, 202]
+    let (seq_params, seq_mean) = provide { Compute.Simd } {
+        let r0 = train_and_eval_one_seed(spec, seeds[0])?
+        let r1 = train_and_eval_one_seed(spec, seeds[1])?
+        (r0.params, ((r0.eval_acc.to_f64() + r1.eval_acc.to_f64()) / 2.0).to_f32())
     }
     let par_recs: Vec<SeedRunRecord> = []
     let specs: Vec<AblationSpec> = [spec]
@@ -1199,6 +1213,102 @@ test "ADR-09 Blood-native MixerParams, linear KvBranchGuard/GradBatch, and paral
         run_ablation_suite_parallel(specs, seeds, mut par_recs)?
     }
     assert par_reps.len() == 1
-    assert par_reps[0].params == seq_rep.params
-    assert_close(par_reps[0].mean_acc, seq_rep.mean_acc, 1e-6)
+    assert par_reps[0].params == seq_params
+    assert_close(par_reps[0].mean_acc, seq_mean, 1e-6)
+}
+
+/// Zero-heap-allocation proof for the Copy-ified `JsonFsm` logit mask!
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_json_mask(tok: CharTokenizer, fsm: JsonFsm, mut logits: [f32]) -> u64 {
+    mask_logits_char_json(tok, fsm, mut logits)
+}
+
+test "Copy JsonFsm logit masking proves 0 heap allocs and 0 buffer copies" {
+    let tok = CharTokenizer.from_text("{\"a\":1,\"b\":false,\"c\":null,\"d\":-0}23456789xyz_ ")
+    let fsm = JsonFsm.new(3, 4, 8)
+    let logits: Vec<f32> = Vec.with_capacity(tok.vocab_size)
+    for _ in 0..tok.vocab_size { logits.push(0.5) }
+    let n_open = zero_alloc_json_mask(tok, fsm, mut logits.slice_mut(0, tok.vocab_size))
+    assert n_open == 1
+    assert fsm.step_byte('{')
+    let n_key = zero_alloc_json_mask(tok, fsm, mut logits.slice_mut(0, tok.vocab_size))
+    assert n_key >= 1
+}
+
+test "Tape fuzz: Copy JsonFsm always produces RFC-8259 valid JSON across arbitrary parameters" (_seed: u64, mut t: std.Tape) {
+    let max_depth = t.uint_span(1, 4)
+    let max_fields = t.uint_span(1, 4)
+    let max_str = t.uint_span(1, 6)
+    let fsm = JsonFsm.new(max_depth, max_fields, max_str)
+    let out = std.bytes.Bytes.new()
+    for _ in 0..160 {
+        if fsm.is_done() { break }
+        let legal: Vec<u8> = []
+        for b in 32..127 {
+            let probe = fsm
+            if probe.step_byte(b.to_u8()) { legal.push(b.to_u8()) }
+        }
+        assert !legal.is_empty()
+        let chosen = legal[t.pick(legal.len())]
+        assert fsm.step_byte(chosen)
+        out.push_byte(chosen)
+    }
+    assert fsm.is_done()
+    let s = out.into_str()?
+    let _ = std.json.format_pretty(s)?
+}
+
+test "Tape fuzz: Safetensors Writer + intrinsic loader round-trip arbitrary weights bit-exact" (_seed: u64, mut t: std.Tape) {
+    let rows = t.uint_span(1, 6)
+    let cols = t.uint_span(1, 6)
+    let store1 = ParamStore.new()
+    let w_data: Vec<f32> = Vec.with_capacity(rows * cols)
+    for _ in 0..(rows * cols) {
+        w_data.push((t.int_span(-1000, 1000).to_f32()) * 0.013)
+    }
+    let b_data: Vec<f32> = Vec.with_capacity(cols)
+    for _ in 0..cols {
+        b_data.push((t.int_span(-500, 500).to_f32()) * 0.017)
+    }
+    let _ = store1.add("w.proj", Tensor.from_vec(Shape.d2("in", rows, "out", cols), move w_data)?, false)
+    let _ = store1.add("b.proj", Tensor.from_vec(Shape.d1("out", cols), move b_data)?, true)
+
+    let raw = encode_safetensors(store1)
+    let store2 = ParamStore.new()
+    let _ = store2.add("w.proj", Tensor.zeros(Shape.d2("in", rows, "out", cols)), false)
+    let _ = store2.add("b.proj", Tensor.zeros(Shape.d1("out", cols)), true)
+    load_safetensors_into(raw, mut store2)?
+
+    for i in 0..store1.params.len() {
+        for j in 0..store1.params[i].data.data.len() {
+            assert std.f32.to_bits(store1.params[i].data.data[j]) == std.f32.to_bits(store2.params[i].data.data[j])
+        }
+    }
+}
+
+test "Tape fuzz: Q4_0 direct matmul matches dense dequantized matmul for arbitrary dims" (_seed: u64, mut t: std.Tape) {
+    let m = t.uint_span(1, 4)
+    let k = t.uint_span(1, 40)
+    let n = t.uint_span(1, 5)
+    let w_vec: Vec<f32> = Vec.with_capacity(n * k)
+    for _ in 0..(n * k) {
+        w_vec.push((t.int_span(-100, 100).to_f32()) * 0.02)
+    }
+    let a_vec: Vec<f32> = Vec.with_capacity(m * k)
+    for _ in 0..(m * k) {
+        a_vec.push((t.int_span(-100, 100).to_f32()) * 0.02)
+    }
+    let wt = Tensor.from_vec(Shape.d2("out", n, "in", k), move w_vec)?
+    let q = quantize_q4(wt)
+    let dq = dequantize_q4(q)
+    let out: Vec<f32> = Vec.with_capacity(m * n)
+    for _ in 0..(m * n) { out.push(0.0) }
+    linear_q4_into(a_vec, q, m, k, n, mut out.slice_mut(0, m * n))?
+    for r in 0..m {
+        for c in 0..n {
+            let want: f32 = 0.0
+            for kk in 0..k { want += a_vec[r * k + kk] * dq.data[c * k + kk] }
+            assert_close(out[r * n + c], want, 1e-4)
+        }
+    }
 }

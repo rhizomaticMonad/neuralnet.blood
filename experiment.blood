@@ -3,15 +3,10 @@ namespace neuralnet
 // ============================================================================
 // 2026 SEQUENCE-MODEL DIAGNOSTIC SUITE & PRIVATE EXPERIMENT FLIGHT RECORDER
 //
-// Benchmarks:
-//   1. MQAR (Multi-Query Associative Recall with Distractor Haystack)
-//      Tests multi-needle key-value binding & retention across distracting noise.
-//   2. RULER-VT (Dynamic Variable Tracking with Surgical Overwrites)
-//      Tests BOTH long-horizon retention of unchanged variables AND exact
-//      overwriting of mutated variables across distracting noise.
-//
-// Both tasks evaluate strictly on FRESH HELD-OUT episodes (zero memorization)
-// and exclusively on the recalled value positions (random chance = 16.7%).
+// Benchmarks (strictly held-out fresh episodes, random chance = 16.7%):
+//   1. MQAR             : 3 bindings + random distractor haystack
+//   2. RULER-VT         : 3 bindings + surgical overwrite + distractors
+//   3. MQAR-Boilerplate : 3 bindings + repetitive 4-token boilerplate haystack
 // ============================================================================
 
 @derive(Copy, Eq, Show)
@@ -30,6 +25,8 @@ pub struct Episode {
 pub const DIAG_VOCAB: u64 = 20
 priv const TOK_BIND: u64 = 18
 priv const TOK_QUERY: u64 = 19
+priv const KEY_POOL_INIT: [u64; 6] = [0, 1, 2, 3, 4, 5]
+priv const QUERY_ORD_INIT: [u64; 3] = [0, 1, 2]
 
 priv fn push_seq_step(mut seq: Vec<u64>, mut mask_after: Vec<f32>, tok: u64, score_this: f32) {
     seq.push(tok)
@@ -54,34 +51,28 @@ priv fn build_episode_from_seq(seq: [u64], score_flags: [f32]) -> Episode {
     Episode { inp: move inp, tgt: move tgt, mask: move mask }
 }
 
-/// Generate one randomized **MQAR** episode:
-/// 3 fresh `(K, =, V)` bindings -> `haystack_len` distractor tokens -> 3 shuffled `(?, K, V)` queries.
-pub fn sample_mqar_episode(haystack_len: u64) -> Episode needs { Rng } {
-    // Pick 3 distinct keys from 0..6 and 3 values from 6..12
-    let k_pool: Vec<u64> = [0, 1, 2, 3, 4, 5]
+/// Sample 3 distinct keys from `0..6` and 3 values from `6..12`, writing `(K, =, V)` bindings.
+priv fn sample_bindings(mut seq: Vec<u64>, mut flags: Vec<f32>) -> ([u64; 3], [u64; 3]) needs { Rng } {
+    let k_pool: [u64; 6] = KEY_POOL_INIT
     for i in 0..3 {
         let j: u64 = i + Rng.below(6 - i)
         let tmp: u64 = k_pool[i]
         k_pool[i] = k_pool[j]
         k_pool[j] = tmp
     }
-    let vals: Vec<u64> = [6 + Rng.below(6), 6 + Rng.below(6), 6 + Rng.below(6)]
-
-    let seq: Vec<u64> = Vec.with_capacity(18 + haystack_len)
-    let flags: Vec<f32> = Vec.with_capacity(18 + haystack_len)
-
-    // Write phase
+    let keys: [u64; 3] = [k_pool[0], k_pool[1], k_pool[2]]
+    let vals: [u64; 3] = [6 + Rng.below(6), 6 + Rng.below(6), 6 + Rng.below(6)]
     for i in 0..3 {
-        push_seq_step(mut seq, mut flags, k_pool[i], 0.0)
+        push_seq_step(mut seq, mut flags, keys[i], 0.0)
         push_seq_step(mut seq, mut flags, TOK_BIND, 0.0)
         push_seq_step(mut seq, mut flags, vals[i], 0.0)
     }
-    // Distractor haystack (mix of noise tokens 12..18)
-    for _ in 0..haystack_len {
-        push_seq_step(mut seq, mut flags, 12 + Rng.below(6), 0.0)
-    }
-    // Query phase (shuffled order)
-    let q_ord: Vec<u64> = [0, 1, 2]
+    (keys, vals)
+}
+
+/// Append all 3 `(?, K, V)` recall queries in a freshly shuffled order.
+priv fn append_shuffled_queries(mut seq: Vec<u64>, mut flags: Vec<f32>, keys: [u64; 3], vals: [u64; 3]) needs { Rng } {
+    let q_ord: [u64; 3] = QUERY_ORD_INIT
     for i in 0..2 {
         let j: u64 = i + Rng.below(3 - i)
         let tmp: u64 = q_ord[i]
@@ -91,107 +82,66 @@ pub fn sample_mqar_episode(haystack_len: u64) -> Episode needs { Rng } {
     for i in 0..3 {
         let qi: u64 = q_ord[i]
         push_seq_step(mut seq, mut flags, TOK_QUERY, 0.0)
-        push_seq_step(mut seq, mut flags, k_pool[qi], 0.0)
+        push_seq_step(mut seq, mut flags, keys[qi], 0.0)
         push_seq_step(mut seq, mut flags, vals[qi], 1.0)
     }
+}
+
+/// Generate one randomized **MQAR** episode: 3 bindings -> random haystack -> 3 shuffled queries.
+pub fn sample_mqar_episode(haystack_len: u64) -> Episode needs { Rng } {
+    let seq: Vec<u64> = Vec.with_capacity(18 + haystack_len)
+    let flags: Vec<f32> = Vec.with_capacity(18 + haystack_len)
+    let (keys, vals) = sample_bindings(mut seq, mut flags)
+    for _ in 0..haystack_len {
+        push_seq_step(mut seq, mut flags, 12 + Rng.below(6), 0.0)
+    }
+    append_shuffled_queries(mut seq, mut flags, keys, vals)
     build_episode_from_seq(seq, flags)
 }
 
-/// Generate one randomized **RULER-VT** (Dynamic Variable Tracking) episode:
-/// 3 initial bindings -> noise -> OVERWRITE 1 variable to a brand-new value -> noise ->
-/// query BOTH the overwritten variable (must output NEW value) and an unchanged variable!
+/// Generate one randomized **RULER-VT** episode: 3 bindings -> noise -> 1 overwrite -> noise -> 2 queries.
 pub fn sample_ruler_vt_episode(half_haystack: u64) -> Episode needs { Rng } {
-    let k_pool: Vec<u64> = [0, 1, 2, 3, 4, 5]
-    for i in 0..3 {
-        let j: u64 = i + Rng.below(6 - i)
-        let tmp: u64 = k_pool[i]
-        k_pool[i] = k_pool[j]
-        k_pool[j] = tmp
-    }
-    let vals: Vec<u64> = [6 + Rng.below(6), 6 + Rng.below(6), 6 + Rng.below(6)]
     let seq: Vec<u64> = Vec.with_capacity(24 + half_haystack * 2)
     let flags: Vec<f32> = Vec.with_capacity(24 + half_haystack * 2)
-
-    // Initial bindings
-    for i in 0..3 {
-        push_seq_step(mut seq, mut flags, k_pool[i], 0.0)
-        push_seq_step(mut seq, mut flags, TOK_BIND, 0.0)
-        push_seq_step(mut seq, mut flags, vals[i], 0.0)
-    }
-    // Noise block 1
+    let (keys, vals) = sample_bindings(mut seq, mut flags)
     for _ in 0..half_haystack {
         push_seq_step(mut seq, mut flags, 12 + Rng.below(6), 0.0)
     }
-    // Overwrite variable `mut_idx` with a strictly different value
     let mut_idx: u64 = Rng.below(3)
-    let old_v: u64 = vals[mut_idx]
-    let delta: u64 = 1 + Rng.below(5)
-    let new_v: u64 = 6 + ((old_v - 6 + delta) % 6)
+    let new_v: u64 = 6 + ((vals[mut_idx] - 6 + 1 + Rng.below(5)) % 6)
     vals[mut_idx] = new_v
-    push_seq_step(mut seq, mut flags, k_pool[mut_idx], 0.0)
+    push_seq_step(mut seq, mut flags, keys[mut_idx], 0.0)
     push_seq_step(mut seq, mut flags, TOK_BIND, 0.0)
     push_seq_step(mut seq, mut flags, new_v, 0.0)
 
-    // Noise block 2
     for _ in 0..half_haystack {
         push_seq_step(mut seq, mut flags, 12 + Rng.below(6), 0.0)
     }
-    // Query overwritten variable AND an unchanged variable (in random order)
     let keep_idx: u64 = (mut_idx + 1 + Rng.below(2)) % 3
     let first_q: u64 = if Rng.below(2) == 0 { mut_idx } else { keep_idx }
     let second_q: u64 = if first_q == mut_idx { keep_idx } else { mut_idx }
     push_seq_step(mut seq, mut flags, TOK_QUERY, 0.0)
-    push_seq_step(mut seq, mut flags, k_pool[first_q], 0.0)
+    push_seq_step(mut seq, mut flags, keys[first_q], 0.0)
     push_seq_step(mut seq, mut flags, vals[first_q], 1.0)
     push_seq_step(mut seq, mut flags, TOK_QUERY, 0.0)
-    push_seq_step(mut seq, mut flags, k_pool[second_q], 0.0)
+    push_seq_step(mut seq, mut flags, keys[second_q], 0.0)
     push_seq_step(mut seq, mut flags, vals[second_q], 1.0)
     build_episode_from_seq(seq, flags)
 }
 
-/// Generate one randomized **MQAR-Boilerplate** episode:
-/// 3 fresh `(K, =, V)` bindings -> 32-token repetitive boilerplate haystack (repeating 4-token log cycle) -> 3 queries.
-/// Directly tests whether surprise-gated forgetting preserves rare facts across long boring boilerplate!
+/// Generate one randomized **MQAR-Boilerplate** episode: 3 bindings -> repetitive 4-tok cycle -> 3 queries.
 pub fn sample_mqar_boilerplate_episode(haystack_len: u64) -> Episode needs { Rng } {
-    let k_pool: Vec<u64> = [0, 1, 2, 3, 4, 5]
-    for i in 0..3 {
-        let j: u64 = i + Rng.below(6 - i)
-        let tmp: u64 = k_pool[i]
-        k_pool[i] = k_pool[j]
-        k_pool[j] = tmp
-    }
-    let vals: Vec<u64> = [6 + Rng.below(6), 6 + Rng.below(6), 6 + Rng.below(6)]
     let seq: Vec<u64> = Vec.with_capacity(18 + haystack_len)
     let flags: Vec<f32> = Vec.with_capacity(18 + haystack_len)
-
-    for i in 0..3 {
-        push_seq_step(mut seq, mut flags, k_pool[i], 0.0)
-        push_seq_step(mut seq, mut flags, TOK_BIND, 0.0)
-        push_seq_step(mut seq, mut flags, vals[i], 0.0)
-    }
-    // Repetitive predictable boilerplate pattern (random phase offset per episode, zero new info!)
+    let (keys, vals) = sample_bindings(mut seq, mut flags)
     let phase: u64 = Rng.below(4)
     for step in 0..haystack_len {
-        let tok: u64 = 12 + ((step + phase) % 4)
-        push_seq_step(mut seq, mut flags, tok, 0.0)
+        push_seq_step(mut seq, mut flags, 12 + ((step + phase) % 4), 0.0)
     }
-    let q_ord: Vec<u64> = [0, 1, 2]
-    for i in 0..2 {
-        let j: u64 = i + Rng.below(3 - i)
-        let tmp: u64 = q_ord[i]
-        q_ord[i] = q_ord[j]
-        q_ord[j] = tmp
-    }
-    for i in 0..3 {
-        let qi: u64 = q_ord[i]
-        push_seq_step(mut seq, mut flags, TOK_QUERY, 0.0)
-        push_seq_step(mut seq, mut flags, k_pool[qi], 0.0)
-        push_seq_step(mut seq, mut flags, vals[qi], 1.0)
-    }
+    append_shuffled_queries(mut seq, mut flags, keys, vals)
     build_episode_from_seq(seq, flags)
 }
 
-/// Evaluate exact top-1 recall accuracy exclusively on masked answer positions.
 priv fn eval_episode_accuracy(
     model: MiniGpt
     store: ParamStore
@@ -209,7 +159,6 @@ priv fn eval_episode_accuracy(
     for r in 0..ep.tgt.len() {
         if ep.mask[r] <= 0.0 { continue }
         let base: u64 = r * v_size
-        // Predict over value tokens 6..12 (or full vocab — full vocab is even stricter!)
         let best_c: u64 = 0
         let best_v: f32 = logits[base]
         for c in 1..v_size {
@@ -351,7 +300,6 @@ priv fn train_and_eval_one_seed(
         }
         let wall_ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
 
-        // Held-out evaluation on fresh episodes (different RNG stream via offset seed!)
         let eval_correct: u64 = 0
         let eval_total: u64 = 0
         provide { Rng.Seeded(seed + 99991) } {
@@ -364,7 +312,6 @@ priv fn train_and_eval_one_seed(
         }
         let eval_acc: f32 = if eval_total > 0 { eval_correct.to_f32() / eval_total.to_f32() } else { 0.0 }
 
-        // Exhaustive sum-type match on `MixerParams` — zero Option unwrapping!
         let learned_thresholds: Vec<f32> = []
         let last_l: u64 = model.blocks.len() - 1
         if model.blocks[last_l].mixer_params is .SurpriseDelta { thresh, .. } | .SurpriseGdn2 { thresh, .. } {
@@ -376,7 +323,7 @@ priv fn train_and_eval_one_seed(
 
         SeedRunRecord {
             label: spec.label.clone()
-            task_name: task_name.clone()
+            task_name: move task_name
             seed
             params: n_params
             steps: spec.opt_steps
@@ -388,12 +335,33 @@ priv fn train_and_eval_one_seed(
     }
 }
 
-/// Format a `SeedRunRecord` as a single self-contained JSONL line (zero-SaaS private ledger!).
+@derive(std.Json)
+priv struct LedgerRow {
+    arch: str
+    task: str
+    seed: u64
+    params: u64
+    steps: u64
+    acc_bp: u64
+    loss_bp: u64
+    wall_ms: u64
+}
+
+/// Format a `SeedRunRecord` as a single RFC-8259 JSONL line via `@derive(std.Json)`.
 pub fn format_run_jsonl(r: SeedRunRecord) -> str {
-    let acc_bp: u64 = (r.eval_acc.to_f64() * 10000.0 + 0.5).to_u64()
-    let loss_bp: u64 = (r.final_loss.to_f64() * 10000.0 + 0.5).to_u64()
-    let ms_int: u64 = (r.wall_ms + 0.5).to_u64()
-    "{\"arch\":\"${r.label}\",\"task\":\"${r.task_name}\",\"seed\":${r.seed},\"params\":${r.params},\"steps\":${r.steps},\"acc_bp\":$acc_bp,\"loss_bp\":$loss_bp,\"wall_ms\":$ms_int}\n"
+    let row: LedgerRow = LedgerRow {
+        arch: r.label.clone()
+        task: r.task_name.clone()
+        seed: r.seed
+        params: r.params
+        steps: r.steps
+        acc_bp: (r.eval_acc.to_f64() * 10000.0 + 0.5).to_u64()
+        loss_bp: (r.final_loss.to_f64() * 10000.0 + 0.5).to_u64()
+        wall_ms: (r.wall_ms + 0.5).to_u64()
+    }
+    let s: str = std.json.encode(row)
+    s.push("\n")
+    s
 }
 
 /// Append experiment ledger entries atomically to a local `.jsonl` file (100% private, zero SaaS).
@@ -411,54 +379,6 @@ pub fn write_experiment_ledger(path: str, records: [SeedRunRecord]) needs { std.
     std.sys.Fs.write_atomic(path, std.bytes.Bytes.into_vec(move out))?
 }
 
-/// Sequential multi-seed ablation (kept private as single-threaded reference for parallel parity tests).
-priv fn run_multi_seed_ablation(
-    spec: AblationSpec
-    seeds: [u64]
-    mut log_records: Vec<SeedRunRecord>
-) -> MultiSeedReport needs { Compute } fails { TensorError } {
-    let accs: Vec<f64> = Vec.with_capacity(seeds.len())
-    let sum_acc: f64 = 0.0
-    let sum_ms: f64 = 0.0
-    let params: u64 = 0
-    let sample_th: Vec<f32> = []
-    let task_name: str = task_label(spec.task)
-
-    for i in 0..seeds.len() {
-        let rec: SeedRunRecord = train_and_eval_one_seed(spec, seeds[i])?
-        params = rec.params
-        accs.push(rec.eval_acc.to_f64())
-        sum_acc += rec.eval_acc.to_f64()
-        sum_ms += rec.wall_ms
-        if i == 0 {
-            for j in 0..rec.learned_thresholds.len() {
-                sample_th.push(rec.learned_thresholds[j])
-            }
-        }
-        log_records.push(move rec)
-    }
-
-    let n_f: f64 = seeds.len().to_f64()
-    let mean_a: f64 = sum_acc / n_f
-    let var_a: f64 = 0.0
-    for i in 0..accs.len() {
-        let d: f64 = accs[i] - mean_a
-        var_a += d * d
-    }
-    let std_a: f64 = std.f64.sqrt(var_a / n_f)
-
-    MultiSeedReport {
-        label: spec.label.clone()
-        task_name: task_name.clone()
-        params
-        n_seeds: seeds.len()
-        mean_acc: mean_a.to_f32()
-        std_acc: std_a.to_f32()
-        mean_ms: sum_ms / n_f
-        sample_thresholds: move sample_th
-    }
-}
-
 priv struct ParallelJob {
     spec: AblationSpec
     seed: u64
@@ -472,16 +392,11 @@ priv fn aggregate_seed_records(
     let sum_acc = 0.0
     let sum_ms = 0.0
     let params: u64 = 0
-    let sample_th: Vec<f32> = []
+    let sample_th: Vec<f32> = if !recs.is_empty() { [x for x in recs[0].learned_thresholds] } else { [] }
     for i in 0..recs.len() {
         params = recs[i].params
         sum_acc += recs[i].eval_acc.to_f64()
         sum_ms += recs[i].wall_ms
-        if i == 0 {
-            for j in 0..recs[i].learned_thresholds.len() {
-                sample_th.push(recs[i].learned_thresholds[j])
-            }
-        }
     }
     let mean_a = sum_acc / n_f
     let var_a = 0.0
@@ -514,18 +429,7 @@ pub fn run_ablation_suite_parallel(
     for si in 0..specs.len() {
         for ki in 0..n_seeds {
             jobs.push(ParallelJob {
-                spec: AblationSpec {
-                    label: specs[si].label.clone()
-                    task: specs[si].task
-                    mixer: specs[si].mixer
-                    n_layers: specs[si].n_layers
-                    n_loops: specs[si].n_loops
-                    use_infiloop: specs[si].use_infiloop
-                    use_jepa: specs[si].use_jepa
-                    opt_steps: specs[si].opt_steps
-                    batch_size: specs[si].batch_size
-                    eval_episodes: specs[si].eval_episodes
-                }
+                spec: specs[si].clone()
                 seed: seeds[ki]
             })
         }
@@ -537,31 +441,13 @@ pub fn run_ablation_suite_parallel(
 
     let flat: Vec<SeedRunRecord> = Vec.with_capacity(results.len())
     for res in move results {
-        let rec = res?
-        flat.push(move rec)
+        flat.push(res?)
     }
 
     let reports: Vec<MultiSeedReport> = Vec.with_capacity(specs.len())
     for si in 0..specs.len() {
         let start = si * n_seeds
-        let group: Vec<SeedRunRecord> = Vec.with_capacity(n_seeds)
-        for ki in 0..n_seeds {
-            let r: view SeedRunRecord = flat[start + ki]
-            let th_copy: Vec<f32> = [x for x in r.learned_thresholds]
-            let copy_rec = SeedRunRecord {
-                label: r.label.clone()
-                task_name: r.task_name.clone()
-                seed: r.seed
-                params: r.params
-                steps: r.steps
-                eval_acc: r.eval_acc
-                final_loss: r.final_loss
-                wall_ms: r.wall_ms
-                learned_thresholds: move th_copy
-            }
-            group.push(move copy_rec)
-        }
-        reports.push(aggregate_seed_records(specs[si], group))
+        reports.push(aggregate_seed_records(specs[si], flat.view_of()[start..(start + n_seeds)]))
     }
     for rec in move flat {
         log_records.push(move rec)

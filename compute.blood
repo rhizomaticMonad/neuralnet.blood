@@ -78,7 +78,7 @@ priv fn scalar_cross_entropy(logits: [f32], targets: [u64], rows: u64, cols: u64
     (total_loss / rows.to_f64()).to_f32()
 }
 
-/// Scalar baseline CPU implementation of `Compute` (great for apples-to-apples SIMD benchmarking).
+/// Scalar baseline CPU reference layer for `Compute.Simd` parity tests.
 pub layer Compute.Cpu: Compute {
     fn add_into(a: [f32], b: [f32], mut out: [f32]) fails { TensorError } {
         for i in 0..a.len() { out[i] = a[i] + b[i] }
@@ -567,6 +567,19 @@ pub layer Compute.Simd: Compute {
     }
 }
 
+priv fn check_finite_scalar(v: f32, op: str, label: str) fails { TensorError } {
+    if !std.f32.is_finite(v) {
+        fail TensorError.NonFinite {
+            op: op.clone()
+            label: label.clone()
+            nan_count: if std.f32.is_nan(v) { 1 } else { 0 }
+            inf_count: if std.f32.is_infinite(v) { 1 } else { 0 }
+            min_val: v
+            max_val: v
+        }
+    }
+}
+
 /// Composable middleware layer that catches the exact op where a `NaN` or `Inf` appears.
 /// Stack via `provide { Compute.Simd, Compute.NanGuard } { ... }` with zero model changes.
 pub layer Compute.NanGuard: Compute needs { Compute } {
@@ -593,16 +606,7 @@ pub layer Compute.NanGuard: Compute needs { Compute } {
 
     fn scale_into(a: [f32], s: f32, mut out: [f32]) fails { TensorError } {
         check_finite_slice(a, "scale", "input")?
-        if !std.f32.is_finite(s) {
-            fail TensorError.NonFinite {
-                op: "scale"
-                label: "scalar"
-                nan_count: if std.f32.is_nan(s) { 1 } else { 0 }
-                inf_count: if std.f32.is_infinite(s) { 1 } else { 0 }
-                min_val: s
-                max_val: s
-            }
-        }
+        check_finite_scalar(s, "scale", "scalar")?
         Compute.scale_into(a, s, mut out)?
         check_finite_slice(out, "scale", "output")?
     }
@@ -663,14 +667,7 @@ pub layer Compute.NanGuard: Compute needs { Compute } {
     fn sum_slice(a: [f32]) -> f32 fails { TensorError } {
         check_finite_slice(a, "sum", "input")?
         let out: f32 = Compute.sum_slice(a)?
-        if !std.f32.is_finite(out) {
-            fail TensorError.NonFinite {
-                op: "sum", label: "output",
-                nan_count: if std.f32.is_nan(out) { 1 } else { 0 },
-                inf_count: if std.f32.is_infinite(out) { 1 } else { 0 },
-                min_val: out, max_val: out
-            }
-        }
+        check_finite_scalar(out, "sum", "output")?
         out
     }
 
@@ -678,28 +675,14 @@ pub layer Compute.NanGuard: Compute needs { Compute } {
         check_finite_slice(pred, "mse_loss", "pred")?
         check_finite_slice(target, "mse_loss", "target")?
         let out: f32 = Compute.mse_loss_slice(pred, target)?
-        if !std.f32.is_finite(out) {
-            fail TensorError.NonFinite {
-                op: "mse_loss", label: "output",
-                nan_count: if std.f32.is_nan(out) { 1 } else { 0 },
-                inf_count: if std.f32.is_infinite(out) { 1 } else { 0 },
-                min_val: out, max_val: out
-            }
-        }
+        check_finite_scalar(out, "mse_loss", "output")?
         out
     }
 
     fn cross_entropy_slice(logits: [f32], targets: [u64], rows: u64, cols: u64) -> f32 fails { TensorError } {
         check_finite_slice(logits, "cross_entropy", "logits")?
         let out: f32 = Compute.cross_entropy_slice(logits, targets, rows, cols)?
-        if !std.f32.is_finite(out) {
-            fail TensorError.NonFinite {
-                op: "cross_entropy", label: "output",
-                nan_count: if std.f32.is_nan(out) { 1 } else { 0 },
-                inf_count: if std.f32.is_infinite(out) { 1 } else { 0 },
-                min_val: out, max_val: out
-            }
-        }
+        check_finite_scalar(out, "cross_entropy", "output")?
         out
     }
 }

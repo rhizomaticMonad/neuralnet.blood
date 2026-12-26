@@ -41,16 +41,3 @@ pub layer Rng.Seeded(seed: u64): Rng {
         Shared.with_mutex(state) { mut r => r.below(n) }
     }
 }
-
-/// Draw a Kaiming (He) normal sample scaled by `sqrt(2 / fan_in)`.
-pub fn rng_kaiming(fan_in: u64) -> f32 needs { Rng } {
-    let denom: f32 = if fan_in == 0 { 1.0 } else { fan_in.to_f32() }
-    Rng.normal_f32() * std.f32.sqrt(2.0 / denom)
-}
-
-/// Draw a Xavier (Glorot) normal sample scaled by `sqrt(2 / (fan_in + fan_out))`.
-pub fn rng_xavier(fan_in: u64, fan_out: u64) -> f32 needs { Rng } {
-    let total: u64 = fan_in + fan_out
-    let denom: f32 = if total == 0 { 1.0 } else { total.to_f32() }
-    Rng.normal_f32() * std.f32.sqrt(2.0 / denom)
-}

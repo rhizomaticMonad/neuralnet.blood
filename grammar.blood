@@ -3,12 +3,15 @@ namespace neuralnet
 // ============================================================================
 // CONSTRAINED JSON GRAMMAR-GUIDED DECODING (0% Invalid Tool-Call Guarantee)
 //
-// Motivation: On 16 GB laptops, small local agent models frequently emit broken
-// JSON tool calls (missing quotes, trailing commas, leading zeros, unclosed braces).
-// This deterministic RFC-8259 finite-state machine masks disallowed tokens at every
-// decode step — guaranteeing 100% parseable JSON even under pure random logits!
-// Works with both single-byte (`CharTokenizer`) and multi-byte (`CompactBpe`) vocabs.
+// Zero-allocation `@derive(Copy)` RFC-8259 JSON object FSM using an inline
+// 16-deep field-count stack and `.rodata` literal tables. Guarantees 100%
+// parseable JSON even under pure random noise for both Char and BPE vocabs.
 // ============================================================================
+
+priv const JSON_MAX_STACK: u64 = 16
+priv const LIT_TRUE_BYTES: [u8; 4] = ['t', 'r', 'u', 'e']
+priv const LIT_FALSE_BYTES: [u8; 5] = ['f', 'a', 'l', 's', 'e']
+priv const LIT_NULL_BYTES: [u8; 4] = ['n', 'u', 'l', 'l']
 
 @derive(Copy, Eq, Show)
 priv enum JsonPhase {
@@ -28,24 +31,24 @@ priv enum JsonPhase {
     Done
 }
 
-/// Deterministic stack-based RFC-8259 JSON object grammar state machine.
-@derive(Show)
+/// Zero-allocation, 24-byte register-sized `Copy` RFC-8259 JSON object grammar FSM.
+@derive(Copy, Show)
 pub struct JsonFsm {
     priv phase: JsonPhase
-    priv depth: u64
-    priv max_depth: u64
-    priv max_fields: u64
-    priv max_str_len: u64
-    priv max_num_len: u64
-    priv token_len: u64
-    priv lit_pos: u64
-    priv fields_stack: Vec<u64>
+    priv depth: u8
+    priv max_depth: u8
+    priv max_fields: u8
+    priv max_str_len: u8
+    priv max_num_len: u8
+    priv token_len: u8
+    priv lit_pos: u8
+    priv fields_stack: [u8; 16]
 }
 
 pub fn JsonFsm.new(max_depth: u64, max_fields: u64, max_str_len: u64) -> JsonFsm {
-    let md: u64 = if max_depth == 0 { 1 } else { max_depth }
-    let mf: u64 = if max_fields == 0 { 1 } else { max_fields }
-    let ms: u64 = if max_str_len == 0 { 1 } else { max_str_len }
+    let md: u8 = std.num.clamp(max_depth, 1, JSON_MAX_STACK).to_u8()
+    let mf: u8 = std.num.clamp(max_fields, 1, 255).to_u8()
+    let ms: u8 = std.num.clamp(max_str_len, 1, 255).to_u8()
     JsonFsm {
         phase: .ObjOpen
         depth: 0
@@ -55,25 +58,7 @@ pub fn JsonFsm.new(max_depth: u64, max_fields: u64, max_str_len: u64) -> JsonFsm
         max_num_len: 6
         token_len: 0
         lit_pos: 0
-        fields_stack: []
-    }
-}
-
-pub fn JsonFsm.clone_state(fsm: JsonFsm) -> JsonFsm {
-    let fs: Vec<u64> = Vec.with_capacity(fsm.fields_stack.len())
-    for i in 0..fsm.fields_stack.len() {
-        fs.push(fsm.fields_stack[i])
-    }
-    JsonFsm {
-        phase: fsm.phase
-        depth: fsm.depth
-        max_depth: fsm.max_depth
-        max_fields: fsm.max_fields
-        max_str_len: fsm.max_str_len
-        max_num_len: fsm.max_num_len
-        token_len: fsm.token_len
-        lit_pos: fsm.lit_pos
-        fields_stack: move fs
+        fields_stack: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     }
 }
 
@@ -82,42 +67,60 @@ pub fn JsonFsm.is_done(fsm: JsonFsm) -> bool {
 }
 
 priv fn is_key_char(b: u8) -> bool {
-    (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
 }
 
 priv fn is_safe_str_char(b: u8) -> bool {
-    // Printable ASCII excluding `"` (34) and `\` (92)
-    b >= 32 && b <= 126 && b != 34 && b != 92
+    b >= 32 && b <= 126 && b != '"' && b != '\\'
 }
 
 priv fn is_digit(b: u8) -> bool {
-    b >= 48 && b <= 57
+    b >= '0' && b <= '9'
 }
 
 priv fn close_object(mut fsm: JsonFsm) {
     if fsm.depth > 0 { fsm.depth -= 1 }
-    if !fsm.fields_stack.is_empty() {
-        let _ = fsm.fields_stack.pop() catch { NotFound { .. } => 0 }
-    }
-    if fsm.depth == 0 {
-        fsm.phase = .Done
-    } else {
-        fsm.phase = .CommaOrClose
-    }
+    fsm.phase = if fsm.depth == 0 { .Done } else { .CommaOrClose }
 }
 
-priv fn cur_fields(fsm: JsonFsm) -> u64 {
-    if fsm.fields_stack.is_empty() {
-        0
-    } else {
-        fsm.fields_stack[fsm.fields_stack.len() - 1]
-    }
+priv fn cur_fields(fsm: JsonFsm) -> u8 {
+    if fsm.depth == 0 { 0 } else { fsm.fields_stack[fsm.depth.to_u64() - 1] }
 }
 
 priv fn inc_cur_fields(mut fsm: JsonFsm) {
-    if !fsm.fields_stack.is_empty() {
-        let idx: u64 = fsm.fields_stack.len() - 1
+    if fsm.depth > 0 {
+        let idx: u64 = fsm.depth.to_u64() - 1
         fsm.fields_stack[idx] = fsm.fields_stack[idx] + 1
+    }
+}
+
+priv fn step_literal(mut fsm: JsonFsm, b: u8, lit: [u8]) -> bool {
+    let pos: u64 = fsm.lit_pos.to_u64()
+    if pos < lit.len() && b == lit[pos] {
+        fsm.lit_pos += 1
+        if fsm.lit_pos.to_u64() == lit.len() {
+            inc_cur_fields(mut fsm)
+            fsm.phase = .CommaOrClose
+        }
+        true
+    } else {
+        false
+    }
+}
+
+priv fn step_num_term(mut fsm: JsonFsm, b: u8) -> bool {
+    let f_cnt: u8 = cur_fields(fsm) + 1
+    if b == ',' && f_cnt < fsm.max_fields {
+        inc_cur_fields(mut fsm)
+        fsm.token_len = 0
+        fsm.phase = .KeyOrClose
+        true
+    } else if b == '}' {
+        inc_cur_fields(mut fsm)
+        close_object(mut fsm)
+        true
+    } else {
+        false
     }
 }
 
@@ -125,9 +128,9 @@ priv fn inc_cur_fields(mut fsm: JsonFsm) {
 pub fn JsonFsm.step_byte(mut fsm: JsonFsm, b: u8) -> bool {
     match fsm.phase {
         .ObjOpen => {
-            if b == 123 { // '{'
-                fsm.depth += 1
-                fsm.fields_stack.push(0)
+            if b == '{' {
+                fsm.fields_stack[0] = 0
+                fsm.depth = 1
                 fsm.phase = .KeyOrClose
                 true
             } else {
@@ -135,12 +138,12 @@ pub fn JsonFsm.step_byte(mut fsm: JsonFsm, b: u8) -> bool {
             }
         }
         .KeyOrClose => {
-            let f_cnt: u64 = cur_fields(fsm)
-            if b == 34 && f_cnt < fsm.max_fields { // '"'
+            let f_cnt: u8 = cur_fields(fsm)
+            if b == '"' && f_cnt < fsm.max_fields {
                 fsm.token_len = 0
                 fsm.phase = .KeyChars
                 true
-            } else if b == 125 && f_cnt == 0 && fsm.depth > 1 { // '}' (nested empty object ok; root must have >= 1 field!)
+            } else if b == '}' && f_cnt == 0 && fsm.depth > 1 {
                 close_object(mut fsm)
                 true
             } else {
@@ -148,7 +151,7 @@ pub fn JsonFsm.step_byte(mut fsm: JsonFsm, b: u8) -> bool {
             }
         }
         .KeyChars => {
-            if b == 34 && fsm.token_len > 0 { // '"' close non-empty key
+            if b == '"' && fsm.token_len > 0 {
                 fsm.phase = .Colon
                 true
             } else if is_key_char(b) && fsm.token_len < fsm.max_str_len {
@@ -159,7 +162,7 @@ pub fn JsonFsm.step_byte(mut fsm: JsonFsm, b: u8) -> bool {
             }
         }
         .Colon => {
-            if b == 58 { // ':'
+            if b == ':' {
                 fsm.phase = .ValueStart
                 true
             } else {
@@ -167,38 +170,38 @@ pub fn JsonFsm.step_byte(mut fsm: JsonFsm, b: u8) -> bool {
             }
         }
         .ValueStart => {
-            if b == 34 { // '"'
+            if b == '"' {
                 fsm.token_len = 0
                 fsm.phase = .StrChars
                 true
-            } else if b == 45 { // '-'
+            } else if b == '-' {
                 fsm.token_len = 0
                 fsm.phase = .NumSign
                 true
-            } else if b == 48 { // '0'
+            } else if b == '0' {
                 fsm.token_len = 1
                 fsm.phase = .NumZero
                 true
-            } else if b >= 49 && b <= 57 { // '1'..'9'
+            } else if b >= '1' && b <= '9' {
                 fsm.token_len = 1
                 fsm.phase = .NumDigits
                 true
-            } else if b == 116 { // 't' -> true
+            } else if b == 't' {
                 fsm.lit_pos = 1
                 fsm.phase = .LitTrue
                 true
-            } else if b == 102 { // 'f' -> false
+            } else if b == 'f' {
                 fsm.lit_pos = 1
                 fsm.phase = .LitFalse
                 true
-            } else if b == 110 { // 'n' -> null
+            } else if b == 'n' {
                 fsm.lit_pos = 1
                 fsm.phase = .LitNull
                 true
-            } else if b == 123 && fsm.depth < fsm.max_depth { // '{' nested object
+            } else if b == '{' && fsm.depth < fsm.max_depth {
                 inc_cur_fields(mut fsm)
+                fsm.fields_stack[fsm.depth.to_u64()] = 0
                 fsm.depth += 1
-                fsm.fields_stack.push(0)
                 fsm.phase = .KeyOrClose
                 true
             } else {
@@ -206,7 +209,7 @@ pub fn JsonFsm.step_byte(mut fsm: JsonFsm, b: u8) -> bool {
             }
         }
         .StrChars => {
-            if b == 34 { // '"'
+            if b == '"' {
                 inc_cur_fields(mut fsm)
                 fsm.phase = .CommaOrClose
                 true
@@ -218,11 +221,11 @@ pub fn JsonFsm.step_byte(mut fsm: JsonFsm, b: u8) -> bool {
             }
         }
         .NumSign => {
-            if b == 48 { // '0' after '-'
+            if b == '0' {
                 fsm.token_len = 1
                 fsm.phase = .NumZero
                 true
-            } else if b >= 49 && b <= 57 {
+            } else if b >= '1' && b <= '9' {
                 fsm.token_len = 1
                 fsm.phase = .NumDigits
                 true
@@ -230,89 +233,25 @@ pub fn JsonFsm.step_byte(mut fsm: JsonFsm, b: u8) -> bool {
                 false
             }
         }
-        .NumZero => {
-            // After '0' (or '-0'), RFC-8259 forbids additional leading digits -> must terminate value!
-            let f_cnt: u64 = cur_fields(fsm) + 1
-            if b == 44 && f_cnt < fsm.max_fields { // ','
-                inc_cur_fields(mut fsm)
-                fsm.token_len = 0
-                fsm.phase = .KeyOrClose
-                true
-            } else if b == 125 { // '}'
-                inc_cur_fields(mut fsm)
-                close_object(mut fsm)
-                true
-            } else {
-                false
-            }
-        }
+        .NumZero => step_num_term(mut fsm, b)
         .NumDigits => {
-            let f_cnt: u64 = cur_fields(fsm) + 1
             if is_digit(b) && fsm.token_len < fsm.max_num_len {
                 fsm.token_len += 1
                 true
-            } else if b == 44 && f_cnt < fsm.max_fields { // ','
-                inc_cur_fields(mut fsm)
-                fsm.token_len = 0
-                fsm.phase = .KeyOrClose
-                true
-            } else if b == 125 { // '}'
-                inc_cur_fields(mut fsm)
-                close_object(mut fsm)
-                true
             } else {
-                false
+                step_num_term(mut fsm, b)
             }
         }
-        .LitTrue => {
-            let expected: u8 = if fsm.lit_pos == 1 { 114 } else if fsm.lit_pos == 2 { 117 } else { 101 } // r, u, e
-            if b == expected {
-                fsm.lit_pos += 1
-                if fsm.lit_pos == 4 {
-                    inc_cur_fields(mut fsm)
-                    fsm.phase = .CommaOrClose
-                }
-                true
-            } else {
-                false
-            }
-        }
-        .LitFalse => {
-            let expected: u8 = if fsm.lit_pos == 1 { 97 } else if fsm.lit_pos == 2 { 108 } else if fsm.lit_pos == 3 { 115 } else { 101 } // a, l, s, e
-            if b == expected {
-                fsm.lit_pos += 1
-                if fsm.lit_pos == 5 {
-                    inc_cur_fields(mut fsm)
-                    fsm.phase = .CommaOrClose
-                }
-                true
-            } else {
-                false
-            }
-        }
-        .LitNull => {
-            let expected: u8 = if fsm.lit_pos == 1 { 117 } else { 108 } // u, l, l
-            if b == expected {
-                fsm.lit_pos += 1
-                if fsm.lit_pos == 4 {
-                    inc_cur_fields(mut fsm)
-                    fsm.phase = .CommaOrClose
-                }
-                true
-            } else {
-                false
-            }
-        }
+        .LitTrue => step_literal(mut fsm, b, LIT_TRUE_BYTES)
+        .LitFalse => step_literal(mut fsm, b, LIT_FALSE_BYTES)
+        .LitNull => step_literal(mut fsm, b, LIT_NULL_BYTES)
         .CommaOrClose => {
-            let f_cnt: u64 = cur_fields(fsm)
-            if b == 44 && f_cnt < fsm.max_fields { // ',' -> must be followed by a key '"'
+            let f_cnt: u8 = cur_fields(fsm)
+            if b == ',' && f_cnt < fsm.max_fields {
                 fsm.token_len = 0
-                fsm.phase = .KeyChars
-                // Require opening quote first via a dedicated check:
-                // Actually step into KeyOrClose with f_cnt > 0 (since KeyOrClose only allows '}' when f_cnt == 0!)
                 fsm.phase = .KeyOrClose
                 true
-            } else if b == 125 { // '}'
+            } else if b == '}' {
                 close_object(mut fsm)
                 true
             } else {
@@ -323,10 +262,10 @@ pub fn JsonFsm.step_byte(mut fsm: JsonFsm, b: u8) -> bool {
     }
 }
 
-/// Non-mutating check: can `fsm` legally accept the full byte slice `bs`?
+/// Non-mutating zero-alloc check: can `fsm` legally accept the full byte slice `bs`?
 pub fn JsonFsm.can_accept_bytes(fsm: JsonFsm, bs: [u8]) -> bool {
     if bs.is_empty() { return false }
-    let copy: JsonFsm = fsm.clone_state()
+    let copy: JsonFsm = fsm
     for i in 0..bs.len() {
         if !copy.step_byte(bs[i]) { return false }
     }
@@ -342,13 +281,13 @@ pub fn JsonFsm.step_bytes(mut fsm: JsonFsm, bs: [u8]) -> bool {
 }
 
 /// Mask `logits` in-place for a `CharTokenizer`, setting every grammar-violating token to `-1e9`.
-/// Returns the number of legal next tokens.
+/// Zero heap allocations (`JsonFsm` is `Copy`).
 pub fn mask_logits_char_json(tok: CharTokenizer, fsm: JsonFsm, mut logits: [f32]) -> u64 {
     let allowed: u64 = 0
     for id in 0..tok.vocab_size {
         if id >= logits.len() { break }
-        let b: [u8] = [tok.id_to_byte[id]]
-        if fsm.can_accept_bytes(b) {
+        let copy: JsonFsm = fsm
+        if copy.step_byte(tok.id_to_byte[id]) {
             allowed += 1
         } else {
             logits[id] = -1.0e9
@@ -363,10 +302,8 @@ pub fn mask_logits_bpe_json(bpe: CompactBpe, fsm: JsonFsm, mut logits: [f32]) ->
     let allowed: u64 = 0
     for id in 0..bpe.vocab_size {
         if id >= logits.len() { break }
-        let single: [u64] = [id]
-        let s: str = bpe.decode(single)
-        let bs: [u8] = s
-        if fsm.can_accept_bytes(bs) {
+        let bid: u64 = bpe.dense_to_bpe[id]
+        if bid < bpe.bpe.vocab_bytes.len() && fsm.can_accept_bytes(bpe.bpe.vocab_bytes[bid]) {
             allowed += 1
         } else {
             logits[id] = -1.0e9
@@ -375,8 +312,7 @@ pub fn mask_logits_bpe_json(bpe: CompactBpe, fsm: JsonFsm, mut logits: [f32]) ->
     allowed
 }
 
-/// Generate a guaranteed RFC-8259-valid JSON object directly from raw ASCII logits
-/// (or adversarial random noise!). Useful as a stress test and zero-failure tool-call decoder.
+/// Generate a guaranteed RFC-8259-valid JSON object directly from adversarial random noise.
 pub fn generate_json_from_random_logits(
     max_depth: u64
     max_fields: u64
@@ -384,29 +320,25 @@ pub fn generate_json_from_random_logits(
 ) -> str needs { Rng } {
     let fsm: JsonFsm = JsonFsm.new(max_depth, max_fields, max_str_len)
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let logits: Vec<f32> = Vec.with_capacity(128)
-    for _ in 0..128 { logits.push(0.0) }
     for _ in 0..256 {
         if fsm.is_done() { break }
         let best_b: u8 = 0
         let best_v: f32 = -1.0e12
         let found: bool = false
         for b in 32..127 {
-            let v: f32 = Rng.normal().to_f32()
-            let probe: [u8] = [b.to_u8()]
-            if fsm.can_accept_bytes(probe) {
-                if !found || v > best_v {
-                    best_v = v
-                    best_b = b.to_u8()
-                    found = true
-                }
+            let v: f32 = Rng.normal_f32()
+            let probe: JsonFsm = fsm
+            if probe.step_byte(b.to_u8()) && (!found || v > best_v) {
+                best_v = v
+                best_b = b.to_u8()
+                found = true
             }
         }
         if !found { break }
         let _ = fsm.step_byte(best_b)
         out.push_byte(best_b)
     }
-    out.to_str() catch { std.Malformed { .. } => "{}" }
+    out.into_str_lossy()
 }
 
 /// Constrained JSON generation using a trained `MiniGpt` + `KvCache`!
@@ -427,22 +359,30 @@ pub fn generate_constrained_json_gpt(
     for i in 0..p_ids.len() {
         model.step_cached(store, mut cache, p_ids[i], 0)?
     }
+    let branch: KvBranchGuard = cache.begin_branch()
     let fsm: JsonFsm = JsonFsm.new(max_depth, max_fields, max_str_len)
     let gen_ids: Vec<u64> = []
     let masked: Vec<f32> = Vec.with_capacity(tok.vocab_size)
     for _ in 0..tok.vocab_size { masked.push(0.0) }
 
-    for _ in 0..max_tokens {
-        if fsm.is_done() || cache.seq_len >= cache.max_seq { break }
-        let raw_logits: [f32] = cache.logits_view()
-        for i in 0..tok.vocab_size { masked[i] = raw_logits[i] }
-        let allowed: u64 = mask_logits_char_json(tok, fsm, mut masked.slice_mut(0, tok.vocab_size))
-        if allowed == 0 { break }
-        let next_id: u64 = sample_next_token_pub(masked, temperature, 0)
-        let b: u8 = tok.id_to_byte[next_id]
-        if !fsm.step_byte(b) { break }
-        gen_ids.push(next_id)
-        model.step_cached(store, mut cache, next_id, 0)?
+    try {
+        for _ in 0..max_tokens {
+            if fsm.is_done() || cache.seq_len >= cache.max_seq { break }
+            let raw_logits: [f32] = cache.logits_view()
+            for i in 0..tok.vocab_size { masked[i] = raw_logits[i] }
+            let allowed: u64 = mask_logits_char_json(tok, fsm, mut masked.slice_mut(0, tok.vocab_size))
+            if allowed == 0 { break }
+            let next_id: u64 = sample_next_token_pub(masked, temperature, 0)
+            if !fsm.step_byte(tok.id_to_byte[next_id]) { break }
+            gen_ids.push(next_id)
+            model.step_cached(store, mut cache, next_id, 0)?
+        }
+    } catch {
+        e => {
+            branch.rewind(mut cache)
+            fail e
+        }
     }
+    branch.commit()
     tok.decode(gen_ids)
 }

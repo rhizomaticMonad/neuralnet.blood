@@ -1,15 +1,5 @@
 namespace neuralnet
 
-/// Saved snapshot of a processed KV prefix (inspired by oMLX prefix caching).
-/// Lets you prefill a system prompt or context ONCE and branch multiple generations
-/// or GRPO rollouts from the exact same cached state without re-prefilling.
-pub struct KvSnapshot {
-    pub seq_len: u64
-    pub prev_tok: u64
-    pub k_data: Vec<f32>
-    pub v_data: Vec<f32>
-}
-
 /// Zero-allocation incremental KV-Cache supporting BOTH:
 /// - Grouped-Query Attention (`n_kv_heads <= n_heads`)
 /// - Looped Recursive Reasoning Cores (`n_loops > 1`, storing `n_loops * n_layers` KV slots!)
@@ -106,41 +96,6 @@ pub fn KvBranchGuard.commit(move g: KvBranchGuard) {
 pub fn KvBranchGuard.rewind(move g: KvBranchGuard, mut c: KvCache) {
     let KvBranchGuard { saved_len, saved_prev_tok } = move g
     c.rewind(saved_len, saved_prev_tok)
-}
-
-/// Save a portable snapshot of the current prefix KV state.
-pub fn KvCache.snapshot(c: KvCache) -> KvSnapshot {
-    let per_slot_live: u64 = c.seq_len * c.kv_dim
-    let k_data: Vec<f32> = Vec.with_capacity(c.n_slots * per_slot_live)
-    let v_data: Vec<f32> = Vec.with_capacity(c.n_slots * per_slot_live)
-    let slot_stride: u64 = c.max_seq * c.kv_dim
-    for s in 0..c.n_slots {
-        let base: u64 = s * slot_stride
-        for i in 0..per_slot_live {
-            k_data.push(c.k_cache[base + i])
-            v_data.push(c.v_cache[base + i])
-        }
-    }
-    KvSnapshot { seq_len: c.seq_len, prev_tok: c.prev_tok, k_data: move k_data, v_data: move v_data }
-}
-
-/// Restore a saved prefix snapshot into `c`.
-pub fn KvCache.restore(mut c: KvCache, snap: KvSnapshot) fails { TensorError } {
-    if snap.seq_len > c.max_seq {
-        fail TensorError.InvalidIndex { op: "KvCache.restore", index: snap.seq_len, limit: c.max_seq }
-    }
-    let per_slot_live: u64 = snap.seq_len * c.kv_dim
-    let slot_stride: u64 = c.max_seq * c.kv_dim
-    for s in 0..c.n_slots {
-        let dst: u64 = s * slot_stride
-        let src: u64 = s * per_slot_live
-        for i in 0..per_slot_live {
-            c.k_cache[dst + i] = snap.k_data[src + i]
-            c.v_cache[dst + i] = snap.v_data[src + i]
-        }
-    }
-    c.seq_len = snap.seq_len
-    c.prev_tok = snap.prev_tok
 }
 
 pub fn KvCache.logits_view(c: KvCache) -> [f32] from { c } {

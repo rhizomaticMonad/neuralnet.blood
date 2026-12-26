@@ -175,7 +175,7 @@ pub fn quantize_param_store_q4(store: ParamStore) -> (ParamStore, QuantAuditRepo
         let p: view Param = store.params[i]
         let n: u64 = p.data.data.len()
         fp32_bytes += n * 4
-        let should_quant: bool = p.data.shape.rank() == 2 && n >= 64
+        let should_quant: bool = p.data.shape.rank == 2 && n >= 64
         if should_quant {
             let qt: Q4Tensor = quantize_q4(p.data)
             quant_bytes += qt.byte_size()

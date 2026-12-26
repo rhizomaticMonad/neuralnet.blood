@@ -1,60 +1,41 @@
 namespace neuralnet
 
-/// A single named tensor dimension, e.g. `batch: 32` or `model: 128`.
-@derive(Eq, Show)
-pub struct Axis {
-    pub name: str
-    pub size: u64
-}
-
-/// Ordered list of named axes. Two shapes match ONLY when every axis name
-/// AND size matches—silent broadcasting bugs are structurally impossible.
+/// Inline zero-alloc named tensor shape (up to 2 axes; Blood SSO keeps axis names <=23B inline).
+/// Single authoritative shape representation shared by `Tensor`, `Tape`, `ParamStore`, and `Safetensors` —
+/// silent broadcasting bugs are structurally impossible because every axis name AND size must match.
 @derive(Eq, Show)
 pub struct Shape {
-    pub axes: Vec<Axis>
-}
-
-pub fn Axis.new(name: str, size: u64) -> Axis {
-    Axis { name: name.clone(), size }
+    pub rank: u8
+    pub ax0_name: str
+    pub ax0_size: u64
+    pub ax1_name: str
+    pub ax1_size: u64
 }
 
 pub fn Shape.scalar() -> Shape {
-    Shape { axes: [] }
+    Shape { rank: 0, ax0_name: "", ax0_size: 1, ax1_name: "", ax1_size: 1 }
 }
 
 pub fn Shape.d1(a: str, n: u64) -> Shape {
-    let v: Vec<Axis> = [Axis.new(a, n)]
-    Shape { axes: move v }
+    Shape { rank: 1, ax0_name: a.clone(), ax0_size: n, ax1_name: "", ax1_size: 1 }
 }
 
 pub fn Shape.d2(a: str, m: u64, b: str, n: u64) -> Shape {
-    let v: Vec<Axis> = [Axis.new(a, m), Axis.new(b, n)]
-    Shape { axes: move v }
+    Shape { rank: 2, ax0_name: a.clone(), ax0_size: m, ax1_name: b.clone(), ax1_size: n }
 }
 
-pub fn Shape.rank(s: Shape) -> u64 {
-    s.axes.len()
+pub fn Shape.rank_u64(s: Shape) -> u64 {
+    s.rank.to_u64()
 }
 
 pub fn Shape.numel(s: Shape) -> u64 {
-    let prod: u64 = 1
-    for ax in s.axes {
-        prod *= ax.size
-    }
-    prod
+    if s.rank == 0 { 1 } else if s.rank == 1 { s.ax0_size } else { s.ax0_size * s.ax1_size }
 }
 
 pub fn Shape.describe(s: Shape) -> str {
-    if s.axes.is_empty() { return "scalar[]" }
-    let out: str = "["
-    for i in 0..s.axes.len() {
-        if i > 0 { out.push(", ") }
-        out.push(s.axes[i].name)
-        out.push(": ")
-        std.text.push_u64(mut out, s.axes[i].size)
-    }
-    out.push("]")
-    out
+    if s.rank == 0 { return "scalar[]" }
+    if s.rank == 1 { return "[${s.ax0_name}: ${s.ax0_size}]" }
+    "[${s.ax0_name}: ${s.ax0_size}, ${s.ax1_name}: ${s.ax1_size}]"
 }
 
 /// Rich diagnostic errors for shape mismatches, axis mismatches, and numerical faults.
@@ -74,18 +55,8 @@ pub struct Tensor {
     pub data: Vec<f32>
 }
 
-pub fn Tensor.scalar(v: f32) -> Tensor {
-    let data: Vec<f32> = [v]
-    Tensor { shape: Shape.scalar(), data: move data }
-}
-
 pub fn Tensor.zeros(move shape: Shape) -> Tensor {
-    let n: u64 = shape.numel()
-    let data: Vec<f32> = Vec.with_capacity(n)
-    for _ in 0..n {
-        data.push(0.0)
-    }
-    Tensor { shape: move shape, data: move data }
+    Tensor.full(move shape, 0.0)
 }
 
 pub fn Tensor.ones(move shape: Shape) -> Tensor {
@@ -104,9 +75,11 @@ pub fn Tensor.full(move shape: Shape, value: f32) -> Tensor {
 pub fn Tensor.from_vec(move shape: Shape, move data: Vec<f32>) -> Tensor fails { TensorError } {
     let expected: u64 = shape.numel()
     if data.len() != expected {
-        let exp_s: str = shape.describe()
-        let got_s: str = "len=${data.len()} (expected $expected)"
-        fail TensorError.ShapeMismatch { op: "Tensor.from_vec", expected: move exp_s, got: move got_s }
+        fail TensorError.ShapeMismatch {
+            op: "Tensor.from_vec"
+            expected: shape.describe()
+            got: "len=${data.len()} (expected $expected)"
+        }
     }
     Tensor { shape: move shape, data: move data }
 }
@@ -124,36 +97,6 @@ pub fn Tensor.numel(t: Tensor) -> u64 {
     t.data.len()
 }
 
-pub fn Tensor.rank(t: Tensor) -> u64 {
-    t.shape.rank()
-}
-
-pub fn Tensor.at2(t: Tensor, row: u64, col: u64) -> f32 fails { TensorError } {
-    if t.shape.rank() != 2 {
-        fail TensorError.InvalidRank { op: "at2", expected: 2, got: t.shape.rank() }
-    }
-    let rows: u64 = t.shape.axes[0].size
-    let cols: u64 = t.shape.axes[1].size
-    if row >= rows {
-        fail TensorError.InvalidIndex { op: "at2.row", index: row, limit: rows }
-    }
-    if col >= cols {
-        fail TensorError.InvalidIndex { op: "at2.col", index: col, limit: cols }
-    }
-    t.data[row * cols + col]
-}
-
-pub fn Tensor.item(t: Tensor) -> f32 fails { TensorError } {
-    if t.data.len() != 1 {
-        fail TensorError.ShapeMismatch {
-            op: "item"
-            expected: "1 element"
-            got: t.shape.describe()
-        }
-    }
-    t.data[0]
-}
-
 pub fn slice_l2_norm(xs: [f32]) -> f64 {
     let acc: f64 = 0.0
     for i in 0..xs.len() {
@@ -161,10 +104,6 @@ pub fn slice_l2_norm(xs: [f32]) -> f64 {
         acc += v * v
     }
     std.f64.sqrt(acc)
-}
-
-pub fn Tensor.l2_norm(t: Tensor) -> f64 {
-    slice_l2_norm(t.data)
 }
 
 /// Zero-alloc finiteness scan over a contiguous `f32` slice.
@@ -196,17 +135,13 @@ pub fn check_finite_slice(xs: [f32], op: str, label: str) fails { TensorError } 
     }
 }
 
-pub fn Tensor.check_finite(t: Tensor, op: str, label: str) fails { TensorError } {
-    check_finite_slice(t.data, op, label)?
-}
-
 /// Require identical named shapes (axis names AND sizes). No silent broadcasting!
 pub fn require_same_shape(op: str, a: Shape, b: Shape) fails { TensorError } {
     if a == b { return }
-    let hint: str = if a.rank() == b.rank() && a.numel() == b.numel() {
-        "same total size but axis names or order differ; check transpose or axis rename"
-    } else if a.rank() != b.rank() {
+    let hint: str = if a.rank != b.rank {
         "different ranks; Blood forbids silent broadcasting—use an explicit broadcast op like add_bias"
+    } else if a.numel() == b.numel() {
+        "same total size but axis names or order differ; check transpose or axis rename"
     } else {
         "axes must match in both name and size"
     }
@@ -218,34 +153,15 @@ pub fn require_same_shape(op: str, a: Shape, b: Shape) fails { TensorError } {
     }
 }
 
-/// Validate `[batch, feat] + [feat]` named axis match for explicit bias add or RMSNorm.
-pub fn require_trailing_axis(op: str, x: Shape, vec_shape: Shape) -> (u64, u64) fails { TensorError } {
-    if x.rank() != 2 {
-        fail TensorError.InvalidRank { op: op.clone(), expected: 2, got: x.rank() }
-    }
-    if vec_shape.rank() != 1 {
-        fail TensorError.InvalidRank { op: op.clone(), expected: 1, got: vec_shape.rank() }
-    }
-    if x.axes[1] != vec_shape.axes[0] {
-        fail TensorError.AxisMismatch {
-            op: op.clone()
-            lhs: x.describe()
-            rhs: vec_shape.describe()
-            hint: "1D parameter axis must match the trailing axis of x in both name and size"
-        }
-    }
-    (x.axes[0].size, x.axes[1].size)
-}
-
 /// Validate `[M, K] @ [K, N] -> [M, N]` named axis contraction and return `(M, K, N, out_shape)`.
 pub fn require_matmul_shapes(a: Shape, b: Shape) -> (u64, u64, u64, Shape) fails { TensorError } {
-    if a.rank() != 2 {
-        fail TensorError.InvalidRank { op: "matmul.lhs", expected: 2, got: a.rank() }
+    if a.rank != 2 {
+        fail TensorError.InvalidRank { op: "matmul.lhs", expected: 2, got: a.rank_u64() }
     }
-    if b.rank() != 2 {
-        fail TensorError.InvalidRank { op: "matmul.rhs", expected: 2, got: b.rank() }
+    if b.rank != 2 {
+        fail TensorError.InvalidRank { op: "matmul.rhs", expected: 2, got: b.rank_u64() }
     }
-    if a.axes[1] != b.axes[0] {
+    if a.ax1_size != b.ax0_size || a.ax1_name != b.ax0_name {
         fail TensorError.AxisMismatch {
             op: "matmul"
             lhs: a.describe()
@@ -253,9 +169,8 @@ pub fn require_matmul_shapes(a: Shape, b: Shape) -> (u64, u64, u64, Shape) fails
             hint: "contracted inner axes (lhs axis 1 vs rhs axis 0) must match in both name and size"
         }
     }
-    let m: u64 = a.axes[0].size
-    let k: u64 = a.axes[1].size
-    let n: u64 = b.axes[1].size
-    let out_shape: Shape = Shape.d2(a.axes[0].name, m, b.axes[1].name, n)
-    (m, k, n, move out_shape)
+    let m: u64 = a.ax0_size
+    let k: u64 = a.ax1_size
+    let n: u64 = b.ax1_size
+    (m, k, n, Shape.d2(a.ax0_name, m, b.ax1_name, n))
 }

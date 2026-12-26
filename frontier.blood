@@ -193,6 +193,7 @@ pub fn grpo_train_verifiable(
 
     let tape: Tape = Tape.with_capacity(512, 262144)
     let vars: Vec<Var> = Vec.with_capacity(store.params.len())
+    let accum: GradAccum = GradAccum.new(store)
     let updates: u64 = 0
 
     for _ in 0..epochs {
@@ -204,32 +205,34 @@ pub fn grpo_train_verifiable(
             for p in 0..prompt_len {
                 model.step_cached(store, mut cache, prompt_ids[p], 0)?
             }
-            let snap: KvSnapshot = cache.snapshot()
-            let last_prompt_tok: u64 = prompt_ids[prompt_len - 1]
 
             let rollouts: Vec<Vec<u64>> = Vec.with_capacity(group_size)
             let rewards: Vec<f32> = Vec.with_capacity(group_size)
 
             for g in 0..group_size {
-                if g == 0 {
-                    cache.restore(snap)?
-                } else {
-                    cache.rewind(prompt_len, last_prompt_tok)
-                }
+                let branch: KvBranchGuard = cache.begin_branch()
                 let seq: Vec<u64> = Vec.with_capacity(prompt_len + gen_len)
                 for p in 0..prompt_len { seq.push(prompt_ids[p]) }
                 let comp_ids: Vec<u64> = Vec.with_capacity(gen_len)
                 // First rollout at low temp, rest exploratory to ensure group diversity.
                 let temp: f32 = if g == 0 { 0.35 } else if g < 3 { 0.85 } else { 1.25 }
                 let top_k: u64 = if g == 0 { 4 } else { tok.vocab_size }
-                for _ in 0..gen_len {
-                    let next_id: u64 = sample_next_token_pub(cache.logits_view(), temp, top_k)
-                    seq.push(next_id)
-                    comp_ids.push(next_id)
-                    if cache.seq_len < cache.max_seq {
-                        model.step_cached(store, mut cache, next_id, 0)?
+                try {
+                    for _ in 0..gen_len {
+                        let next_id: u64 = sample_next_token_pub(cache.logits_view(), temp, top_k)
+                        seq.push(next_id)
+                        comp_ids.push(next_id)
+                        if cache.seq_len < cache.max_seq {
+                            model.step_cached(store, mut cache, next_id, 0)?
+                        }
+                    }
+                } catch {
+                    e => {
+                        branch.rewind(mut cache)
+                        fail e
                     }
                 }
+                branch.rewind(mut cache)
                 let comp_text: str = tok.decode(comp_ids)
                 rewards.push(verifiable_reward(comp_text, tasks[ti].expected))
                 rollouts.push(move seq)
@@ -246,81 +249,47 @@ pub fn grpo_train_verifiable(
             }
             let std_r: f64 = std.f64.sqrt(var_r / group_size.to_f64())
             if std_r < 1e-4 {
-                // Zero-variance group: skip update (standard DeepSeek-R1 GRPO rule).
                 continue
             }
 
-            // Accumulate true on-policy group gradients at the SAME policy before stepping!
-            let acc_grads: Vec<Vec<f32>> = Vec.with_capacity(store.params.len())
-            for p_i in 0..store.params.len() {
-                let n_p: u64 = store.params[p_i].data.data.len()
-                let zg: Vec<f32> = Vec.with_capacity(n_p)
-                for _ in 0..n_p { zg.push(0.0) }
-                acc_grads.push(move zg)
-            }
+            // Accumulate on-policy group gradients via linear `GradBatch` + single shared AdamW step!
+            let batch: GradBatch = accum.begin_batch()
+            try {
+                for g in 0..group_size {
+                    let adv_raw: f64 = (rewards[g].to_f64() - mean_r) / (std_r + 1e-4)
+                    let adv: f32 = std.f64.clamp(adv_raw, -0.5, 1.5).to_f32()
+                    if std.f32.abs(adv) < 0.05 { continue }
 
-            for g in 0..group_size {
-                let adv_raw: f64 = (rewards[g].to_f64() - mean_r) / (std_r + 1e-4)
-                let adv: f32 = std.f64.clamp(adv_raw, -0.5, 1.5).to_f32()
-                if std.f32.abs(adv) < 0.05 { continue }
-
-                let seq_len: u64 = rollouts[g].len() - 1
-                let inp: Vec<u64> = Vec.with_capacity(seq_len)
-                let tgt: Vec<u64> = Vec.with_capacity(seq_len)
-                let weights: Vec<f32> = Vec.with_capacity(seq_len)
-                let comp_tokens: f32 = (seq_len + 1 - prompt_len).to_f32()
-                let tok_scale: f32 = if comp_tokens > 0.0 {
-                    (seq_len.to_f32() / comp_tokens) / group_size.to_f32()
-                } else {
-                    0.0
-                }
-                for i in 0..seq_len {
-                    inp.push(rollouts[g][i])
-                    tgt.push(rollouts[g][i + 1])
-                    // Mask prompt tokens (weight 0.0); weight completion tokens by normalized advantage!
-                    let w: f32 = if i + 1 >= prompt_len { adv * tok_scale } else { 0.0 }
-                    weights.push(w)
-                }
-                tape.reset()
-                store.bind_all_into(mut tape, mut vars)
-                let logits_v: Var = model.forward(mut tape, vars, inp, 0)?
-                let loss_v: Var = tape.weighted_cross_entropy(logits_v, tgt, weights)?
-                tape.backward(loss_v)?
-                for p_i in 0..store.params.len() {
-                    let gs: [f32] = tape.grad_slice(vars[p_i])
-                    for j in 0..gs.len() {
-                        acc_grads[p_i][j] += gs[j]
+                    let seq_len: u64 = rollouts[g].len() - 1
+                    let inp: Vec<u64> = Vec.with_capacity(seq_len)
+                    let tgt: Vec<u64> = Vec.with_capacity(seq_len)
+                    let weights: Vec<f32> = Vec.with_capacity(seq_len)
+                    let comp_tokens: f32 = (seq_len + 1 - prompt_len).to_f32()
+                    let tok_scale: f32 = if comp_tokens > 0.0 {
+                        (seq_len.to_f32() / comp_tokens) / group_size.to_f32()
+                    } else {
+                        0.0
                     }
+                    for i in 0..seq_len {
+                        inp.push(rollouts[g][i])
+                        tgt.push(rollouts[g][i + 1])
+                        let w: f32 = if i + 1 >= prompt_len { adv * tok_scale } else { 0.0 }
+                        weights.push(w)
+                    }
+                    tape.reset()
+                    store.bind_all_into(mut tape, mut vars)
+                    let logits_v: Var = model.forward(mut tape, vars, inp, 0)?
+                    let loss_v: Var = tape.weighted_cross_entropy(logits_v, tgt, weights)?
+                    tape.backward(loss_v)?
+                    batch.record(mut accum, tape, vars)
+                }
+            } catch {
+                e => {
+                    batch.discard(mut accum)
+                    fail e
                 }
             }
-
-            // Apply ONE clean clipped AdamW step using the accumulated group gradient!
-            let sq_norm: f64 = 0.0
-            for p_i in 0..store.params.len() {
-                for j in 0..acc_grads[p_i].len() {
-                    let gv: f64 = acc_grads[p_i][j].to_f64()
-                    sq_norm += gv * gv
-                }
-            }
-            let gnorm: f32 = std.f64.sqrt(sq_norm).to_f32()
-            let clip_s: f32 = if gnorm > 1.0 { 1.0 / gnorm } else { 1.0 }
-            store.step += 1
-            let t_f: f64 = store.step.to_f64()
-            let bc1: f32 = (1.0 - std.f64.pow(0.9, t_f)).to_f32()
-            let bc2: f32 = (1.0 - std.f64.pow(0.999, t_f)).to_f32()
-            for p_i in 0..store.params.len() {
-                let n_p: u64 = store.params[p_i].data.data.len()
-                for j in 0..n_p {
-                    let grad: f32 = acc_grads[p_i][j] * clip_s
-                    let m_new: f32 = 0.9 * store.params[p_i].m[j] + 0.1 * grad
-                    let v_new: f32 = 0.999 * store.params[p_i].v[j] + 0.001 * grad * grad
-                    store.params[p_i].m[j] = m_new
-                    store.params[p_i].v[j] = v_new
-                    let m_hat: f32 = m_new / bc1
-                    let v_hat: f32 = v_new / bc2
-                    store.params[p_i].data.data[j] -= lr * m_hat / (std.f32.sqrt(v_hat) + 1e-8)
-                }
-            }
+            let _ = batch.commit_adamw_sum(mut accum, mut store, AdamWConfig { lr, weight_decay: 0.0, grad_clip: 1.0 })
             updates += 1
         }
     }
