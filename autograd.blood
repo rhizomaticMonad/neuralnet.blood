@@ -11,6 +11,18 @@ priv fn prep_scratch(mut t: Tape, len: u64) {
     for _ in 0..len { t.scratch.push(0.0) }
 }
 
+priv fn prep_work(mut t: Tape, len: u64) {
+    if t.work.len() < len {
+        let add: u64 = len - t.work.len()
+        for _ in 0..add { t.work.push(0.0) }
+    }
+}
+
+priv fn prep_aux(mut t: Tape, len: u64) {
+    t.aux.clear()
+    for _ in 0..len { t.aux.push(0.0) }
+}
+
 priv fn commit_scratch(mut t: Tape, out_off: u64, len: u64) {
     for i in 0..len { t.values[out_off + i] = t.scratch[i] }
 }
@@ -43,9 +55,8 @@ priv enum TapeOp {
         v: Var
         beta_raw: Var
         decay_raw: Var
-        thresh_raw: Var
+        thresh_raw: Option<Var>
         n_heads: u64
-        surprise_gated: bool
     }
     Gdn2Attn {
         q: Var
@@ -54,9 +65,8 @@ priv enum TapeOp {
         alpha_raw: Var
         erase_raw: Var
         write_raw: Var
-        thresh_raw: Var
+        thresh_raw: Option<Var>
         n_heads: u64
-        surprise_gated: bool
     }
     JepaNextLoss { pred: Var, hidden: Var, var_weight: f32 }
 }
@@ -78,8 +88,10 @@ pub struct Tape {
     priv grads: Vec<f32>
     priv scratch: Vec<f32>
     priv aux: Vec<f32>
+    priv work: Vec<f32>
     priv weights_slab: Vec<f32>
     priv targets: Vec<u64>
+    priv engram_buf: Vec<u64>
 }
 
 pub fn Tape.new() -> Tape {
@@ -89,8 +101,10 @@ pub fn Tape.new() -> Tape {
         grads: []
         scratch: []
         aux: []
+        work: []
         weights_slab: []
         targets: []
+        engram_buf: []
     }
 }
 
@@ -101,8 +115,10 @@ pub fn Tape.with_capacity(max_nodes: u64, max_elems: u64) -> Tape {
         grads: Vec.with_capacity(max_elems)
         scratch: Vec.with_capacity(max_elems / 4 + 64)
         aux: Vec.with_capacity(256)
+        work: Vec.with_capacity(16384)
         weights_slab: Vec.with_capacity(512)
         targets: Vec.with_capacity(512)
+        engram_buf: Vec.with_capacity(256)
     }
 }
 
@@ -113,6 +129,7 @@ pub fn Tape.reset(mut t: Tape) {
     t.grads.clear()
     t.weights_slab.clear()
     t.targets.clear()
+    t.engram_buf.clear()
 }
 
 /// Reserve `n` zero-initialized elements at the end of both `values` and `grads` slabs.
@@ -484,6 +501,53 @@ pub fn Tape.embedding(mut t: Tape, table: Var, tokens: [u64]) -> Var fails { Ten
     tape_add_node(mut t, out_off, out_len, move out_shape, req, .Embedding { table, tok_off, tok_len: seq_len })
 }
 
+/// Zero-allocation DeepSeek Engram O(1) bigram memory lookup using the tape's reusable `engram_buf`.
+pub fn Tape.engram_lookup(
+    mut t: Tape
+    table: Var
+    tokens: [u64]
+    n_slots: u64
+    gate_scale: f32
+) -> Var needs { Compute } fails { TensorError } {
+    if t.nodes[table.id].shape.rank != 2 {
+        fail TensorError.InvalidRank { op: "engram.table", expected: 2, got: t.nodes[table.id].shape.rank_u64() }
+    }
+    let vocab: u64 = t.nodes[table.id].shape.ax0_size
+    let dim: u64 = t.nodes[table.id].shape.ax1_size
+    let seq_len: u64 = tokens.len()
+    let t_off: u64 = t.nodes[table.id].offset
+    let req: bool = t.nodes[table.id].requires_grad
+    let out_shape: Shape = Shape.d2("seq", seq_len, t.nodes[table.id].shape.ax1_name, dim)
+    let tok_off: u64 = t.targets.len()
+    let prev: u64 = 0x517C_C1B7_2722_0A95
+    t.engram_buf.clear()
+    for i in 0..seq_len {
+        let cur: u64 = tokens[i]
+        let slot: u64 = engram_bigram_slot(prev, cur, n_slots)
+        if slot >= vocab {
+            fail TensorError.InvalidIndex { op: "engram.slot", index: slot, limit: vocab }
+        }
+        t.targets.push(slot)
+        t.engram_buf.push(slot)
+        prev = cur
+    }
+    let out_len: u64 = seq_len * dim
+    let out_off: u64 = slab_alloc(mut t, out_len)
+    for i in 0..seq_len {
+        let src: u64 = t_off + t.engram_buf[i] * dim
+        let dst: u64 = out_off + i * dim
+        for j in 0..dim {
+            t.values[dst + j] = t.values[src + j]
+        }
+    }
+    let raw: Var = tape_add_node(mut t, out_off, out_len, move out_shape, req, .Embedding { table, tok_off, tok_len: seq_len })
+    if gate_scale != 1.0 {
+        t.scale(raw, gate_scale)?
+    } else {
+        raw
+    }
+}
+
 /// Per-head RMSNorm (QK-Norm): normalizes each `[head_dim]` slice inside `[seq, n_heads * head_dim]`.
 pub fn Tape.rms_norm_heads(
     mut t: Tape
@@ -555,19 +619,23 @@ pub fn Tape.rope(mut t: Tape, x: Var, n_heads: u64, base_theta: f32) -> Var fail
     let out_off: u64 = slab_alloc(mut t, len)
     let base_f64: f64 = base_theta.to_f64()
     let hd_f64: f64 = head_dim.to_f64()
+    // Precompute `half` inverse frequencies ONCE instead of `seq_len * n_heads * half` pow() calls!
+    prep_aux(mut t, half)
+    for p in 0..half {
+        t.aux[p] = (1.0 / std.f64.pow(base_f64, (2 * p).to_f64() / hd_f64)).to_f32()
+    }
 
     for pos in 0..seq_len {
         let pos_f: f64 = pos.to_f64()
         let row_src: u64 = x_off + pos * total_dim
         let row_dst: u64 = out_off + pos * total_dim
-        for h in 0..n_heads {
-            let h_off: u64 = h * head_dim
-            for p in 0..half {
-                let freq: f64 = 1.0 / std.f64.pow(base_f64, (2 * p).to_f64() / hd_f64)
-                let angle: f64 = pos_f * freq
-                let c: f32 = std.f64.cos(angle).to_f32()
-                let s: f32 = std.f64.sin(angle).to_f32()
-                let idx0: u64 = h_off + 2 * p
+        for p in 0..half {
+            let angle: f64 = pos_f * t.aux[p].to_f64()
+            let c: f32 = std.f64.cos(angle).to_f32()
+            let s: f32 = std.f64.sin(angle).to_f32()
+            let p2: u64 = 2 * p
+            for h in 0..n_heads {
+                let idx0: u64 = h * head_dim + p2
                 let idx1: u64 = idx0 + 1
                 let x0: f32 = t.values[row_src + idx0]
                 let x1: f32 = t.values[row_src + idx1]
@@ -764,9 +832,8 @@ pub fn Tape.delta_attn(
     v: Var
     beta_raw: Var
     decay_raw: Var
-    thresh_raw: Var
+    thresh_raw: Option<Var>
     n_heads: u64
-    surprise_gated: bool
 ) -> Var fails { TensorError } {
     require_same_shape("delta_attn.qk", t.nodes[q.id].shape, t.nodes[k.id].shape)?
     require_same_shape("delta_attn.kv", t.nodes[k.id].shape, t.nodes[v.id].shape)?
@@ -783,12 +850,25 @@ pub fn Tape.delta_attn(
         }
     }
     let hd: u64 = dim / n_heads
-    if t.nodes[beta_raw.id].len != n_heads || t.nodes[decay_raw.id].len != n_heads || t.nodes[thresh_raw.id].len != n_heads {
+    if t.nodes[beta_raw.id].len != n_heads || t.nodes[decay_raw.id].len != n_heads {
         fail TensorError.ShapeMismatch {
             op: "delta_attn.params"
             expected: "per-head param len=$n_heads"
             got: "beta=${t.nodes[beta_raw.id].len}"
         }
+    }
+    let surprise_gated: bool = thresh_raw is .Some(_)
+    let to_: u64 = if thresh_raw is .Some(tv) {
+        if t.nodes[tv.id].len != n_heads {
+            fail TensorError.ShapeMismatch {
+                op: "delta_attn.thresh"
+                expected: "thresh len=$n_heads"
+                got: "len=${t.nodes[tv.id].len}"
+            }
+        }
+        t.nodes[tv.id].offset
+    } else {
+        0
     }
     let out_shape: Shape = t.nodes[q.id].shape.clone()
 
@@ -797,24 +877,22 @@ pub fn Tape.delta_attn(
     let vo: u64 = t.nodes[v.id].offset
     let bo: u64 = t.nodes[beta_raw.id].offset
     let do_: u64 = t.nodes[decay_raw.id].offset
-    let to_: u64 = t.nodes[thresh_raw.id].offset
+    let thresh_req: bool = if thresh_raw is .Some(tv) { t.nodes[tv.id].requires_grad } else { false }
     let req: bool = t.nodes[q.id].requires_grad
         || t.nodes[k.id].requires_grad
         || t.nodes[v.id].requires_grad
         || t.nodes[beta_raw.id].requires_grad
         || t.nodes[decay_raw.id].requires_grad
-        || t.nodes[thresh_raw.id].requires_grad
+        || thresh_req
 
     let out_len: u64 = seq_len * dim
     let out_off: u64 = slab_alloc(mut t, out_len)
-    let state: Vec<f32> = Vec.with_capacity(hd * hd)
-    for _ in 0..(hd * hd) { state.push(0.0) }
-    let k_hat: Vec<f32> = Vec.with_capacity(hd)
-    let err: Vec<f32> = Vec.with_capacity(hd)
-    for _ in 0..hd {
-        k_hat.push(0.0)
-        err.push(0.0)
-    }
+    // Zero-alloc reusable `t.work` partitions: [state: hd*hd | k_hat: hd | err: hd]
+    let hd2: u64 = hd * hd
+    let o_state: u64 = 0
+    let o_khat: u64 = hd2
+    let o_err: u64 = hd2 + hd
+    prep_work(mut t, hd2 + 2 * hd)
 
     let sharp: f32 = 6.0
     let eps_k: f32 = 1e-6
@@ -822,15 +900,14 @@ pub fn Tape.delta_attn(
     let inv_hd: f32 = 1.0 / hd.to_f32()
 
     for h in 0..n_heads {
-        for idx in 0..(hd * hd) { state[idx] = 0.0 }
+        for idx in 0..hd2 { t.work[o_state + idx] = 0.0 }
         let beta_h: f32 = sig_f32(t.values[bo + h])
         let lam_h: f32 = 0.25 * sig_f32(t.values[do_ + h])
-        let tau_h: f32 = sig_f32(t.values[to_ + h])
+        let tau_h: f32 = if surprise_gated { sig_f32(t.values[to_ + h]) } else { 0.0 }
         let h_off: u64 = h * hd
 
         for step in 0..seq_len {
             let row_off: u64 = step * dim + h_off
-            // 1. Unit-normalize key k_t
             let k_sq: f32 = 0.0
             for i in 0..hd {
                 let kv: f32 = t.values[ko + row_off + i]
@@ -838,22 +915,20 @@ pub fn Tape.delta_attn(
             }
             let r_k: f32 = 1.0 / std.f32.sqrt(k_sq + eps_k)
             for i in 0..hd {
-                k_hat[i] = t.values[ko + row_off + i] * r_k
+                t.work[o_khat + i] = t.values[ko + row_off + i] * r_k
             }
 
-            // 2. Predict v_hat = S_t^T @ k_hat and compute error e_t = v_t - v_hat
             let e_sq: f32 = 0.0
             for j in 0..hd {
                 let pred: f32 = 0.0
                 for i in 0..hd {
-                    pred += state[i * hd + j] * k_hat[i]
+                    pred += t.work[o_state + i * hd + j] * t.work[o_khat + i]
                 }
                 let ej: f32 = t.values[vo + row_off + j] - pred
-                err[j] = ej
+                t.work[o_err + j] = ej
                 e_sq += ej * ej
             }
 
-            // 3. Surprise gate g_t
             let gate: f32 = if surprise_gated {
                 let s_t: f32 = std.f32.sqrt(e_sq * inv_hd + eps_s)
                 sig_f32(sharp * (s_t - tau_h))
@@ -863,20 +938,18 @@ pub fn Tape.delta_attn(
             let eta: f32 = beta_h * gate
             let alpha: f32 = 1.0 - lam_h * gate
 
-            // 4. State update: S_{t+1} = alpha * S_t + eta * k_hat @ e_t^T
             for i in 0..hd {
-                let ki_eta: f32 = eta * k_hat[i]
-                let s_row: u64 = i * hd
+                let ki_eta: f32 = eta * t.work[o_khat + i]
+                let s_row: u64 = o_state + i * hd
                 for j in 0..hd {
-                    state[s_row + j] = alpha * state[s_row + j] + ki_eta * err[j]
+                    t.work[s_row + j] = alpha * t.work[s_row + j] + ki_eta * t.work[o_err + j]
                 }
             }
 
-            // 5. Readout: o_t = S_{t+1}^T @ q_t
             for j in 0..hd {
                 let acc: f32 = 0.0
                 for i in 0..hd {
-                    acc += state[i * hd + j] * t.values[qo + row_off + i]
+                    acc += t.work[o_state + i * hd + j] * t.values[qo + row_off + i]
                 }
                 t.values[out_off + row_off + j] = acc
             }
@@ -884,17 +957,12 @@ pub fn Tape.delta_attn(
     }
 
     tape_add_node(mut t, out_off, out_len, move out_shape, req, .DeltaAttn {
-        q, k, v, beta_raw, decay_raw, thresh_raw, n_heads, surprise_gated
+        q, k, v, beta_raw, decay_raw, thresh_raw, n_heads
     })
 }
 
 /// True May 2026 **Gated DeltaNet-2** (`arXiv:2605.22791`) + our **SurpriseGDN2** synthesis!
-/// - `surprise_gated == false`: Exact Gated DeltaNet-2 with decoupled per-token channel-wise
-///   decay `alpha_t`, erase gate `b_t`, and write gate `w_t`:
-///     `S_{t+1} = (I - k_hat (b_t * k_hat)^T) Diag(alpha_t) S_t + k_hat (w_t * v_t)^T`
-/// - `surprise_gated == true`: **SurpriseGDN2** — keeps decoupled erase & write 100% responsive
-///   (zero cold-start dead gate!) while multiplying the forgetting rate `(1 - alpha_t)` by
-///   prediction-error surprise `g_t = sigmoid(6 * (rms(v_t - S_t^T k_hat) - tau_h))`!
+/// `thresh_raw == .None` runs Gated DeltaNet-2; `.Some(th)` enables SurpriseGDN2 decay modulation.
 pub fn Tape.gdn2_attn(
     mut t: Tape
     q: Var
@@ -903,9 +971,8 @@ pub fn Tape.gdn2_attn(
     alpha_raw: Var
     erase_raw: Var
     write_raw: Var
-    thresh_raw: Var
+    thresh_raw: Option<Var>
     n_heads: u64
-    surprise_gated: bool
 ) -> Var fails { TensorError } {
     require_same_shape("gdn2.qk", t.nodes[q.id].shape, t.nodes[k.id].shape)?
     require_same_shape("gdn2.kv", t.nodes[k.id].shape, t.nodes[v.id].shape)?
@@ -925,12 +992,18 @@ pub fn Tape.gdn2_attn(
         }
     }
     let hd: u64 = dim / n_heads
-    if t.nodes[thresh_raw.id].len != n_heads {
-        fail TensorError.ShapeMismatch {
-            op: "gdn2_attn.thresh"
-            expected: "thresh len=$n_heads"
-            got: "len=${t.nodes[thresh_raw.id].len}"
+    let surprise_gated: bool = thresh_raw is .Some(_)
+    let to_: u64 = if thresh_raw is .Some(tv) {
+        if t.nodes[tv.id].len != n_heads {
+            fail TensorError.ShapeMismatch {
+                op: "gdn2_attn.thresh"
+                expected: "thresh len=$n_heads"
+                got: "len=${t.nodes[tv.id].len}"
+            }
         }
+        t.nodes[tv.id].offset
+    } else {
+        0
     }
     let out_shape: Shape = t.nodes[q.id].shape.clone()
 
@@ -940,29 +1013,25 @@ pub fn Tape.gdn2_attn(
     let ao: u64 = t.nodes[alpha_raw.id].offset
     let eo: u64 = t.nodes[erase_raw.id].offset
     let wo: u64 = t.nodes[write_raw.id].offset
-    let to_: u64 = t.nodes[thresh_raw.id].offset
+    let thresh_req: bool = if thresh_raw is .Some(tv) { t.nodes[tv.id].requires_grad } else { false }
     let req: bool = t.nodes[q.id].requires_grad
         || t.nodes[k.id].requires_grad
         || t.nodes[v.id].requires_grad
         || t.nodes[alpha_raw.id].requires_grad
         || t.nodes[erase_raw.id].requires_grad
         || t.nodes[write_raw.id].requires_grad
-        || t.nodes[thresh_raw.id].requires_grad
+        || thresh_req
 
     let out_len: u64 = seq_len * dim
     let out_off: u64 = slab_alloc(mut t, out_len)
-    let state: Vec<f32> = Vec.with_capacity(hd * hd)
-    for _ in 0..(hd * hd) { state.push(0.0) }
-    let k_hat: Vec<f32> = Vec.with_capacity(hd)
-    let a_eff: Vec<f32> = Vec.with_capacity(hd)
-    let b_vec: Vec<f32> = Vec.with_capacity(hd)
-    let m_vec: Vec<f32> = Vec.with_capacity(hd)
-    for _ in 0..hd {
-        k_hat.push(0.0)
-        a_eff.push(0.0)
-        b_vec.push(0.0)
-        m_vec.push(0.0)
-    }
+    // Zero-alloc reusable `t.work` partitions: [state: hd^2 | k_hat: hd | a_eff: hd | b_vec: hd | m_vec: hd]
+    let hd2: u64 = hd * hd
+    let o_state: u64 = 0
+    let o_khat: u64 = hd2
+    let o_aeff: u64 = hd2 + hd
+    let o_bvec: u64 = hd2 + 2 * hd
+    let o_mvec: u64 = hd2 + 3 * hd
+    prep_work(mut t, hd2 + 4 * hd)
 
     let sharp: f32 = 6.0
     let eps_k: f32 = 1e-6
@@ -970,8 +1039,8 @@ pub fn Tape.gdn2_attn(
     let inv_hd: f32 = 1.0 / hd.to_f32()
 
     for h in 0..n_heads {
-        for idx in 0..(hd * hd) { state[idx] = 0.0 }
-        let tau_h: f32 = sig_f32(t.values[to_ + h])
+        for idx in 0..hd2 { t.work[o_state + idx] = 0.0 }
+        let tau_h: f32 = if surprise_gated { sig_f32(t.values[to_ + h]) } else { 0.0 }
         let h_off: u64 = h * hd
 
         for step in 0..seq_len {
@@ -983,16 +1052,15 @@ pub fn Tape.gdn2_attn(
             }
             let r_k: f32 = 1.0 / std.f32.sqrt(k_sq + eps_k)
             for i in 0..hd {
-                k_hat[i] = t.values[ko + row_off + i] * r_k
-                b_vec[i] = sig_f32(t.values[eo + row_off + i])
+                t.work[o_khat + i] = t.values[ko + row_off + i] * r_k
+                t.work[o_bvec + i] = sig_f32(t.values[eo + row_off + i])
             }
 
-            // Surprise gate g_t (modulates forgetting rate ONLY — never blocks writes!)
             let gate: f32 = if surprise_gated {
                 let d_sq: f32 = 0.0
                 for j in 0..hd {
                     let pred: f32 = 0.0
-                    for i in 0..hd { pred += state[i * hd + j] * k_hat[i] }
+                    for i in 0..hd { pred += t.work[o_state + i * hd + j] * t.work[o_khat + i] }
                     let dj: f32 = t.values[vo + row_off + j] - pred
                     d_sq += dj * dj
                 }
@@ -1002,29 +1070,33 @@ pub fn Tape.gdn2_attn(
                 1.0
             }
 
+            // Decay `state` in-place once: S_tilde = Diag(a_eff) @ S_t (avoids multiplying a_eff twice!)
             for i in 0..hd {
                 let al: f32 = sig_f32(t.values[ao + row_off + i])
-                a_eff[i] = 1.0 - (1.0 - al) * gate
+                let ai: f32 = if surprise_gated { 1.0 - (1.0 - al) * gate } else { al }
+                t.work[o_aeff + i] = ai
+                let s_row: u64 = o_state + i * hd
+                for j in 0..hd {
+                    t.work[s_row + j] *= ai
+                }
             }
 
-            // Decoupled erase readout on decayed state `S_tilde = Diag(a_eff) @ S`
+            // Decoupled erase readout on already-decayed S_tilde
             for j in 0..hd {
                 let u_j: f32 = 0.0
                 for i in 0..hd {
-                    let s_tilde: f32 = a_eff[i] * state[i * hd + j]
-                    u_j += (b_vec[i] * k_hat[i]) * s_tilde
+                    u_j += (t.work[o_bvec + i] * t.work[o_khat + i]) * t.work[o_state + i * hd + j]
                 }
                 let w_j: f32 = sig_f32(t.values[wo + row_off + j])
-                m_vec[j] = w_j * t.values[vo + row_off + j] - u_j
+                t.work[o_mvec + j] = w_j * t.values[vo + row_off + j] - u_j
             }
 
-            // State update: S_{t+1, i, j} = a_eff[i] * S_{t, i, j} + k_hat[i] * m_vec[j]
+            // Rank-1 write update: S_{t+1} = S_tilde + k_hat @ m_vec^T
             for i in 0..hd {
-                let ai: f32 = a_eff[i]
-                let ki: f32 = k_hat[i]
-                let s_row: u64 = i * hd
+                let ki: f32 = t.work[o_khat + i]
+                let s_row: u64 = o_state + i * hd
                 for j in 0..hd {
-                    state[s_row + j] = ai * state[s_row + j] + ki * m_vec[j]
+                    t.work[s_row + j] += ki * t.work[o_mvec + j]
                 }
             }
 
@@ -1032,7 +1104,7 @@ pub fn Tape.gdn2_attn(
             for j in 0..hd {
                 let acc: f32 = 0.0
                 for i in 0..hd {
-                    acc += state[i * hd + j] * t.values[qo + row_off + i]
+                    acc += t.work[o_state + i * hd + j] * t.values[qo + row_off + i]
                 }
                 t.values[out_off + row_off + j] = acc
             }
@@ -1040,7 +1112,7 @@ pub fn Tape.gdn2_attn(
     }
 
     tape_add_node(mut t, out_off, out_len, move out_shape, req, .Gdn2Attn {
-        q, k, v, alpha_raw, erase_raw, write_raw, thresh_raw, n_heads, surprise_gated
+        q, k, v, alpha_raw, erase_raw, write_raw, thresh_raw, n_heads
     })
 }
 
@@ -1140,6 +1212,576 @@ priv fn rms_norm_backward_into(mut t: Tape, x: Var, weight: Var, rows: u64, cols
     }
 }
 
+/// Extracted backward pass for `.CausalGqa` (keeps `Tape.backward` stack frame tiny!).
+priv fn causal_gqa_backward(mut t: Tape, g_off: u64, q: Var, k: Var, v: Var, n_heads: u64, n_kv_heads: u64) {
+    let seq_len: u64 = t.nodes[q.id].shape.ax0_size
+    let q_dim: u64 = t.nodes[q.id].shape.ax1_size
+    let kv_dim: u64 = t.nodes[k.id].shape.ax1_size
+    let head_dim: u64 = q_dim / n_heads
+    let group_size: u64 = n_heads / n_kv_heads
+    let scale: f32 = 1.0 / std.f32.sqrt(head_dim.to_f32())
+    let qo: u64 = t.nodes[q.id].offset
+    let ko: u64 = t.nodes[k.id].offset
+    let vo: u64 = t.nodes[v.id].offset
+    let need_q: bool = t.nodes[q.id].requires_grad
+    let need_k: bool = t.nodes[k.id].requires_grad
+    let need_v: bool = t.nodes[v.id].requires_grad
+
+    prep_aux(mut t, seq_len)
+
+    for h in 0..n_heads {
+        let kvh: u64 = h / group_size
+        let qh_off: u64 = h * head_dim
+        let kvh_off: u64 = kvh * head_dim
+        for i in 0..seq_len {
+            let qi_val: u64 = qo + i * q_dim + qh_off
+            let doi: u64 = i * q_dim + qh_off
+            let oi_val: u64 = g_off + i * q_dim + qh_off
+
+            let max_s: f32 = std.f32.NEG_INFINITY
+            for j in 0..=i {
+                let kj_val: u64 = ko + j * kv_dim + kvh_off
+                let dot: f32 = 0.0
+                for d in 0..head_dim {
+                    dot += t.values[qi_val + d] * t.values[kj_val + d]
+                }
+                let score: f32 = dot * scale
+                t.aux[j] = score
+                if score > max_s { max_s = score }
+            }
+            let sum_exp: f64 = 0.0
+            for j in 0..=i {
+                let e: f64 = std.f64.exp((t.aux[j] - max_s).to_f64())
+                t.aux[j] = e.to_f32()
+                sum_exp += e
+            }
+            let inv_sum: f32 = (1.0 / sum_exp).to_f32()
+            for j in 0..=i { t.aux[j] *= inv_sum }
+
+            let d_i: f32 = 0.0
+            for d in 0..head_dim {
+                d_i += t.scratch[doi + d] * t.values[oi_val + d]
+            }
+
+            for j in 0..=i {
+                let p: f32 = t.aux[j]
+                let vj_val: u64 = vo + j * kv_dim + kvh_off
+                let kj_val: u64 = ko + j * kv_dim + kvh_off
+                let dp: f32 = 0.0
+                for d in 0..head_dim {
+                    let g_d: f32 = t.scratch[doi + d]
+                    dp += g_d * t.values[vj_val + d]
+                    if need_v {
+                        t.grads[vj_val + d] += p * g_d
+                    }
+                }
+                let ds: f32 = p * (dp - d_i) * scale
+                if need_q {
+                    for d in 0..head_dim {
+                        t.grads[qi_val + d] += ds * t.values[kj_val + d]
+                    }
+                }
+                if need_k {
+                    for d in 0..head_dim {
+                        t.grads[kj_val + d] += ds * t.values[qi_val + d]
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Zero-alloc extracted backward pass for `.DeltaAttn` using reusable `t.work` slab.
+priv fn delta_attn_backward(
+    mut t: Tape
+    q: Var
+    k: Var
+    v: Var
+    beta_raw: Var
+    decay_raw: Var
+    thresh_raw: Option<Var>
+    n_heads: u64
+) {
+    let seq_len: u64 = t.nodes[q.id].shape.ax0_size
+    let dim: u64 = t.nodes[q.id].shape.ax1_size
+    let hd: u64 = dim / n_heads
+    let hd2: u64 = hd * hd
+    let qo: u64 = t.nodes[q.id].offset
+    let ko: u64 = t.nodes[k.id].offset
+    let vo: u64 = t.nodes[v.id].offset
+    let bo: u64 = t.nodes[beta_raw.id].offset
+    let do_: u64 = t.nodes[decay_raw.id].offset
+    let surprise_gated: bool = thresh_raw is .Some(_)
+    let to_: u64 = if thresh_raw is .Some(tv) { t.nodes[tv.id].offset } else { 0 }
+    let need_q: bool = t.nodes[q.id].requires_grad
+    let need_k: bool = t.nodes[k.id].requires_grad
+    let need_v: bool = t.nodes[v.id].requires_grad
+    let need_b: bool = t.nodes[beta_raw.id].requires_grad
+    let need_d: bool = t.nodes[decay_raw.id].requires_grad
+    let need_th: bool = if thresh_raw is .Some(tv) { t.nodes[tv.id].requires_grad } else { false }
+
+    let sharp: f32 = 6.0
+    let eps_k: f32 = 1e-6
+    let eps_s: f32 = 1e-6
+    let inv_hd: f32 = 1.0 / hd.to_f32()
+
+    let s_len: u64 = (seq_len + 1) * hd2
+    let sh_len: u64 = seq_len * hd
+    let o_hs: u64 = 0
+    let o_hkh: u64 = o_hs + s_len
+    let o_herr: u64 = o_hkh + sh_len
+    let o_hrk: u64 = o_herr + sh_len
+    let o_hst: u64 = o_hrk + seq_len
+    let o_hgate: u64 = o_hst + seq_len
+    let o_ds: u64 = o_hgate + seq_len
+    let o_dsp: u64 = o_ds + hd2
+    let o_dkh: u64 = o_dsp + hd2
+    let o_de: u64 = o_dkh + hd
+    prep_work(mut t, o_de + hd)
+
+    for h in 0..n_heads {
+        let sb: f32 = sig_f32(t.values[bo + h])
+        let sd: f32 = sig_f32(t.values[do_ + h])
+        let sth: f32 = if surprise_gated { sig_f32(t.values[to_ + h]) } else { 0.0 }
+        let beta_h: f32 = sb
+        let lam_h: f32 = 0.25 * sd
+        let tau_h: f32 = sth
+        let h_off: u64 = h * hd
+
+        for idx in 0..hd2 { t.work[o_hs + idx] = 0.0 }
+        for step in 0..seq_len {
+            let row_off: u64 = step * dim + h_off
+            let s_cur: u64 = o_hs + step * hd2
+            let s_nxt: u64 = o_hs + (step + 1) * hd2
+            let kh_off: u64 = step * hd
+
+            let k_sq: f32 = 0.0
+            for i in 0..hd {
+                let kv: f32 = t.values[ko + row_off + i]
+                k_sq += kv * kv
+            }
+            let r_k: f32 = 1.0 / std.f32.sqrt(k_sq + eps_k)
+            t.work[o_hrk + step] = r_k
+            for i in 0..hd {
+                t.work[o_hkh + kh_off + i] = t.values[ko + row_off + i] * r_k
+            }
+            let e_sq: f32 = 0.0
+            for j in 0..hd {
+                let pred: f32 = 0.0
+                for i in 0..hd {
+                    pred += t.work[s_cur + i * hd + j] * t.work[o_hkh + kh_off + i]
+                }
+                let ej: f32 = t.values[vo + row_off + j] - pred
+                t.work[o_herr + kh_off + j] = ej
+                e_sq += ej * ej
+            }
+            let s_t: f32 = if surprise_gated { std.f32.sqrt(e_sq * inv_hd + eps_s) } else { 0.0 }
+            let gate: f32 = if surprise_gated { sig_f32(sharp * (s_t - tau_h)) } else { 1.0 }
+            t.work[o_hst + step] = s_t
+            t.work[o_hgate + step] = gate
+
+            let eta: f32 = beta_h * gate
+            let alpha: f32 = 1.0 - lam_h * gate
+            for i in 0..hd {
+                let ki_eta: f32 = eta * t.work[o_hkh + kh_off + i]
+                for j in 0..hd {
+                    let idx_ij: u64 = i * hd + j
+                    t.work[s_nxt + idx_ij] = alpha * t.work[s_cur + idx_ij] + ki_eta * t.work[o_herr + kh_off + j]
+                }
+            }
+        }
+
+        for idx in 0..hd2 { t.work[o_ds + idx] = 0.0 }
+        let d_beta_h: f32 = 0.0
+        let d_lam_h: f32 = 0.0
+        let d_tau_h: f32 = 0.0
+
+        let step_rev: u64 = seq_len
+        while step_rev > 0 {
+            step_rev -= 1
+            let row_off: u64 = step_rev * dim + h_off
+            let s_cur: u64 = o_hs + step_rev * hd2
+            let s_nxt: u64 = o_hs + (step_rev + 1) * hd2
+            let kh_off: u64 = step_rev * hd
+            let gate: f32 = t.work[o_hgate + step_rev]
+            let eta: f32 = beta_h * gate
+            let alpha: f32 = 1.0 - lam_h * gate
+
+            for i in 0..hd {
+                let qi: f32 = t.values[qo + row_off + i]
+                let dq_acc: f32 = 0.0
+                for j in 0..hd {
+                    let do_j: f32 = t.scratch[row_off + j]
+                    let idx_ij: u64 = i * hd + j
+                    dq_acc += t.work[s_nxt + idx_ij] * do_j
+                    t.work[o_ds + idx_ij] += qi * do_j
+                }
+                if need_q { t.grads[qo + row_off + i] += dq_acc }
+            }
+
+            let d_alpha: f32 = 0.0
+            let d_eta: f32 = 0.0
+            for j in 0..hd { t.work[o_de + j] = 0.0 }
+            for i in 0..hd {
+                let khi: f32 = t.work[o_hkh + kh_off + i]
+                let dkh_acc: f32 = 0.0
+                for j in 0..hd {
+                    let idx_ij: u64 = i * hd + j
+                    let ds_ij: f32 = t.work[o_ds + idx_ij]
+                    let ej: f32 = t.work[o_herr + kh_off + j]
+                    d_alpha += ds_ij * t.work[s_cur + idx_ij]
+                    d_eta += ds_ij * khi * ej
+                    dkh_acc += eta * ds_ij * ej
+                    t.work[o_de + j] += eta * ds_ij * khi
+                    t.work[o_dsp + idx_ij] = alpha * ds_ij
+                }
+                t.work[o_dkh + i] = dkh_acc
+            }
+
+            d_beta_h += d_eta * gate
+            d_lam_h += -d_alpha * gate
+            let d_gate: f32 = d_eta * beta_h - d_alpha * lam_h
+
+            if surprise_gated {
+                let d_sig: f32 = d_gate * sharp * gate * (1.0 - gate)
+                d_tau_h += -d_sig
+                let s_t: f32 = t.work[o_hst + step_rev]
+                let scale_e: f32 = d_sig * inv_hd / s_t
+                for j in 0..hd {
+                    t.work[o_de + j] += scale_e * t.work[o_herr + kh_off + j]
+                }
+            }
+
+            for j in 0..hd {
+                if need_v { t.grads[vo + row_off + j] += t.work[o_de + j] }
+            }
+            for i in 0..hd {
+                let khi: f32 = t.work[o_hkh + kh_off + i]
+                let dkh_pred: f32 = 0.0
+                for j in 0..hd {
+                    let dvhat_j: f32 = -t.work[o_de + j]
+                    let idx_ij: u64 = i * hd + j
+                    dkh_pred += t.work[s_cur + idx_ij] * dvhat_j
+                    t.work[o_dsp + idx_ij] += khi * dvhat_j
+                }
+                t.work[o_dkh + i] += dkh_pred
+            }
+
+            if need_k {
+                let r_k: f32 = t.work[o_hrk + step_rev]
+                let dot_kh: f32 = 0.0
+                for i in 0..hd { dot_kh += t.work[o_hkh + kh_off + i] * t.work[o_dkh + i] }
+                for i in 0..hd {
+                    t.grads[ko + row_off + i] += r_k * (t.work[o_dkh + i] - t.work[o_hkh + kh_off + i] * dot_kh)
+                }
+            }
+
+            for idx in 0..hd2 { t.work[o_ds + idx] = t.work[o_dsp + idx] }
+        }
+
+        if need_b { t.grads[bo + h] += d_beta_h * sb * (1.0 - sb) }
+        if need_d { t.grads[do_ + h] += d_lam_h * 0.25 * sd * (1.0 - sd) }
+        if need_th && surprise_gated { t.grads[to_ + h] += d_tau_h * sth * (1.0 - sth) }
+    }
+}
+
+/// Zero-alloc extracted backward pass for `.Gdn2Attn` using reusable `t.work` slab.
+/// Skips predictive-coding replay completely when `surprise_gated == false`.
+priv fn gdn2_attn_backward(
+    mut t: Tape
+    q: Var
+    k: Var
+    v: Var
+    alpha_raw: Var
+    erase_raw: Var
+    write_raw: Var
+    thresh_raw: Option<Var>
+    n_heads: u64
+) {
+    let seq_len: u64 = t.nodes[q.id].shape.ax0_size
+    let dim: u64 = t.nodes[q.id].shape.ax1_size
+    let hd: u64 = dim / n_heads
+    let hd2: u64 = hd * hd
+    let qo: u64 = t.nodes[q.id].offset
+    let ko: u64 = t.nodes[k.id].offset
+    let vo: u64 = t.nodes[v.id].offset
+    let ao: u64 = t.nodes[alpha_raw.id].offset
+    let eo: u64 = t.nodes[erase_raw.id].offset
+    let wo: u64 = t.nodes[write_raw.id].offset
+    let surprise_gated: bool = thresh_raw is .Some(_)
+    let to_: u64 = if thresh_raw is .Some(tv) { t.nodes[tv.id].offset } else { 0 }
+    let need_q: bool = t.nodes[q.id].requires_grad
+    let need_k: bool = t.nodes[k.id].requires_grad
+    let need_v: bool = t.nodes[v.id].requires_grad
+    let need_a: bool = t.nodes[alpha_raw.id].requires_grad
+    let need_e: bool = t.nodes[erase_raw.id].requires_grad
+    let need_w: bool = t.nodes[write_raw.id].requires_grad
+    let need_th: bool = if thresh_raw is .Some(tv) { t.nodes[tv.id].requires_grad } else { false }
+
+    let sharp: f32 = 6.0
+    let eps_k: f32 = 1e-6
+    let eps_s: f32 = 1e-6
+    let inv_hd: f32 = 1.0 / hd.to_f32()
+
+    let s_len: u64 = (seq_len + 1) * hd2
+    let sh_len: u64 = seq_len * hd
+    let o_hs: u64 = 0
+    let o_hkh: u64 = o_hs + s_len
+    let o_hdel: u64 = o_hkh + sh_len
+    let o_hm: u64 = o_hdel + sh_len
+    let o_hal: u64 = o_hm + sh_len
+    let o_haeff: u64 = o_hal + sh_len
+    let o_hb: u64 = o_haeff + sh_len
+    let o_hw: u64 = o_hb + sh_len
+    let o_hrk: u64 = o_hw + sh_len
+    let o_hst: u64 = o_hrk + seq_len
+    let o_hgate: u64 = o_hst + seq_len
+    let o_ds: u64 = o_hgate + seq_len
+    let o_dst: u64 = o_ds + hd2
+    let o_dsp: u64 = o_dst + hd2
+    let o_dkh: u64 = o_dsp + hd2
+    let o_dm: u64 = o_dkh + hd
+    let o_daeff: u64 = o_dm + hd
+    prep_work(mut t, o_daeff + hd)
+
+    for h in 0..n_heads {
+        let sth: f32 = if surprise_gated { sig_f32(t.values[to_ + h]) } else { 0.0 }
+        let tau_h: f32 = sth
+        let h_off: u64 = h * hd
+
+        for idx in 0..hd2 { t.work[o_hs + idx] = 0.0 }
+        for step in 0..seq_len {
+            let row_off: u64 = step * dim + h_off
+            let s_cur: u64 = o_hs + step * hd2
+            let s_nxt: u64 = o_hs + (step + 1) * hd2
+            let off_h: u64 = step * hd
+
+            let k_sq: f32 = 0.0
+            for i in 0..hd {
+                let kv: f32 = t.values[ko + row_off + i]
+                k_sq += kv * kv
+            }
+            let r_k: f32 = 1.0 / std.f32.sqrt(k_sq + eps_k)
+            t.work[o_hrk + step] = r_k
+            for i in 0..hd {
+                t.work[o_hkh + off_h + i] = t.values[ko + row_off + i] * r_k
+                t.work[o_hal + off_h + i] = sig_f32(t.values[ao + row_off + i])
+                t.work[o_hb + off_h + i] = sig_f32(t.values[eo + row_off + i])
+                t.work[o_hw + off_h + i] = sig_f32(t.values[wo + row_off + i])
+            }
+
+            let gate: f32 = if surprise_gated {
+                let d_sq: f32 = 0.0
+                for j in 0..hd {
+                    let pred: f32 = 0.0
+                    for i in 0..hd { pred += t.work[s_cur + i * hd + j] * t.work[o_hkh + off_h + i] }
+                    let dj: f32 = t.values[vo + row_off + j] - pred
+                    t.work[o_hdel + off_h + j] = dj
+                    d_sq += dj * dj
+                }
+                let s_t: f32 = std.f32.sqrt(d_sq * inv_hd + eps_s)
+                t.work[o_hst + step] = s_t
+                sig_f32(sharp * (s_t - tau_h))
+            } else {
+                1.0
+            }
+            t.work[o_hgate + step] = gate
+
+            for i in 0..hd {
+                let al_i: f32 = t.work[o_hal + off_h + i]
+                t.work[o_haeff + off_h + i] = if surprise_gated { 1.0 - (1.0 - al_i) * gate } else { al_i }
+            }
+            for j in 0..hd {
+                let u_j: f32 = 0.0
+                for i in 0..hd {
+                    let s_tij: f32 = t.work[o_haeff + off_h + i] * t.work[s_cur + i * hd + j]
+                    u_j += (t.work[o_hb + off_h + i] * t.work[o_hkh + off_h + i]) * s_tij
+                }
+                t.work[o_hm + off_h + j] = t.work[o_hw + off_h + j] * t.values[vo + row_off + j] - u_j
+            }
+            for i in 0..hd {
+                let ai: f32 = t.work[o_haeff + off_h + i]
+                let ki: f32 = t.work[o_hkh + off_h + i]
+                for j in 0..hd {
+                    let idx_ij: u64 = i * hd + j
+                    t.work[s_nxt + idx_ij] = ai * t.work[s_cur + idx_ij] + ki * t.work[o_hm + off_h + j]
+                }
+            }
+        }
+
+        for idx in 0..hd2 { t.work[o_ds + idx] = 0.0 }
+        let d_tau_h: f32 = 0.0
+        let step_rev: u64 = seq_len
+        while step_rev > 0 {
+            step_rev -= 1
+            let row_off: u64 = step_rev * dim + h_off
+            let s_cur: u64 = o_hs + step_rev * hd2
+            let s_nxt: u64 = o_hs + (step_rev + 1) * hd2
+            let off_h: u64 = step_rev * hd
+            let gate: f32 = t.work[o_hgate + step_rev]
+
+            for i in 0..hd {
+                let qi: f32 = t.values[qo + row_off + i]
+                let dq_acc: f32 = 0.0
+                for j in 0..hd {
+                    let do_j: f32 = t.scratch[row_off + j]
+                    let idx_ij: u64 = i * hd + j
+                    dq_acc += t.work[s_nxt + idx_ij] * do_j
+                    t.work[o_ds + idx_ij] += qi * do_j
+                }
+                if need_q { t.grads[qo + row_off + i] += dq_acc }
+            }
+
+            for j in 0..hd { t.work[o_dm + j] = 0.0 }
+            for i in 0..hd {
+                let ki: f32 = t.work[o_hkh + off_h + i]
+                let dkh_acc: f32 = 0.0
+                for j in 0..hd {
+                    let idx_ij: u64 = i * hd + j
+                    let ds_ij: f32 = t.work[o_ds + idx_ij]
+                    t.work[o_dst + idx_ij] = ds_ij
+                    dkh_acc += ds_ij * t.work[o_hm + off_h + j]
+                    t.work[o_dm + j] += ds_ij * ki
+                }
+                t.work[o_dkh + i] = dkh_acc
+            }
+
+            for j in 0..hd {
+                let wj: f32 = t.work[o_hw + off_h + j]
+                let vj: f32 = t.values[vo + row_off + j]
+                if need_w {
+                    let dw_j: f32 = t.work[o_dm + j] * vj
+                    t.grads[wo + row_off + j] += dw_j * wj * (1.0 - wj)
+                }
+                if need_v {
+                    t.grads[vo + row_off + j] += t.work[o_dm + j] * wj
+                }
+            }
+
+            for i in 0..hd {
+                let bi: f32 = t.work[o_hb + off_h + i]
+                let ki: f32 = t.work[o_hkh + off_h + i]
+                let ei: f32 = bi * ki
+                let ai: f32 = t.work[o_haeff + off_h + i]
+                let de_i: f32 = 0.0
+                for j in 0..hd {
+                    let idx_ij: u64 = i * hd + j
+                    let du_j: f32 = -t.work[o_dm + j]
+                    let s_tij: f32 = ai * t.work[s_cur + idx_ij]
+                    de_i += s_tij * du_j
+                    t.work[o_dst + idx_ij] += ei * du_j
+                }
+                if need_e {
+                    let db_i: f32 = de_i * ki
+                    t.grads[eo + row_off + i] += db_i * bi * (1.0 - bi)
+                }
+                t.work[o_dkh + i] += de_i * bi
+            }
+
+            for i in 0..hd {
+                let ai: f32 = t.work[o_haeff + off_h + i]
+                let da_acc: f32 = 0.0
+                for j in 0..hd {
+                    let idx_ij: u64 = i * hd + j
+                    let dst_ij: f32 = t.work[o_dst + idx_ij]
+                    da_acc += dst_ij * t.work[s_cur + idx_ij]
+                    t.work[o_dsp + idx_ij] = ai * dst_ij
+                }
+                t.work[o_daeff + i] = da_acc
+            }
+
+            let d_gate: f32 = 0.0
+            for i in 0..hd {
+                let al_i: f32 = t.work[o_hal + off_h + i]
+                if need_a {
+                    let d_al: f32 = t.work[o_daeff + i] * gate
+                    t.grads[ao + row_off + i] += d_al * al_i * (1.0 - al_i)
+                }
+                if surprise_gated {
+                    d_gate += -t.work[o_daeff + i] * (1.0 - al_i)
+                }
+            }
+
+            if surprise_gated {
+                let d_sig: f32 = d_gate * sharp * gate * (1.0 - gate)
+                d_tau_h += -d_sig
+                let s_t: f32 = t.work[o_hst + step_rev]
+                let scale_d: f32 = d_sig * inv_hd / s_t
+                for j in 0..hd {
+                    let d_dj: f32 = scale_d * t.work[o_hdel + off_h + j]
+                    if need_v { t.grads[vo + row_off + j] += d_dj }
+                    let dp_j: f32 = -d_dj
+                    for i in 0..hd {
+                        let idx_ij: u64 = i * hd + j
+                        t.work[o_dkh + i] += t.work[s_cur + idx_ij] * dp_j
+                        t.work[o_dsp + idx_ij] += t.work[o_hkh + off_h + i] * dp_j
+                    }
+                }
+            }
+
+            if need_k {
+                let r_k: f32 = t.work[o_hrk + step_rev]
+                let dot_kh: f32 = 0.0
+                for i in 0..hd { dot_kh += t.work[o_hkh + off_h + i] * t.work[o_dkh + i] }
+                for i in 0..hd {
+                    t.grads[ko + row_off + i] += r_k * (t.work[o_dkh + i] - t.work[o_hkh + off_h + i] * dot_kh)
+                }
+            }
+
+            for idx in 0..hd2 { t.work[o_ds + idx] = t.work[o_dsp + idx] }
+        }
+        if need_th && surprise_gated {
+            t.grads[to_ + h] += d_tau_h * sth * (1.0 - sth)
+        }
+    }
+}
+
+/// Extracted backward pass for `.JepaNextLoss`.
+priv fn jepa_next_loss_backward(mut t: Tape, pred: Var, hidden: Var, var_weight: f32) {
+    let seq_len: u64 = t.nodes[pred.id].shape.ax0_size
+    let dim: u64 = t.nodes[pred.id].shape.ax1_size
+    let po: u64 = t.nodes[pred.id].offset
+    let ho: u64 = t.nodes[hidden.id].offset
+    let g0: f64 = t.scratch[0].to_f64()
+    let pairs: u64 = seq_len - 1
+
+    if t.nodes[pred.id].requires_grad {
+        let s_mse: f64 = 2.0 * g0 / (pairs * dim).to_f64()
+        for step in 0..pairs {
+            let p_row: u64 = po + step * dim
+            let h_row: u64 = ho + (step + 1) * dim
+            for j in 0..dim {
+                let diff: f64 = (t.values[p_row + j] - t.values[h_row + j]).to_f64()
+                t.grads[p_row + j] += (s_mse * diff).to_f32()
+            }
+        }
+    }
+
+    if var_weight > 0.0 && t.nodes[hidden.id].requires_grad {
+        let inv_t: f64 = 1.0 / seq_len.to_f64()
+        let vw: f64 = g0 * var_weight.to_f64() / dim.to_f64()
+        for j in 0..dim {
+            let mean: f64 = 0.0
+            for step in 0..seq_len { mean += t.values[ho + step * dim + j].to_f64() }
+            mean *= inv_t
+            let v_acc: f64 = 0.0
+            for step in 0..seq_len {
+                let d: f64 = t.values[ho + step * dim + j].to_f64() - mean
+                v_acc += d * d
+            }
+            let std_j: f64 = std.f64.sqrt(v_acc * inv_t + 1e-4)
+            if std_j < 1.0 {
+                let d_std: f64 = -2.0 * (1.0 - std_j) * vw
+                let factor: f64 = d_std * inv_t / std_j
+                for step in 0..seq_len {
+                    let d: f64 = t.values[ho + step * dim + j].to_f64() - mean
+                    t.grads[ho + step * dim + j] += (factor * d).to_f32()
+                }
+            }
+        }
+    }
+}
+
 /// Zero-allocation reverse-mode backpropagation over the flat `values`/`grads` slabs.
 /// Uses `Compute.matmul_a_bt_add_into` and `Compute.matmul_at_b_add_into` so the
 /// backward pass gets full AVX2 SIMD acceleration too!
@@ -1163,9 +1805,13 @@ pub fn Tape.backward(mut t: Tape, loss: Var) needs { Compute } fails { TensorErr
         if !t.nodes[idx].requires_grad {
             continue
         }
+        let op: TapeOp = t.nodes[idx].op
+        // Skip `.Leaf` nodes BEFORE copying gradients into `t.scratch`!
+        if op is .Leaf {
+            continue
+        }
         let g_off: u64 = t.nodes[idx].offset
         let g_len: u64 = t.nodes[idx].len
-        let op: TapeOp = t.nodes[idx].op
 
         // Stage current node's gradient into reusable `t.scratch` (0 heap allocs once warm).
         t.scratch.clear()
@@ -1320,6 +1966,7 @@ pub fn Tape.backward(mut t: Tape, loss: Var) needs { Compute } fails { TensorErr
                     let lo: u64 = t.nodes[logits.id].offset
                     let inv_rows: f32 = t.scratch[0] / rows.to_f32()
                     let _ = tgt_len
+                    prep_aux(mut t, cols)
                     for r in 0..rows {
                         let base: u64 = r * cols
                         let max_z: f32 = t.values[lo + base]
@@ -1329,13 +1976,16 @@ pub fn Tape.backward(mut t: Tape, loss: Var) needs { Compute } fails { TensorErr
                         }
                         let sum_exp: f64 = 0.0
                         for c in 0..cols {
-                            sum_exp += std.f64.exp((t.values[lo + base + c] - max_z).to_f64())
+                            let e: f64 = std.f64.exp((t.values[lo + base + c] - max_z).to_f64())
+                            t.aux[c] = e.to_f32()
+                            sum_exp += e
                         }
+                        let inv_sum: f32 = (1.0 / sum_exp).to_f32()
                         let tgt: u64 = t.targets[tgt_off + r]
                         for c in 0..cols {
-                            let p: f64 = std.f64.exp((t.values[lo + base + c] - max_z).to_f64()) / sum_exp
-                            let indicator: f64 = if c == tgt { 1.0 } else { 0.0 }
-                            t.grads[lo + base + c] += inv_rows * (p - indicator).to_f32()
+                            let p: f32 = t.aux[c] * inv_sum
+                            let indicator: f32 = if c == tgt { 1.0 } else { 0.0 }
+                            t.grads[lo + base + c] += inv_rows * (p - indicator)
                         }
                     }
                 }
@@ -1366,17 +2016,20 @@ pub fn Tape.backward(mut t: Tape, loss: Var) needs { Compute } fails { TensorErr
                     let xo: u64 = t.nodes[x.id].offset
                     let base_f64: f64 = base_theta.to_f64()
                     let hd_f64: f64 = head_dim.to_f64()
+                    prep_aux(mut t, half)
+                    for p in 0..half {
+                        t.aux[p] = (1.0 / std.f64.pow(base_f64, (2 * p).to_f64() / hd_f64)).to_f32()
+                    }
                     for pos in 0..seq_len {
                         let pos_f: f64 = pos.to_f64()
                         let row_off: u64 = pos * total_dim
-                        for h in 0..n_heads {
-                            let h_off: u64 = h * head_dim
-                            for p in 0..half {
-                                let freq: f64 = 1.0 / std.f64.pow(base_f64, (2 * p).to_f64() / hd_f64)
-                                let angle: f64 = pos_f * freq
-                                let c: f32 = std.f64.cos(angle).to_f32()
-                                let s: f32 = std.f64.sin(angle).to_f32()
-                                let idx0: u64 = row_off + h_off + 2 * p
+                        for p in 0..half {
+                            let angle: f64 = pos_f * t.aux[p].to_f64()
+                            let c: f32 = std.f64.cos(angle).to_f32()
+                            let s: f32 = std.f64.sin(angle).to_f32()
+                            let p2: u64 = 2 * p
+                            for h in 0..n_heads {
+                                let idx0: u64 = row_off + h * head_dim + p2
                                 let idx1: u64 = idx0 + 1
                                 let dy0: f32 = t.scratch[idx0]
                                 let dy1: f32 = t.scratch[idx1]
@@ -1388,84 +2041,7 @@ pub fn Tape.backward(mut t: Tape, loss: Var) needs { Compute } fails { TensorErr
                 }
             }
             .CausalGqa { q, k, v, n_heads, n_kv_heads } => {
-                let seq_len: u64 = t.nodes[q.id].shape.ax0_size
-                let q_dim: u64 = t.nodes[q.id].shape.ax1_size
-                let kv_dim: u64 = t.nodes[k.id].shape.ax1_size
-                let head_dim: u64 = q_dim / n_heads
-                let group_size: u64 = n_heads / n_kv_heads
-                let scale: f32 = 1.0 / std.f32.sqrt(head_dim.to_f32())
-                let qo: u64 = t.nodes[q.id].offset
-                let ko: u64 = t.nodes[k.id].offset
-                let vo: u64 = t.nodes[v.id].offset
-                let need_q: bool = t.nodes[q.id].requires_grad
-                let need_k: bool = t.nodes[k.id].requires_grad
-                let need_v: bool = t.nodes[v.id].requires_grad
-
-                t.aux.clear()
-                for _ in 0..seq_len { t.aux.push(0.0) }
-
-                for h in 0..n_heads {
-                    let kvh: u64 = h / group_size
-                    let qh_off: u64 = h * head_dim
-                    let kvh_off: u64 = kvh * head_dim
-                    for i in 0..seq_len {
-                        let qi_val: u64 = qo + i * q_dim + qh_off
-                        let doi: u64 = i * q_dim + qh_off
-                        let oi_val: u64 = g_off + i * q_dim + qh_off
-
-                        // Recompute softmax row p[0..=i] into t.aux
-                        let max_s: f32 = std.f32.NEG_INFINITY
-                        for j in 0..=i {
-                            let kj_val: u64 = ko + j * kv_dim + kvh_off
-                            let dot: f32 = 0.0
-                            for d in 0..head_dim {
-                                dot += t.values[qi_val + d] * t.values[kj_val + d]
-                            }
-                            let score: f32 = dot * scale
-                            t.aux[j] = score
-                            if score > max_s { max_s = score }
-                        }
-                        let sum_exp: f64 = 0.0
-                        for j in 0..=i {
-                            let e: f64 = std.f64.exp((t.aux[j] - max_s).to_f64())
-                            t.aux[j] = e.to_f32()
-                            sum_exp += e
-                        }
-                        let inv_sum: f32 = (1.0 / sum_exp).to_f32()
-                        for j in 0..=i { t.aux[j] *= inv_sum }
-
-                        // D_i = dot(dO_i, O_i)
-                        let d_i: f32 = 0.0
-                        for d in 0..head_dim {
-                            d_i += t.scratch[doi + d] * t.values[oi_val + d]
-                        }
-
-                        for j in 0..=i {
-                            let p: f32 = t.aux[j]
-                            let vj_val: u64 = vo + j * kv_dim + kvh_off
-                            let kj_val: u64 = ko + j * kv_dim + kvh_off
-                            let dp: f32 = 0.0
-                            for d in 0..head_dim {
-                                let g_d: f32 = t.scratch[doi + d]
-                                dp += g_d * t.values[vj_val + d]
-                                if need_v {
-                                    t.grads[vj_val + d] += p * g_d
-                                }
-                            }
-                            let ds: f32 = p * (dp - d_i) * scale
-                            if need_q {
-                                for d in 0..head_dim {
-                                    t.grads[qi_val + d] += ds * t.values[kj_val + d]
-                                }
-                            }
-                            if need_k {
-                                for d in 0..head_dim {
-                                    t.grads[kj_val + d] += ds * t.values[qi_val + d]
-                                }
-                            }
-                        }
-                    }
-                }
+                causal_gqa_backward(mut t, g_off, q, k, v, n_heads, n_kv_heads)
             }
             .SqueezeRow { a } => {
                 if t.nodes[a.id].requires_grad {
@@ -1479,6 +2055,7 @@ pub fn Tape.backward(mut t: Tape, loss: Var) needs { Compute } fails { TensorErr
                     let cols: u64 = t.nodes[logits.id].shape.ax1_size
                     let lo: u64 = t.nodes[logits.id].offset
                     let inv_rows: f64 = t.scratch[0].to_f64() / rows.to_f64()
+                    prep_aux(mut t, cols)
                     for r in 0..rows {
                         let w: f64 = t.weights_slab[w_off + r].to_f64()
                         if w == 0.0 { continue }
@@ -1490,536 +2067,29 @@ pub fn Tape.backward(mut t: Tape, loss: Var) needs { Compute } fails { TensorErr
                         }
                         let sum_exp: f64 = 0.0
                         for c in 0..cols {
-                            sum_exp += std.f64.exp((t.values[lo + base + c] - max_z).to_f64())
+                            let e: f64 = std.f64.exp((t.values[lo + base + c] - max_z).to_f64())
+                            t.aux[c] = e.to_f32()
+                            sum_exp += e
                         }
+                        let inv_sum: f32 = (1.0 / sum_exp).to_f32()
                         let tgt: u64 = t.targets[tgt_off + r]
-                        let factor: f64 = inv_rows * w
+                        let factor: f32 = (inv_rows * w).to_f32()
                         for c in 0..cols {
-                            let p: f64 = std.f64.exp((t.values[lo + base + c] - max_z).to_f64()) / sum_exp
-                            let indicator: f64 = if c == tgt { 1.0 } else { 0.0 }
-                            t.grads[lo + base + c] += (factor * (p - indicator)).to_f32()
+                            let p: f32 = t.aux[c] * inv_sum
+                            let indicator: f32 = if c == tgt { 1.0 } else { 0.0 }
+                            t.grads[lo + base + c] += factor * (p - indicator)
                         }
                     }
                 }
             }
-            .DeltaAttn { q, k, v, beta_raw, decay_raw, thresh_raw, n_heads, surprise_gated } => {
-                let seq_len: u64 = t.nodes[q.id].shape.ax0_size
-                let dim: u64 = t.nodes[q.id].shape.ax1_size
-                let hd: u64 = dim / n_heads
-                let hd2: u64 = hd * hd
-                let qo: u64 = t.nodes[q.id].offset
-                let ko: u64 = t.nodes[k.id].offset
-                let vo: u64 = t.nodes[v.id].offset
-                let bo: u64 = t.nodes[beta_raw.id].offset
-                let do_: u64 = t.nodes[decay_raw.id].offset
-                let to_: u64 = t.nodes[thresh_raw.id].offset
-                let need_q: bool = t.nodes[q.id].requires_grad
-                let need_k: bool = t.nodes[k.id].requires_grad
-                let need_v: bool = t.nodes[v.id].requires_grad
-                let need_b: bool = t.nodes[beta_raw.id].requires_grad
-                let need_d: bool = t.nodes[decay_raw.id].requires_grad
-                let need_th: bool = t.nodes[thresh_raw.id].requires_grad
-
-                let sharp: f32 = 6.0
-                let eps_k: f32 = 1e-6
-                let eps_s: f32 = 1e-6
-                let inv_hd: f32 = 1.0 / hd.to_f32()
-
-                // Local per-head replay history (size (T+1)*hd^2 — tiny!)
-                let hist_s: Vec<f32> = Vec.with_capacity((seq_len + 1) * hd2)
-                for _ in 0..((seq_len + 1) * hd2) { hist_s.push(0.0) }
-                let hist_khat: Vec<f32> = Vec.with_capacity(seq_len * hd)
-                let hist_err: Vec<f32> = Vec.with_capacity(seq_len * hd)
-                for _ in 0..(seq_len * hd) {
-                    hist_khat.push(0.0)
-                    hist_err.push(0.0)
-                }
-                let hist_rk: Vec<f32> = Vec.with_capacity(seq_len)
-                let hist_st: Vec<f32> = Vec.with_capacity(seq_len)
-                let hist_gate: Vec<f32> = Vec.with_capacity(seq_len)
-                for _ in 0..seq_len {
-                    hist_rk.push(0.0)
-                    hist_st.push(0.0)
-                    hist_gate.push(0.0)
-                }
-                let ds: Vec<f32> = Vec.with_capacity(hd2)
-                let ds_prev: Vec<f32> = Vec.with_capacity(hd2)
-                for _ in 0..hd2 {
-                    ds.push(0.0)
-                    ds_prev.push(0.0)
-                }
-                let dk_hat: Vec<f32> = Vec.with_capacity(hd)
-                let de: Vec<f32> = Vec.with_capacity(hd)
-                for _ in 0..hd {
-                    dk_hat.push(0.0)
-                    de.push(0.0)
-                }
-
-                for h in 0..n_heads {
-                    let sb: f32 = sig_f32(t.values[bo + h])
-                    let sd: f32 = sig_f32(t.values[do_ + h])
-                    let sth: f32 = sig_f32(t.values[to_ + h])
-                    let beta_h: f32 = sb
-                    let lam_h: f32 = 0.25 * sd
-                    let tau_h: f32 = sth
-                    let h_off: u64 = h * hd
-
-                    // Forward replay for head `h`
-                    for idx in 0..hd2 { hist_s[idx] = 0.0 }
-                    for step in 0..seq_len {
-                        let row_off: u64 = step * dim + h_off
-                        let s_cur: u64 = step * hd2
-                        let s_nxt: u64 = (step + 1) * hd2
-                        let kh_off: u64 = step * hd
-
-                        let k_sq: f32 = 0.0
-                        for i in 0..hd {
-                            let kv: f32 = t.values[ko + row_off + i]
-                            k_sq += kv * kv
-                        }
-                        let r_k: f32 = 1.0 / std.f32.sqrt(k_sq + eps_k)
-                        hist_rk[step] = r_k
-                        for i in 0..hd {
-                            hist_khat[kh_off + i] = t.values[ko + row_off + i] * r_k
-                        }
-                        let e_sq: f32 = 0.0
-                        for j in 0..hd {
-                            let pred: f32 = 0.0
-                            for i in 0..hd {
-                                pred += hist_s[s_cur + i * hd + j] * hist_khat[kh_off + i]
-                            }
-                            let ej: f32 = t.values[vo + row_off + j] - pred
-                            hist_err[kh_off + j] = ej
-                            e_sq += ej * ej
-                        }
-                        let s_t: f32 = std.f32.sqrt(e_sq * inv_hd + eps_s)
-                        let gate: f32 = if surprise_gated { sig_f32(sharp * (s_t - tau_h)) } else { 1.0 }
-                        hist_st[step] = s_t
-                        hist_gate[step] = gate
-
-                        let eta: f32 = beta_h * gate
-                        let alpha: f32 = 1.0 - lam_h * gate
-                        for i in 0..hd {
-                            let ki_eta: f32 = eta * hist_khat[kh_off + i]
-                            for j in 0..hd {
-                                let idx_ij: u64 = i * hd + j
-                                hist_s[s_nxt + idx_ij] = alpha * hist_s[s_cur + idx_ij] + ki_eta * hist_err[kh_off + j]
-                            }
-                        }
-                    }
-
-                    // Exact reverse BPTT for head `h`
-                    for idx in 0..hd2 { ds[idx] = 0.0 }
-                    let d_beta_h: f32 = 0.0
-                    let d_lam_h: f32 = 0.0
-                    let d_tau_h: f32 = 0.0
-
-                    let step_rev: u64 = seq_len
-                    while step_rev > 0 {
-                        step_rev -= 1
-                        let row_off: u64 = step_rev * dim + h_off
-                        let s_cur: u64 = step_rev * hd2
-                        let s_nxt: u64 = (step_rev + 1) * hd2
-                        let kh_off: u64 = step_rev * hd
-                        let gate: f32 = hist_gate[step_rev]
-                        let eta: f32 = beta_h * gate
-                        let alpha: f32 = 1.0 - lam_h * gate
-
-                        // 1. From readout o_t = S_{t+1}^T @ q_t
-                        for i in 0..hd {
-                            let qi: f32 = t.values[qo + row_off + i]
-                            let dq_acc: f32 = 0.0
-                            for j in 0..hd {
-                                let do_j: f32 = t.scratch[row_off + j]
-                                let idx_ij: u64 = i * hd + j
-                                dq_acc += hist_s[s_nxt + idx_ij] * do_j
-                                ds[idx_ij] += qi * do_j
-                            }
-                            if need_q {
-                                t.grads[qo + row_off + i] += dq_acc
-                            }
-                        }
-
-                        // 2. From S_{t+1} = alpha * S_t + eta * k_hat @ e^T
-                        let d_alpha: f32 = 0.0
-                        let d_eta: f32 = 0.0
-                        for j in 0..hd { de[j] = 0.0 }
-                        for i in 0..hd {
-                            let khi: f32 = hist_khat[kh_off + i]
-                            let dkh_acc: f32 = 0.0
-                            for j in 0..hd {
-                                let idx_ij: u64 = i * hd + j
-                                let ds_ij: f32 = ds[idx_ij]
-                                let ej: f32 = hist_err[kh_off + j]
-                                d_alpha += ds_ij * hist_s[s_cur + idx_ij]
-                                d_eta += ds_ij * khi * ej
-                                dkh_acc += eta * ds_ij * ej
-                                de[j] += eta * ds_ij * khi
-                                ds_prev[idx_ij] = alpha * ds_ij
-                            }
-                            dk_hat[i] = dkh_acc
-                        }
-
-                        // 3. Through eta = beta_h * gate and alpha = 1 - lam_h * gate
-                        d_beta_h += d_eta * gate
-                        d_lam_h += -d_alpha * gate
-                        let d_gate: f32 = d_eta * beta_h - d_alpha * lam_h
-
-                        // 4. Through surprise gate (when surprise_gated == true)
-                        if surprise_gated {
-                            let d_sig: f32 = d_gate * sharp * gate * (1.0 - gate)
-                            d_tau_h += -d_sig
-                            let s_t: f32 = hist_st[step_rev]
-                            let scale_e: f32 = d_sig * inv_hd / s_t
-                            for j in 0..hd {
-                                de[j] += scale_e * hist_err[kh_off + j]
-                            }
-                        }
-
-                        // 5. Through e_t = v_t - S_t^T @ k_hat
-                        for j in 0..hd {
-                            if need_v {
-                                t.grads[vo + row_off + j] += de[j]
-                            }
-                        }
-                        for i in 0..hd {
-                            let khi: f32 = hist_khat[kh_off + i]
-                            let dkh_pred: f32 = 0.0
-                            for j in 0..hd {
-                                let dvhat_j: f32 = -de[j]
-                                let idx_ij: u64 = i * hd + j
-                                dkh_pred += hist_s[s_cur + idx_ij] * dvhat_j
-                                ds_prev[idx_ij] += khi * dvhat_j
-                            }
-                            dk_hat[i] += dkh_pred
-                        }
-
-                        // 6. Through unit-key normalization k_hat = k * r_k
-                        if need_k {
-                            let r_k: f32 = hist_rk[step_rev]
-                            let dot_kh: f32 = 0.0
-                            for i in 0..hd {
-                                dot_kh += hist_khat[kh_off + i] * dk_hat[i]
-                            }
-                            for i in 0..hd {
-                                t.grads[ko + row_off + i] += r_k * (dk_hat[i] - hist_khat[kh_off + i] * dot_kh)
-                            }
-                        }
-
-                        for idx in 0..hd2 { ds[idx] = ds_prev[idx] }
-                    }
-
-                    if need_b { t.grads[bo + h] += d_beta_h * sb * (1.0 - sb) }
-                    if need_d { t.grads[do_ + h] += d_lam_h * 0.25 * sd * (1.0 - sd) }
-                    if need_th && surprise_gated { t.grads[to_ + h] += d_tau_h * sth * (1.0 - sth) }
-                }
+            .DeltaAttn { q, k, v, beta_raw, decay_raw, thresh_raw, n_heads } => {
+                delta_attn_backward(mut t, q, k, v, beta_raw, decay_raw, thresh_raw, n_heads)
             }
-            .Gdn2Attn { q, k, v, alpha_raw, erase_raw, write_raw, thresh_raw, n_heads, surprise_gated } => {
-                let seq_len: u64 = t.nodes[q.id].shape.ax0_size
-                let dim: u64 = t.nodes[q.id].shape.ax1_size
-                let hd: u64 = dim / n_heads
-                let hd2: u64 = hd * hd
-                let qo: u64 = t.nodes[q.id].offset
-                let ko: u64 = t.nodes[k.id].offset
-                let vo: u64 = t.nodes[v.id].offset
-                let ao: u64 = t.nodes[alpha_raw.id].offset
-                let eo: u64 = t.nodes[erase_raw.id].offset
-                let wo: u64 = t.nodes[write_raw.id].offset
-                let to_: u64 = t.nodes[thresh_raw.id].offset
-                let need_q: bool = t.nodes[q.id].requires_grad
-                let need_k: bool = t.nodes[k.id].requires_grad
-                let need_v: bool = t.nodes[v.id].requires_grad
-                let need_a: bool = t.nodes[alpha_raw.id].requires_grad
-                let need_e: bool = t.nodes[erase_raw.id].requires_grad
-                let need_w: bool = t.nodes[write_raw.id].requires_grad
-                let need_th: bool = t.nodes[thresh_raw.id].requires_grad
-
-                let sharp: f32 = 6.0
-                let eps_k: f32 = 1e-6
-                let eps_s: f32 = 1e-6
-                let inv_hd: f32 = 1.0 / hd.to_f32()
-
-                let hist_s: Vec<f32> = Vec.with_capacity((seq_len + 1) * hd2)
-                for _ in 0..((seq_len + 1) * hd2) { hist_s.push(0.0) }
-                let hist_khat: Vec<f32> = Vec.with_capacity(seq_len * hd)
-                let hist_delta: Vec<f32> = Vec.with_capacity(seq_len * hd)
-                let hist_m: Vec<f32> = Vec.with_capacity(seq_len * hd)
-                let hist_al: Vec<f32> = Vec.with_capacity(seq_len * hd)
-                let hist_aeff: Vec<f32> = Vec.with_capacity(seq_len * hd)
-                let hist_b: Vec<f32> = Vec.with_capacity(seq_len * hd)
-                let hist_w: Vec<f32> = Vec.with_capacity(seq_len * hd)
-                for _ in 0..(seq_len * hd) {
-                    hist_khat.push(0.0)
-                    hist_delta.push(0.0)
-                    hist_m.push(0.0)
-                    hist_al.push(0.0)
-                    hist_aeff.push(0.0)
-                    hist_b.push(0.0)
-                    hist_w.push(0.0)
-                }
-                let hist_rk: Vec<f32> = Vec.with_capacity(seq_len)
-                let hist_st: Vec<f32> = Vec.with_capacity(seq_len)
-                let hist_gate: Vec<f32> = Vec.with_capacity(seq_len)
-                for _ in 0..seq_len {
-                    hist_rk.push(0.0)
-                    hist_st.push(0.0)
-                    hist_gate.push(0.0)
-                }
-                let ds: Vec<f32> = Vec.with_capacity(hd2)
-                let ds_tilde: Vec<f32> = Vec.with_capacity(hd2)
-                let ds_prev: Vec<f32> = Vec.with_capacity(hd2)
-                for _ in 0..hd2 {
-                    ds.push(0.0)
-                    ds_tilde.push(0.0)
-                    ds_prev.push(0.0)
-                }
-                let dk_hat: Vec<f32> = Vec.with_capacity(hd)
-                let dm: Vec<f32> = Vec.with_capacity(hd)
-                let da_eff: Vec<f32> = Vec.with_capacity(hd)
-                for _ in 0..hd {
-                    dk_hat.push(0.0)
-                    dm.push(0.0)
-                    da_eff.push(0.0)
-                }
-
-                for h in 0..n_heads {
-                    let sth: f32 = sig_f32(t.values[to_ + h])
-                    let tau_h: f32 = sth
-                    let h_off: u64 = h * hd
-
-                    // Forward replay for head h
-                    for idx in 0..hd2 { hist_s[idx] = 0.0 }
-                    for step in 0..seq_len {
-                        let row_off: u64 = step * dim + h_off
-                        let s_cur: u64 = step * hd2
-                        let s_nxt: u64 = (step + 1) * hd2
-                        let off_h: u64 = step * hd
-
-                        let k_sq: f32 = 0.0
-                        for i in 0..hd {
-                            let kv: f32 = t.values[ko + row_off + i]
-                            k_sq += kv * kv
-                        }
-                        let r_k: f32 = 1.0 / std.f32.sqrt(k_sq + eps_k)
-                        hist_rk[step] = r_k
-                        for i in 0..hd {
-                            hist_khat[off_h + i] = t.values[ko + row_off + i] * r_k
-                            hist_al[off_h + i] = sig_f32(t.values[ao + row_off + i])
-                            hist_b[off_h + i] = sig_f32(t.values[eo + row_off + i])
-                            hist_w[off_h + i] = sig_f32(t.values[wo + row_off + i])
-                        }
-                        let d_sq: f32 = 0.0
-                        for j in 0..hd {
-                            let pred: f32 = 0.0
-                            for i in 0..hd { pred += hist_s[s_cur + i * hd + j] * hist_khat[off_h + i] }
-                            let dj: f32 = t.values[vo + row_off + j] - pred
-                            hist_delta[off_h + j] = dj
-                            d_sq += dj * dj
-                        }
-                        let s_t: f32 = std.f32.sqrt(d_sq * inv_hd + eps_s)
-                        let gate: f32 = if surprise_gated { sig_f32(sharp * (s_t - tau_h)) } else { 1.0 }
-                        hist_st[step] = s_t
-                        hist_gate[step] = gate
-
-                        for i in 0..hd {
-                            hist_aeff[off_h + i] = 1.0 - (1.0 - hist_al[off_h + i]) * gate
-                        }
-                        for j in 0..hd {
-                            let u_j: f32 = 0.0
-                            for i in 0..hd {
-                                let s_tij: f32 = hist_aeff[off_h + i] * hist_s[s_cur + i * hd + j]
-                                u_j += (hist_b[off_h + i] * hist_khat[off_h + i]) * s_tij
-                            }
-                            hist_m[off_h + j] = hist_w[off_h + j] * t.values[vo + row_off + j] - u_j
-                        }
-                        for i in 0..hd {
-                            let ai: f32 = hist_aeff[off_h + i]
-                            let ki: f32 = hist_khat[off_h + i]
-                            for j in 0..hd {
-                                let idx_ij: u64 = i * hd + j
-                                hist_s[s_nxt + idx_ij] = ai * hist_s[s_cur + idx_ij] + ki * hist_m[off_h + j]
-                            }
-                        }
-                    }
-
-                    // Exact reverse BPTT for head h
-                    for idx in 0..hd2 { ds[idx] = 0.0 }
-                    let d_tau_h: f32 = 0.0
-                    let step_rev: u64 = seq_len
-                    while step_rev > 0 {
-                        step_rev -= 1
-                        let row_off: u64 = step_rev * dim + h_off
-                        let s_cur: u64 = step_rev * hd2
-                        let s_nxt: u64 = (step_rev + 1) * hd2
-                        let off_h: u64 = step_rev * hd
-                        let gate: f32 = hist_gate[step_rev]
-
-                        // 1. Readout o_t = S_{t+1}^T @ q_t
-                        for i in 0..hd {
-                            let qi: f32 = t.values[qo + row_off + i]
-                            let dq_acc: f32 = 0.0
-                            for j in 0..hd {
-                                let do_j: f32 = t.scratch[row_off + j]
-                                let idx_ij: u64 = i * hd + j
-                                dq_acc += hist_s[s_nxt + idx_ij] * do_j
-                                ds[idx_ij] += qi * do_j
-                            }
-                            if need_q { t.grads[qo + row_off + i] += dq_acc }
-                        }
-
-                        // 2. State update S_{t+1} = S_tilde + k_hat @ m^T
-                        for j in 0..hd { dm[j] = 0.0 }
-                        for i in 0..hd {
-                            let ki: f32 = hist_khat[off_h + i]
-                            let dkh_acc: f32 = 0.0
-                            for j in 0..hd {
-                                let idx_ij: u64 = i * hd + j
-                                let ds_ij: f32 = ds[idx_ij]
-                                ds_tilde[idx_ij] = ds_ij
-                                dkh_acc += ds_ij * hist_m[off_h + j]
-                                dm[j] += ds_ij * ki
-                            }
-                            dk_hat[i] = dkh_acc
-                        }
-
-                        // 3. m_j = w_j * v_j - u_j
-                        for j in 0..hd {
-                            let wj: f32 = hist_w[off_h + j]
-                            let vj: f32 = t.values[vo + row_off + j]
-                            if need_w {
-                                let dw_j: f32 = dm[j] * vj
-                                t.grads[wo + row_off + j] += dw_j * wj * (1.0 - wj)
-                            }
-                            if need_v {
-                                t.grads[vo + row_off + j] += dm[j] * wj
-                            }
-                        }
-
-                        // 4. u_j = sum_i (b_i * k_hat_i) * S_tilde_{i,j}, where du_j = -dm_j
-                        for i in 0..hd {
-                            let bi: f32 = hist_b[off_h + i]
-                            let ki: f32 = hist_khat[off_h + i]
-                            let ei: f32 = bi * ki
-                            let ai: f32 = hist_aeff[off_h + i]
-                            let de_i: f32 = 0.0
-                            for j in 0..hd {
-                                let idx_ij: u64 = i * hd + j
-                                let du_j: f32 = -dm[j]
-                                let s_tij: f32 = ai * hist_s[s_cur + idx_ij]
-                                de_i += s_tij * du_j
-                                ds_tilde[idx_ij] += ei * du_j
-                            }
-                            if need_e {
-                                let db_i: f32 = de_i * ki
-                                t.grads[eo + row_off + i] += db_i * bi * (1.0 - bi)
-                            }
-                            dk_hat[i] += de_i * bi
-                        }
-
-                        // 5. S_tilde_{i,j} = a_eff[i] * S_{t, i, j}
-                        for i in 0..hd {
-                            let ai: f32 = hist_aeff[off_h + i]
-                            let da_acc: f32 = 0.0
-                            for j in 0..hd {
-                                let idx_ij: u64 = i * hd + j
-                                let dst_ij: f32 = ds_tilde[idx_ij]
-                                da_acc += dst_ij * hist_s[s_cur + idx_ij]
-                                ds_prev[idx_ij] = ai * dst_ij
-                            }
-                            da_eff[i] = da_acc
-                        }
-
-                        // 6. a_eff[i] = 1 - (1 - al[i]) * gate
-                        let d_gate: f32 = 0.0
-                        for i in 0..hd {
-                            let al_i: f32 = hist_al[off_h + i]
-                            if need_a {
-                                let d_al: f32 = da_eff[i] * gate
-                                t.grads[ao + row_off + i] += d_al * al_i * (1.0 - al_i)
-                            }
-                            d_gate += -da_eff[i] * (1.0 - al_i)
-                        }
-
-                        // 7. Surprise gate backward (when surprise_gated == true)
-                        if surprise_gated {
-                            let d_sig: f32 = d_gate * sharp * gate * (1.0 - gate)
-                            d_tau_h += -d_sig
-                            let s_t: f32 = hist_st[step_rev]
-                            let scale_d: f32 = d_sig * inv_hd / s_t
-                            for j in 0..hd {
-                                let d_dj: f32 = scale_d * hist_delta[off_h + j]
-                                if need_v { t.grads[vo + row_off + j] += d_dj }
-                                let dp_j: f32 = -d_dj
-                                for i in 0..hd {
-                                    let idx_ij: u64 = i * hd + j
-                                    dk_hat[i] += hist_s[s_cur + idx_ij] * dp_j
-                                    ds_prev[idx_ij] += hist_khat[off_h + i] * dp_j
-                                }
-                            }
-                        }
-
-                        // 8. L2 key norm backward
-                        if need_k {
-                            let r_k: f32 = hist_rk[step_rev]
-                            let dot_kh: f32 = 0.0
-                            for i in 0..hd { dot_kh += hist_khat[off_h + i] * dk_hat[i] }
-                            for i in 0..hd {
-                                t.grads[ko + row_off + i] += r_k * (dk_hat[i] - hist_khat[off_h + i] * dot_kh)
-                            }
-                        }
-
-                        for idx in 0..hd2 { ds[idx] = ds_prev[idx] }
-                    }
-                    if need_th && surprise_gated {
-                        t.grads[to_ + h] += d_tau_h * sth * (1.0 - sth)
-                    }
-                }
+            .Gdn2Attn { q, k, v, alpha_raw, erase_raw, write_raw, thresh_raw, n_heads } => {
+                gdn2_attn_backward(mut t, q, k, v, alpha_raw, erase_raw, write_raw, thresh_raw, n_heads)
             }
             .JepaNextLoss { pred, hidden, var_weight } => {
-                let seq_len: u64 = t.nodes[pred.id].shape.ax0_size
-                let dim: u64 = t.nodes[pred.id].shape.ax1_size
-                let po: u64 = t.nodes[pred.id].offset
-                let ho: u64 = t.nodes[hidden.id].offset
-                let g0: f64 = t.scratch[0].to_f64()
-                let pairs: u64 = seq_len - 1
-
-                // MSE gradient into pred[0..T-1] ONLY (hidden[1..T] is stop-grad target!)
-                if t.nodes[pred.id].requires_grad {
-                    let s_mse: f64 = 2.0 * g0 / (pairs * dim).to_f64()
-                    for step in 0..pairs {
-                        let p_row: u64 = po + step * dim
-                        let h_row: u64 = ho + (step + 1) * dim
-                        for j in 0..dim {
-                            let diff: f64 = (t.values[p_row + j] - t.values[h_row + j]).to_f64()
-                            t.grads[p_row + j] += (s_mse * diff).to_f32()
-                        }
-                    }
-                }
-
-                // Isotropic variance floor gradient into `hidden` (anti-collapse regularizer)
-                if var_weight > 0.0 && t.nodes[hidden.id].requires_grad {
-                    let inv_t: f64 = 1.0 / seq_len.to_f64()
-                    let vw: f64 = g0 * var_weight.to_f64() / dim.to_f64()
-                    for j in 0..dim {
-                        let mean: f64 = 0.0
-                        for step in 0..seq_len { mean += t.values[ho + step * dim + j].to_f64() }
-                        mean *= inv_t
-                        let v_acc: f64 = 0.0
-                        for step in 0..seq_len {
-                            let d: f64 = t.values[ho + step * dim + j].to_f64() - mean
-                            v_acc += d * d
-                        }
-                        let std_j: f64 = std.f64.sqrt(v_acc * inv_t + 1e-4)
-                        if std_j < 1.0 {
-                            let d_std: f64 = -2.0 * (1.0 - std_j) * vw
-                            let factor: f64 = d_std * inv_t / std_j
-                            for step in 0..seq_len {
-                                let d: f64 = t.values[ho + step * dim + j].to_f64() - mean
-                                t.grads[ho + step * dim + j] += (factor * d).to_f32()
-                            }
-                        }
-                    }
-                }
+                jepa_next_loss_backward(mut t, pred, hidden, var_weight)
             }
         }
     }

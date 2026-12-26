@@ -107,14 +107,15 @@ priv fn apply_rope_single_pos(mut buf: [f32], n_heads: u64, head_dim: u64, pos: 
     let pos_f: f64 = pos.to_f64()
     let base_f64: f64 = base_theta.to_f64()
     let hd_f64: f64 = head_dim.to_f64()
-    for h in 0..n_heads {
-        let h_off: u64 = h * head_dim
-        for p in 0..half {
-            let freq: f64 = 1.0 / std.f64.pow(base_f64, (2 * p).to_f64() / hd_f64)
-            let angle: f64 = pos_f * freq
-            let c: f32 = std.f64.cos(angle).to_f32()
-            let s: f32 = std.f64.sin(angle).to_f32()
-            let i0: u64 = h_off + 2 * p
+    // Compute trig once per frequency pair and share across all `n_heads`!
+    for p in 0..half {
+        let freq: f64 = 1.0 / std.f64.pow(base_f64, (2 * p).to_f64() / hd_f64)
+        let angle: f64 = pos_f * freq
+        let c: f32 = std.f64.cos(angle).to_f32()
+        let s: f32 = std.f64.sin(angle).to_f32()
+        let p2: u64 = 2 * p
+        for h in 0..n_heads {
+            let i0: u64 = h * head_dim + p2
             let i1: u64 = i0 + 1
             let x0: f32 = buf[i0]
             let x1: f32 = buf[i1]

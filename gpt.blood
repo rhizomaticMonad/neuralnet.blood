@@ -219,24 +219,22 @@ pub fn TransformerBlock.forward(
             tape.causal_gqa(q, k, v, blk.n_heads, blk.n_kv_heads)?
         }
         .FixedDelta { beta, decay } => {
-            let dummy = tape.input("unused_thresh", Tensor.zeros(Shape.d1("head", blk.n_heads)))
-            tape.delta_attn(q_normed, k_normed, v, vars[beta.id], vars[decay.id], dummy, blk.n_heads, false)?
+            tape.delta_attn(q_normed, k_normed, v, vars[beta.id], vars[decay.id], .None, blk.n_heads)?
         }
         .SurpriseDelta { beta, decay, thresh } => {
-            tape.delta_attn(q_normed, k_normed, v, vars[beta.id], vars[decay.id], vars[thresh.id], blk.n_heads, true)?
+            tape.delta_attn(q_normed, k_normed, v, vars[beta.id], vars[decay.id], .Some(vars[thresh.id]), blk.n_heads)?
         }
         .GatedDeltaNet2 { w_alpha, w_erase, w_write } => {
             let alpha_r = w_alpha.forward(mut tape, vars, h)?
             let erase_r = w_erase.forward(mut tape, vars, h)?
             let write_r = w_write.forward(mut tape, vars, h)?
-            let dummy = tape.input("unused_thresh", Tensor.zeros(Shape.d1("head", blk.n_heads)))
-            tape.gdn2_attn(q_normed, k_normed, v, alpha_r, erase_r, write_r, dummy, blk.n_heads, false)?
+            tape.gdn2_attn(q_normed, k_normed, v, alpha_r, erase_r, write_r, .None, blk.n_heads)?
         }
         .SurpriseGdn2 { w_alpha, w_erase, w_write, thresh } => {
             let alpha_r = w_alpha.forward(mut tape, vars, h)?
             let erase_r = w_erase.forward(mut tape, vars, h)?
             let write_r = w_write.forward(mut tape, vars, h)?
-            tape.gdn2_attn(q_normed, k_normed, v, alpha_r, erase_r, write_r, vars[thresh.id], blk.n_heads, true)?
+            tape.gdn2_attn(q_normed, k_normed, v, alpha_r, erase_r, write_r, .Some(vars[thresh.id]), blk.n_heads)?
         }
     }
     let proj: Var = blk.wo.forward(mut tape, vars, attn_out)?
@@ -321,9 +319,7 @@ pub fn MiniGpt.forward_hidden(
     let loops: u64 = if loop_override > 0 { loop_override } else { model.cfg.n_loops }
     let x0: Var = tape.embedding(vars[model.tok_emb.id], tokens)?
     if model.engram is .Some(mem) {
-        let slots: Vec<u64> = []
-        engram_hash_bigrams(tokens, mem.n_slots, mut slots)
-        let mem_vec: Var = mem.lookup(mut tape, vars, slots)?
+        let mem_vec: Var = tape.engram_lookup(vars[mem.table.id], tokens, mem.n_slots, mem.gate_scale)?
         x0 = tape.add(x0, mem_vec)?
     }
     let h: Var = x0
@@ -419,15 +415,49 @@ pub fn sample_next_token_pub(logits: [f32], temperature: f32, top_k: u64) -> u64
     for i in 1..vocab {
         if logits[i] > max_z { max_z = logits[i] }
     }
+    let inv_temp: f64 = 1.0 / temperature.to_f64()
+    // Fast zero-alloc stack path for vocabs <= 256 (eliminates ~960 heap allocs/run!).
+    if vocab <= 256 {
+        let probs: [f64; 256] = [0.0; 256]
+        let sum_p: f64 = 0.0
+        for i in 0..vocab {
+            let p: f64 = std.f64.exp(((logits[i] - max_z).to_f64()) * inv_temp)
+            probs[i] = p
+            sum_p += p
+        }
+        if k < vocab {
+            let kept: [bool; 256] = [false; 256]
+            for _ in 0..k {
+                let best_i: u64 = 0
+                let best_p: f64 = -1.0
+                for i in 0..vocab {
+                    if !kept[i] && probs[i] > best_p {
+                        best_p = probs[i]
+                        best_i = i
+                    }
+                }
+                kept[best_i] = true
+            }
+            sum_p = 0.0
+            for i in 0..vocab {
+                if kept[i] { sum_p += probs[i] } else { probs[i] = 0.0 }
+            }
+        }
+        let r: f64 = Rng.unit() * sum_p
+        let cdf: f64 = 0.0
+        for i in 0..vocab {
+            cdf += probs[i]
+            if cdf >= r { return i }
+        }
+        return vocab - 1
+    }
     let probs: Vec<f64> = Vec.with_capacity(vocab)
     let sum_p: f64 = 0.0
-    let inv_temp: f64 = 1.0 / temperature.to_f64()
     for i in 0..vocab {
         let p: f64 = std.f64.exp(((logits[i] - max_z).to_f64()) * inv_temp)
         probs.push(p)
         sum_p += p
     }
-    // Keep only top-k entries when k < vocab.
     if k < vocab {
         let kept: Vec<bool> = Vec.with_capacity(vocab)
         for _ in 0..vocab { kept.push(false) }

@@ -822,7 +822,8 @@ test "finite-difference gradcheck passes for differentiable SurpriseDeltaNet and
             let vd: Var = tape.param_from(decay_p.shape, decay_p.data)
             let vt: Var = tape.param_from(thresh_p.shape, thresh_p.data)
             let vy: Var = tape.input_from(target.shape, target.data)
-            let out_v: Var = tape.delta_attn(vq, vk, vv, vb, vd, vt, 2, surprise_gated)?
+            let vt_opt: Option<Var> = if surprise_gated { .Some(vt) } else { .None }
+            let out_v: Var = tape.delta_attn(vq, vk, vv, vb, vd, vt_opt, 2)?
             let loss_v: Var = tape.mse_loss(out_v, vy)?
             tape.backward(loss_v)?
 
@@ -836,30 +837,36 @@ test "finite-difference gradcheck passes for differentiable SurpriseDeltaNet and
                 let oq: f32 = q.data[idx]
                 q.data[idx] = oq + eps
                 let tp: Tape = Tape.new()
-                let lp: f32 = tp.scalar_val(tp.mse_loss(tp.delta_attn(tp.param_from(q.shape, q.data), tp.param_from(k.shape, k.data), tp.param_from(v.shape, v.data), tp.param_from(beta_p.shape, beta_p.data), tp.param_from(decay_p.shape, decay_p.data), tp.param_from(thresh_p.shape, thresh_p.data), 2, surprise_gated)?, tp.input_from(target.shape, target.data))?)?
+                let tpt_opt: Option<Var> = if surprise_gated { .Some(tp.param_from(thresh_p.shape, thresh_p.data)) } else { .None }
+                let lp: f32 = tp.scalar_val(tp.mse_loss(tp.delta_attn(tp.param_from(q.shape, q.data), tp.param_from(k.shape, k.data), tp.param_from(v.shape, v.data), tp.param_from(beta_p.shape, beta_p.data), tp.param_from(decay_p.shape, decay_p.data), tpt_opt, 2)?, tp.input_from(target.shape, target.data))?)?
                 q.data[idx] = oq - eps
                 let tm: Tape = Tape.new()
-                let lm: f32 = tm.scalar_val(tm.mse_loss(tm.delta_attn(tm.param_from(q.shape, q.data), tm.param_from(k.shape, k.data), tm.param_from(v.shape, v.data), tm.param_from(beta_p.shape, beta_p.data), tm.param_from(decay_p.shape, decay_p.data), tm.param_from(thresh_p.shape, thresh_p.data), 2, surprise_gated)?, tm.input_from(target.shape, target.data))?)?
+                let tmt_opt: Option<Var> = if surprise_gated { .Some(tm.param_from(thresh_p.shape, thresh_p.data)) } else { .None }
+                let lm: f32 = tm.scalar_val(tm.mse_loss(tm.delta_attn(tm.param_from(q.shape, q.data), tm.param_from(k.shape, k.data), tm.param_from(v.shape, v.data), tm.param_from(beta_p.shape, beta_p.data), tm.param_from(decay_p.shape, decay_p.data), tmt_opt, 2)?, tm.input_from(target.shape, target.data))?)?
                 q.data[idx] = oq
                 assert_close(gq[idx], (lp - lm) / (2.0 * eps), 8e-3)
 
                 let ok: f32 = k.data[idx]
                 k.data[idx] = ok + eps
                 let tp2: Tape = Tape.new()
-                let lp2: f32 = tp2.scalar_val(tp2.mse_loss(tp2.delta_attn(tp2.param_from(q.shape, q.data), tp2.param_from(k.shape, k.data), tp2.param_from(v.shape, v.data), tp2.param_from(beta_p.shape, beta_p.data), tp2.param_from(decay_p.shape, decay_p.data), tp2.param_from(thresh_p.shape, thresh_p.data), 2, surprise_gated)?, tp2.input_from(target.shape, target.data))?)?
+                let tpt2: Option<Var> = if surprise_gated { .Some(tp2.param_from(thresh_p.shape, thresh_p.data)) } else { .None }
+                let lp2: f32 = tp2.scalar_val(tp2.mse_loss(tp2.delta_attn(tp2.param_from(q.shape, q.data), tp2.param_from(k.shape, k.data), tp2.param_from(v.shape, v.data), tp2.param_from(beta_p.shape, beta_p.data), tp2.param_from(decay_p.shape, decay_p.data), tpt2, 2)?, tp2.input_from(target.shape, target.data))?)?
                 k.data[idx] = ok - eps
                 let tm2: Tape = Tape.new()
-                let lm2: f32 = tm2.scalar_val(tm2.mse_loss(tm2.delta_attn(tm2.param_from(q.shape, q.data), tm2.param_from(k.shape, k.data), tm2.param_from(v.shape, v.data), tm2.param_from(beta_p.shape, beta_p.data), tm2.param_from(decay_p.shape, decay_p.data), tm2.param_from(thresh_p.shape, thresh_p.data), 2, surprise_gated)?, tm2.input_from(target.shape, target.data))?)?
+                let tmt2: Option<Var> = if surprise_gated { .Some(tm2.param_from(thresh_p.shape, thresh_p.data)) } else { .None }
+                let lm2: f32 = tm2.scalar_val(tm2.mse_loss(tm2.delta_attn(tm2.param_from(q.shape, q.data), tm2.param_from(k.shape, k.data), tm2.param_from(v.shape, v.data), tm2.param_from(beta_p.shape, beta_p.data), tm2.param_from(decay_p.shape, decay_p.data), tmt2, 2)?, tm2.input_from(target.shape, target.data))?)?
                 k.data[idx] = ok
                 assert_close(gk[idx], (lp2 - lm2) / (2.0 * eps), 8e-3)
 
                 let ov: f32 = v.data[idx]
                 v.data[idx] = ov + eps
                 let tp3: Tape = Tape.new()
-                let lp3: f32 = tp3.scalar_val(tp3.mse_loss(tp3.delta_attn(tp3.param_from(q.shape, q.data), tp3.param_from(k.shape, k.data), tp3.param_from(v.shape, v.data), tp3.param_from(beta_p.shape, beta_p.data), tp3.param_from(decay_p.shape, decay_p.data), tp3.param_from(thresh_p.shape, thresh_p.data), 2, surprise_gated)?, tp3.input_from(target.shape, target.data))?)?
+                let tpt3: Option<Var> = if surprise_gated { .Some(tp3.param_from(thresh_p.shape, thresh_p.data)) } else { .None }
+                let lp3: f32 = tp3.scalar_val(tp3.mse_loss(tp3.delta_attn(tp3.param_from(q.shape, q.data), tp3.param_from(k.shape, k.data), tp3.param_from(v.shape, v.data), tp3.param_from(beta_p.shape, beta_p.data), tp3.param_from(decay_p.shape, decay_p.data), tpt3, 2)?, tp3.input_from(target.shape, target.data))?)?
                 v.data[idx] = ov - eps
                 let tm3: Tape = Tape.new()
-                let lm3: f32 = tm3.scalar_val(tm3.mse_loss(tm3.delta_attn(tm3.param_from(q.shape, q.data), tm3.param_from(k.shape, k.data), tm3.param_from(v.shape, v.data), tm3.param_from(beta_p.shape, beta_p.data), tm3.param_from(decay_p.shape, decay_p.data), tm3.param_from(thresh_p.shape, thresh_p.data), 2, surprise_gated)?, tm3.input_from(target.shape, target.data))?)?
+                let tmt3: Option<Var> = if surprise_gated { .Some(tm3.param_from(thresh_p.shape, thresh_p.data)) } else { .None }
+                let lm3: f32 = tm3.scalar_val(tm3.mse_loss(tm3.delta_attn(tm3.param_from(q.shape, q.data), tm3.param_from(k.shape, k.data), tm3.param_from(v.shape, v.data), tm3.param_from(beta_p.shape, beta_p.data), tm3.param_from(decay_p.shape, decay_p.data), tmt3, 2)?, tm3.input_from(target.shape, target.data))?)?
                 v.data[idx] = ov
                 assert_close(gv[idx], (lp3 - lm3) / (2.0 * eps), 8e-3)
                 idx += 5
@@ -873,32 +880,38 @@ test "finite-difference gradcheck passes for differentiable SurpriseDeltaNet and
                 let ob: f32 = beta_p.data[h]
                 beta_p.data[h] = ob + eps
                 let tp4: Tape = Tape.new()
-                let lp4: f32 = tp4.scalar_val(tp4.mse_loss(tp4.delta_attn(tp4.param_from(q.shape, q.data), tp4.param_from(k.shape, k.data), tp4.param_from(v.shape, v.data), tp4.param_from(beta_p.shape, beta_p.data), tp4.param_from(decay_p.shape, decay_p.data), tp4.param_from(thresh_p.shape, thresh_p.data), 2, surprise_gated)?, tp4.input_from(target.shape, target.data))?)?
+                let tpt4: Option<Var> = if surprise_gated { .Some(tp4.param_from(thresh_p.shape, thresh_p.data)) } else { .None }
+                let lp4: f32 = tp4.scalar_val(tp4.mse_loss(tp4.delta_attn(tp4.param_from(q.shape, q.data), tp4.param_from(k.shape, k.data), tp4.param_from(v.shape, v.data), tp4.param_from(beta_p.shape, beta_p.data), tp4.param_from(decay_p.shape, decay_p.data), tpt4, 2)?, tp4.input_from(target.shape, target.data))?)?
                 beta_p.data[h] = ob - eps
                 let tm4: Tape = Tape.new()
-                let lm4: f32 = tm4.scalar_val(tm4.mse_loss(tm4.delta_attn(tm4.param_from(q.shape, q.data), tm4.param_from(k.shape, k.data), tm4.param_from(v.shape, v.data), tm4.param_from(beta_p.shape, beta_p.data), tm4.param_from(decay_p.shape, decay_p.data), tm4.param_from(thresh_p.shape, thresh_p.data), 2, surprise_gated)?, tm4.input_from(target.shape, target.data))?)?
+                let tmt4: Option<Var> = if surprise_gated { .Some(tm4.param_from(thresh_p.shape, thresh_p.data)) } else { .None }
+                let lm4: f32 = tm4.scalar_val(tm4.mse_loss(tm4.delta_attn(tm4.param_from(q.shape, q.data), tm4.param_from(k.shape, k.data), tm4.param_from(v.shape, v.data), tm4.param_from(beta_p.shape, beta_p.data), tm4.param_from(decay_p.shape, decay_p.data), tmt4, 2)?, tm4.input_from(target.shape, target.data))?)?
                 beta_p.data[h] = ob
                 assert_close(gb[h], (lp4 - lm4) / (2.0 * eps), 8e-3)
 
                 let od: f32 = decay_p.data[h]
                 decay_p.data[h] = od + eps
                 let tp5: Tape = Tape.new()
-                let lp5: f32 = tp5.scalar_val(tp5.mse_loss(tp5.delta_attn(tp5.param_from(q.shape, q.data), tp5.param_from(k.shape, k.data), tp5.param_from(v.shape, v.data), tp5.param_from(beta_p.shape, beta_p.data), tp5.param_from(decay_p.shape, decay_p.data), tp5.param_from(thresh_p.shape, thresh_p.data), 2, surprise_gated)?, tp5.input_from(target.shape, target.data))?)?
+                let tpt5: Option<Var> = if surprise_gated { .Some(tp5.param_from(thresh_p.shape, thresh_p.data)) } else { .None }
+                let lp5: f32 = tp5.scalar_val(tp5.mse_loss(tp5.delta_attn(tp5.param_from(q.shape, q.data), tp5.param_from(k.shape, k.data), tp5.param_from(v.shape, v.data), tp5.param_from(beta_p.shape, beta_p.data), tp5.param_from(decay_p.shape, decay_p.data), tpt5, 2)?, tp5.input_from(target.shape, target.data))?)?
                 decay_p.data[h] = od - eps
                 let tm5: Tape = Tape.new()
-                let lm5: f32 = tm5.scalar_val(tm5.mse_loss(tm5.delta_attn(tm5.param_from(q.shape, q.data), tm5.param_from(k.shape, k.data), tm5.param_from(v.shape, v.data), tm5.param_from(beta_p.shape, beta_p.data), tm5.param_from(decay_p.shape, decay_p.data), tm5.param_from(thresh_p.shape, thresh_p.data), 2, surprise_gated)?, tm5.input_from(target.shape, target.data))?)?
+                let tmt5: Option<Var> = if surprise_gated { .Some(tm5.param_from(thresh_p.shape, thresh_p.data)) } else { .None }
+                let lm5: f32 = tm5.scalar_val(tm5.mse_loss(tm5.delta_attn(tm5.param_from(q.shape, q.data), tm5.param_from(k.shape, k.data), tm5.param_from(v.shape, v.data), tm5.param_from(beta_p.shape, beta_p.data), tm5.param_from(decay_p.shape, decay_p.data), tmt5, 2)?, tm5.input_from(target.shape, target.data))?)?
                 decay_p.data[h] = od
                 assert_close(gd[h], (lp5 - lm5) / (2.0 * eps), 8e-3)
 
-                let ot: f32 = thresh_p.data[h]
-                thresh_p.data[h] = ot + eps
-                let tp6: Tape = Tape.new()
-                let lp6: f32 = tp6.scalar_val(tp6.mse_loss(tp6.delta_attn(tp6.param_from(q.shape, q.data), tp6.param_from(k.shape, k.data), tp6.param_from(v.shape, v.data), tp6.param_from(beta_p.shape, beta_p.data), tp6.param_from(decay_p.shape, decay_p.data), tp6.param_from(thresh_p.shape, thresh_p.data), 2, surprise_gated)?, tp6.input_from(target.shape, target.data))?)?
-                thresh_p.data[h] = ot - eps
-                let tm6: Tape = Tape.new()
-                let lm6: f32 = tm6.scalar_val(tm6.mse_loss(tm6.delta_attn(tm6.param_from(q.shape, q.data), tm6.param_from(k.shape, k.data), tm6.param_from(v.shape, v.data), tm6.param_from(beta_p.shape, beta_p.data), tm6.param_from(decay_p.shape, decay_p.data), tm6.param_from(thresh_p.shape, thresh_p.data), 2, surprise_gated)?, tm6.input_from(target.shape, target.data))?)?
-                thresh_p.data[h] = ot
-                assert_close(gt[h], (lp6 - lm6) / (2.0 * eps), 8e-3)
+                if surprise_gated {
+                    let ot: f32 = thresh_p.data[h]
+                    thresh_p.data[h] = ot + eps
+                    let tp6: Tape = Tape.new()
+                    let lp6: f32 = tp6.scalar_val(tp6.mse_loss(tp6.delta_attn(tp6.param_from(q.shape, q.data), tp6.param_from(k.shape, k.data), tp6.param_from(v.shape, v.data), tp6.param_from(beta_p.shape, beta_p.data), tp6.param_from(decay_p.shape, decay_p.data), .Some(tp6.param_from(thresh_p.shape, thresh_p.data)), 2)?, tp6.input_from(target.shape, target.data))?)?
+                    thresh_p.data[h] = ot - eps
+                    let tm6: Tape = Tape.new()
+                    let lm6: f32 = tm6.scalar_val(tm6.mse_loss(tm6.delta_attn(tm6.param_from(q.shape, q.data), tm6.param_from(k.shape, k.data), tm6.param_from(v.shape, v.data), tm6.param_from(beta_p.shape, beta_p.data), tm6.param_from(decay_p.shape, decay_p.data), .Some(tm6.param_from(thresh_p.shape, thresh_p.data)), 2)?, tm6.input_from(target.shape, target.data))?)?
+                    thresh_p.data[h] = ot
+                    assert_close(gt[h], (lp6 - lm6) / (2.0 * eps), 8e-3)
+                }
             }
         }
     }
@@ -955,7 +968,8 @@ test "finite-difference gradcheck passes for May 2026 GatedDeltaNet-2 and Surpri
             let ve: Var = tape.param_from(er.shape, er.data)
             let vw: Var = tape.param_from(wr.shape, wr.data)
             let vt: Var = tape.param_from(th.shape, th.data)
-            let out_v: Var = tape.gdn2_attn(vq, vk, vv, va, ve, vw, vt, 2, surprise_gated)?
+            let vt_opt: Option<Var> = if surprise_gated { .Some(vt) } else { .None }
+            let out_v: Var = tape.gdn2_attn(vq, vk, vv, va, ve, vw, vt_opt, 2)?
             let loss_v: Var = tape.mse_loss(out_v, tape.input_from(target.shape, target.data))?
             tape.backward(loss_v)?
 
@@ -974,10 +988,12 @@ test "finite-difference gradcheck passes for May 2026 GatedDeltaNet-2 and Surpri
                 let oq: f32 = q.data[idx]
                 q.data[idx] = oq + eps
                 let tp: Tape = Tape.new()
-                let lp: f32 = tp.scalar_val(tp.mse_loss(tp.gdn2_attn(tp.param_from(q.shape, q.data), tp.param_from(k.shape, k.data), tp.param_from(v.shape, v.data), tp.param_from(al.shape, al.data), tp.param_from(er.shape, er.data), tp.param_from(wr.shape, wr.data), tp.param_from(th.shape, th.data), 2, surprise_gated)?, tp.input_from(target.shape, target.data))?)?
+                let tpt_q: Option<Var> = if surprise_gated { .Some(tp.param_from(th.shape, th.data)) } else { .None }
+                let lp: f32 = tp.scalar_val(tp.mse_loss(tp.gdn2_attn(tp.param_from(q.shape, q.data), tp.param_from(k.shape, k.data), tp.param_from(v.shape, v.data), tp.param_from(al.shape, al.data), tp.param_from(er.shape, er.data), tp.param_from(wr.shape, wr.data), tpt_q, 2)?, tp.input_from(target.shape, target.data))?)?
                 q.data[idx] = oq - eps
                 let tm: Tape = Tape.new()
-                let lm: f32 = tm.scalar_val(tm.mse_loss(tm.gdn2_attn(tm.param_from(q.shape, q.data), tm.param_from(k.shape, k.data), tm.param_from(v.shape, v.data), tm.param_from(al.shape, al.data), tm.param_from(er.shape, er.data), tm.param_from(wr.shape, wr.data), tm.param_from(th.shape, th.data), 2, surprise_gated)?, tm.input_from(target.shape, target.data))?)?
+                let tmt_q: Option<Var> = if surprise_gated { .Some(tm.param_from(th.shape, th.data)) } else { .None }
+                let lm: f32 = tm.scalar_val(tm.mse_loss(tm.gdn2_attn(tm.param_from(q.shape, q.data), tm.param_from(k.shape, k.data), tm.param_from(v.shape, v.data), tm.param_from(al.shape, al.data), tm.param_from(er.shape, er.data), tm.param_from(wr.shape, wr.data), tmt_q, 2)?, tm.input_from(target.shape, target.data))?)?
                 q.data[idx] = oq
                 assert_close(gq[idx], (lp - lm) / (2.0 * eps), 8e-3)
 
@@ -985,10 +1001,12 @@ test "finite-difference gradcheck passes for May 2026 GatedDeltaNet-2 and Surpri
                 let ok: f32 = k.data[idx]
                 k.data[idx] = ok + eps
                 let tp2: Tape = Tape.new()
-                let lp2: f32 = tp2.scalar_val(tp2.mse_loss(tp2.gdn2_attn(tp2.param_from(q.shape, q.data), tp2.param_from(k.shape, k.data), tp2.param_from(v.shape, v.data), tp2.param_from(al.shape, al.data), tp2.param_from(er.shape, er.data), tp2.param_from(wr.shape, wr.data), tp2.param_from(th.shape, th.data), 2, surprise_gated)?, tp2.input_from(target.shape, target.data))?)?
+                let tpt_k: Option<Var> = if surprise_gated { .Some(tp2.param_from(th.shape, th.data)) } else { .None }
+                let lp2: f32 = tp2.scalar_val(tp2.mse_loss(tp2.gdn2_attn(tp2.param_from(q.shape, q.data), tp2.param_from(k.shape, k.data), tp2.param_from(v.shape, v.data), tp2.param_from(al.shape, al.data), tp2.param_from(er.shape, er.data), tp2.param_from(wr.shape, wr.data), tpt_k, 2)?, tp2.input_from(target.shape, target.data))?)?
                 k.data[idx] = ok - eps
                 let tm2: Tape = Tape.new()
-                let lm2: f32 = tm2.scalar_val(tm2.mse_loss(tm2.gdn2_attn(tm2.param_from(q.shape, q.data), tm2.param_from(k.shape, k.data), tm2.param_from(v.shape, v.data), tm2.param_from(al.shape, al.data), tm2.param_from(er.shape, er.data), tm2.param_from(wr.shape, wr.data), tm2.param_from(th.shape, th.data), 2, surprise_gated)?, tm2.input_from(target.shape, target.data))?)?
+                let tmt_k: Option<Var> = if surprise_gated { .Some(tm2.param_from(th.shape, th.data)) } else { .None }
+                let lm2: f32 = tm2.scalar_val(tm2.mse_loss(tm2.gdn2_attn(tm2.param_from(q.shape, q.data), tm2.param_from(k.shape, k.data), tm2.param_from(v.shape, v.data), tm2.param_from(al.shape, al.data), tm2.param_from(er.shape, er.data), tm2.param_from(wr.shape, wr.data), tmt_k, 2)?, tm2.input_from(target.shape, target.data))?)?
                 k.data[idx] = ok
                 assert_close(gk[idx], (lp2 - lm2) / (2.0 * eps), 8e-3)
 
@@ -996,10 +1014,12 @@ test "finite-difference gradcheck passes for May 2026 GatedDeltaNet-2 and Surpri
                 let ov: f32 = v.data[idx]
                 v.data[idx] = ov + eps
                 let tp3: Tape = Tape.new()
-                let lp3: f32 = tp3.scalar_val(tp3.mse_loss(tp3.gdn2_attn(tp3.param_from(q.shape, q.data), tp3.param_from(k.shape, k.data), tp3.param_from(v.shape, v.data), tp3.param_from(al.shape, al.data), tp3.param_from(er.shape, er.data), tp3.param_from(wr.shape, wr.data), tp3.param_from(th.shape, th.data), 2, surprise_gated)?, tp3.input_from(target.shape, target.data))?)?
+                let tpt_v: Option<Var> = if surprise_gated { .Some(tp3.param_from(th.shape, th.data)) } else { .None }
+                let lp3: f32 = tp3.scalar_val(tp3.mse_loss(tp3.gdn2_attn(tp3.param_from(q.shape, q.data), tp3.param_from(k.shape, k.data), tp3.param_from(v.shape, v.data), tp3.param_from(al.shape, al.data), tp3.param_from(er.shape, er.data), tp3.param_from(wr.shape, wr.data), tpt_v, 2)?, tp3.input_from(target.shape, target.data))?)?
                 v.data[idx] = ov - eps
                 let tm3: Tape = Tape.new()
-                let lm3: f32 = tm3.scalar_val(tm3.mse_loss(tm3.gdn2_attn(tm3.param_from(q.shape, q.data), tm3.param_from(k.shape, k.data), tm3.param_from(v.shape, v.data), tm3.param_from(al.shape, al.data), tm3.param_from(er.shape, er.data), tm3.param_from(wr.shape, wr.data), tm3.param_from(th.shape, th.data), 2, surprise_gated)?, tm3.input_from(target.shape, target.data))?)?
+                let tmt_v: Option<Var> = if surprise_gated { .Some(tm3.param_from(th.shape, th.data)) } else { .None }
+                let lm3: f32 = tm3.scalar_val(tm3.mse_loss(tm3.gdn2_attn(tm3.param_from(q.shape, q.data), tm3.param_from(k.shape, k.data), tm3.param_from(v.shape, v.data), tm3.param_from(al.shape, al.data), tm3.param_from(er.shape, er.data), tm3.param_from(wr.shape, wr.data), tmt_v, 2)?, tm3.input_from(target.shape, target.data))?)?
                 v.data[idx] = ov
                 assert_close(gv[idx], (lp3 - lm3) / (2.0 * eps), 8e-3)
 
@@ -1007,46 +1027,54 @@ test "finite-difference gradcheck passes for May 2026 GatedDeltaNet-2 and Surpri
                 let oa: f32 = al.data[idx]
                 al.data[idx] = oa + eps
                 let tpa: Tape = Tape.new()
-                let lpa: f32 = tpa.scalar_val(tpa.mse_loss(tpa.gdn2_attn(tpa.param_from(q.shape, q.data), tpa.param_from(k.shape, k.data), tpa.param_from(v.shape, v.data), tpa.param_from(al.shape, al.data), tpa.param_from(er.shape, er.data), tpa.param_from(wr.shape, wr.data), tpa.param_from(th.shape, th.data), 2, surprise_gated)?, tpa.input_from(target.shape, target.data))?)?
+                let tpt_a: Option<Var> = if surprise_gated { .Some(tpa.param_from(th.shape, th.data)) } else { .None }
+                let lpa: f32 = tpa.scalar_val(tpa.mse_loss(tpa.gdn2_attn(tpa.param_from(q.shape, q.data), tpa.param_from(k.shape, k.data), tpa.param_from(v.shape, v.data), tpa.param_from(al.shape, al.data), tpa.param_from(er.shape, er.data), tpa.param_from(wr.shape, wr.data), tpt_a, 2)?, tpa.input_from(target.shape, target.data))?)?
                 al.data[idx] = oa - eps
                 let tma: Tape = Tape.new()
-                let lma: f32 = tma.scalar_val(tma.mse_loss(tma.gdn2_attn(tma.param_from(q.shape, q.data), tma.param_from(k.shape, k.data), tma.param_from(v.shape, v.data), tma.param_from(al.shape, al.data), tma.param_from(er.shape, er.data), tma.param_from(wr.shape, wr.data), tma.param_from(th.shape, th.data), 2, surprise_gated)?, tma.input_from(target.shape, target.data))?)?
+                let tmt_a: Option<Var> = if surprise_gated { .Some(tma.param_from(th.shape, th.data)) } else { .None }
+                let lma: f32 = tma.scalar_val(tma.mse_loss(tma.gdn2_attn(tma.param_from(q.shape, q.data), tma.param_from(k.shape, k.data), tma.param_from(v.shape, v.data), tma.param_from(al.shape, al.data), tma.param_from(er.shape, er.data), tma.param_from(wr.shape, wr.data), tmt_a, 2)?, tma.input_from(target.shape, target.data))?)?
                 al.data[idx] = oa
                 assert_close(ga[idx], (lpa - lma) / (2.0 * eps), 8e-3)
 
                 let oe: f32 = er.data[idx]
                 er.data[idx] = oe + eps
                 let tpe: Tape = Tape.new()
-                let lpe: f32 = tpe.scalar_val(tpe.mse_loss(tpe.gdn2_attn(tpe.param_from(q.shape, q.data), tpe.param_from(k.shape, k.data), tpe.param_from(v.shape, v.data), tpe.param_from(al.shape, al.data), tpe.param_from(er.shape, er.data), tpe.param_from(wr.shape, wr.data), tpe.param_from(th.shape, th.data), 2, surprise_gated)?, tpe.input_from(target.shape, target.data))?)?
+                let tpt_e: Option<Var> = if surprise_gated { .Some(tpe.param_from(th.shape, th.data)) } else { .None }
+                let lpe: f32 = tpe.scalar_val(tpe.mse_loss(tpe.gdn2_attn(tpe.param_from(q.shape, q.data), tpe.param_from(k.shape, k.data), tpe.param_from(v.shape, v.data), tpe.param_from(al.shape, al.data), tpe.param_from(er.shape, er.data), tpe.param_from(wr.shape, wr.data), tpt_e, 2)?, tpe.input_from(target.shape, target.data))?)?
                 er.data[idx] = oe - eps
                 let tme: Tape = Tape.new()
-                let lme: f32 = tme.scalar_val(tme.mse_loss(tme.gdn2_attn(tme.param_from(q.shape, q.data), tme.param_from(k.shape, k.data), tme.param_from(v.shape, v.data), tme.param_from(al.shape, al.data), tme.param_from(er.shape, er.data), tme.param_from(wr.shape, wr.data), tme.param_from(th.shape, th.data), 2, surprise_gated)?, tme.input_from(target.shape, target.data))?)?
+                let tmt_e: Option<Var> = if surprise_gated { .Some(tme.param_from(th.shape, th.data)) } else { .None }
+                let lme: f32 = tme.scalar_val(tme.mse_loss(tme.gdn2_attn(tme.param_from(q.shape, q.data), tme.param_from(k.shape, k.data), tme.param_from(v.shape, v.data), tme.param_from(al.shape, al.data), tme.param_from(er.shape, er.data), tme.param_from(wr.shape, wr.data), tmt_e, 2)?, tme.input_from(target.shape, target.data))?)?
                 er.data[idx] = oe
                 assert_close(ge[idx], (lpe - lme) / (2.0 * eps), 8e-3)
 
                 let ow: f32 = wr.data[idx]
                 wr.data[idx] = ow + eps
                 let tpw: Tape = Tape.new()
-                let lpw: f32 = tpw.scalar_val(tpw.mse_loss(tpw.gdn2_attn(tpw.param_from(q.shape, q.data), tpw.param_from(k.shape, k.data), tpw.param_from(v.shape, v.data), tpw.param_from(al.shape, al.data), tpw.param_from(er.shape, er.data), tpw.param_from(wr.shape, wr.data), tpw.param_from(th.shape, th.data), 2, surprise_gated)?, tpw.input_from(target.shape, target.data))?)?
+                let tpt_w: Option<Var> = if surprise_gated { .Some(tpw.param_from(th.shape, th.data)) } else { .None }
+                let lpw: f32 = tpw.scalar_val(tpw.mse_loss(tpw.gdn2_attn(tpw.param_from(q.shape, q.data), tpw.param_from(k.shape, k.data), tpw.param_from(v.shape, v.data), tpw.param_from(al.shape, al.data), tpw.param_from(er.shape, er.data), tpw.param_from(wr.shape, wr.data), tpt_w, 2)?, tpw.input_from(target.shape, target.data))?)?
                 wr.data[idx] = ow - eps
                 let tmw: Tape = Tape.new()
-                let lmw: f32 = tmw.scalar_val(tmw.mse_loss(tmw.gdn2_attn(tmw.param_from(q.shape, q.data), tmw.param_from(k.shape, k.data), tmw.param_from(v.shape, v.data), tmw.param_from(al.shape, al.data), tmw.param_from(er.shape, er.data), tmw.param_from(wr.shape, wr.data), tmw.param_from(th.shape, th.data), 2, surprise_gated)?, tmw.input_from(target.shape, target.data))?)?
+                let tmt_w: Option<Var> = if surprise_gated { .Some(tmw.param_from(th.shape, th.data)) } else { .None }
+                let lmw: f32 = tmw.scalar_val(tmw.mse_loss(tmw.gdn2_attn(tmw.param_from(q.shape, q.data), tmw.param_from(k.shape, k.data), tmw.param_from(v.shape, v.data), tmw.param_from(al.shape, al.data), tmw.param_from(er.shape, er.data), tmw.param_from(wr.shape, wr.data), tmt_w, 2)?, tmw.input_from(target.shape, target.data))?)?
                 wr.data[idx] = ow
                 assert_close(gw[idx], (lpw - lmw) / (2.0 * eps), 8e-3)
 
                 idx += 5
             }
 
-            for h in 0..2 {
-                let ot: f32 = th.data[h]
-                th.data[h] = ot + eps
-                let tpt: Tape = Tape.new()
-                let lpt: f32 = tpt.scalar_val(tpt.mse_loss(tpt.gdn2_attn(tpt.param_from(q.shape, q.data), tpt.param_from(k.shape, k.data), tpt.param_from(v.shape, v.data), tpt.param_from(al.shape, al.data), tpt.param_from(er.shape, er.data), tpt.param_from(wr.shape, wr.data), tpt.param_from(th.shape, th.data), 2, surprise_gated)?, tpt.input_from(target.shape, target.data))?)?
-                th.data[h] = ot - eps
-                let tmt: Tape = Tape.new()
-                let lmt: f32 = tmt.scalar_val(tmt.mse_loss(tmt.gdn2_attn(tmt.param_from(q.shape, q.data), tmt.param_from(k.shape, k.data), tmt.param_from(v.shape, v.data), tmt.param_from(al.shape, al.data), tmt.param_from(er.shape, er.data), tmt.param_from(wr.shape, wr.data), tmt.param_from(th.shape, th.data), 2, surprise_gated)?, tmt.input_from(target.shape, target.data))?)?
-                th.data[h] = ot
-                assert_close(gt[h], (lpt - lmt) / (2.0 * eps), 8e-3)
+            if surprise_gated {
+                for h in 0..2 {
+                    let ot: f32 = th.data[h]
+                    th.data[h] = ot + eps
+                    let tpt: Tape = Tape.new()
+                    let lpt: f32 = tpt.scalar_val(tpt.mse_loss(tpt.gdn2_attn(tpt.param_from(q.shape, q.data), tpt.param_from(k.shape, k.data), tpt.param_from(v.shape, v.data), tpt.param_from(al.shape, al.data), tpt.param_from(er.shape, er.data), tpt.param_from(wr.shape, wr.data), .Some(tpt.param_from(th.shape, th.data)), 2)?, tpt.input_from(target.shape, target.data))?)?
+                    th.data[h] = ot - eps
+                    let tmt: Tape = Tape.new()
+                    let lmt: f32 = tmt.scalar_val(tmt.mse_loss(tmt.gdn2_attn(tmt.param_from(q.shape, q.data), tmt.param_from(k.shape, k.data), tmt.param_from(v.shape, v.data), tmt.param_from(al.shape, al.data), tmt.param_from(er.shape, er.data), tmt.param_from(wr.shape, wr.data), .Some(tmt.param_from(th.shape, th.data)), 2)?, tmt.input_from(target.shape, target.data))?)?
+                    th.data[h] = ot
+                    assert_close(gt[h], (lpt - lmt) / (2.0 * eps), 8e-3)
+                }
             }
         }
     }
@@ -1310,5 +1338,86 @@ test "Tape fuzz: Q4_0 direct matmul matches dense dequantized matmul for arbitra
             for kk in 0..k { want += a_vec[r * k + kk] * dq.data[c * k + kk] }
             assert_close(out[r * n + c], want, 1e-4)
         }
+    }
+}
+
+/// Zero-heap-allocation proof for full GDN2 + InfiLoop + LLM-JEPA training step!
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_gdn2_step(
+    model: MiniGpt
+    mut store: ParamStore
+    mut tape: Tape
+    mut vars: Vec<Var>
+    inp: [u64]
+    tgt: [u64]
+    cfg: AdamWConfig
+) -> f32 needs { Compute } fails { TensorError } {
+    tape.reset()
+    store.bind_all_into(mut tape, mut vars)
+    let (lv, hid) = model.forward_hidden(mut tape, vars, inp, 0)?
+    let ce: Var = tape.cross_entropy(lv, tgt)?
+    let total: Var = if model.jepa_loss(mut tape, vars, hid)? is .Some(jl) {
+        tape.add(ce, tape.scale(jl, 0.15)?)?
+    } else {
+        ce
+    }
+    tape.backward(total)?
+    let _ = adamw_step(mut store, tape, vars, cfg)
+    tape.scalar_val(ce)?
+}
+
+/// Zero-heap-allocation proof for online `FastWeightMemory.observe`!
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_memory_observe(mut mem: FastWeightMemory, key: [f32], val: [f32]) -> f32 {
+    mem.observe(key, val)
+}
+
+/// Zero-heap-allocation proof for top-k token sampling (`vocab <= 256`)!
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_sample_token(logits: [f32]) -> u64 needs { Rng } {
+    sample_next_token_pub(logits, 0.85, 8)
+}
+
+test "steady-state GDN2+InfiLoop+JEPA step, FastWeightMemory.observe, and top-k sampling prove 0 heap allocs" {
+    provide { Compute.Simd, Rng.Seeded(2026) } {
+        // 1. GDN2 + InfiLoop + JEPA + Engram training step -> 0 allocs & 0 copies once warm!
+        let cfg: GptConfig = GptConfig {
+            vocab_size: 20
+            model_dim: 24
+            n_heads: 4
+            n_kv_heads: 4
+            ff_dim: 48
+            n_layers: 1
+            n_loops: 2
+            engram_slots: 32
+            mixer: .GatedDeltaNet2
+            use_infiloop: true
+            use_jepa: true
+        }
+        let store: ParamStore = ParamStore.new()
+        let model: MiniGpt = MiniGpt.init(mut store, cfg)
+        let inp: [u64; 12] = [1, 18, 7, 2, 18, 8, 12, 13, 14, 15, 19, 1]
+        let tgt: [u64; 12] = [18, 7, 2, 18, 8, 12, 13, 14, 15, 19, 1, 7]
+        let tape: Tape = Tape.with_capacity(512, 262144)
+        let vars: Vec<Var> = Vec.with_capacity(store.params.len())
+        let opt: AdamWConfig = AdamWConfig { lr: 0.01 }
+
+        // Step 1 warms slabs; Step 2 runs under @budget(max_heap_allocs: 0, max_buffer_copies: 0)!
+        let l1: f32 = zero_alloc_gdn2_step(model, mut store, mut tape, mut vars, inp, tgt, opt)?
+        let l2: f32 = zero_alloc_gdn2_step(model, mut store, mut tape, mut vars, inp, tgt, opt)?
+        assert std.f32.is_finite(l1) && std.f32.is_finite(l2)
+
+        // 2. FastWeightMemory.observe -> 0 allocs!
+        let mem: FastWeightMemory = FastWeightMemory.new(16, 16, .SurpriseDelta)
+        let k: [f32; 16] = [0.25; 16]
+        let v: [f32; 16] = [0.5; 16]
+        let s1: f32 = zero_alloc_memory_observe(mut mem, k, v)
+        let s2: f32 = zero_alloc_memory_observe(mut mem, k, v)
+        assert s1 >= 0.0 && s2 >= 0.0
+
+        // 3. Top-k token sampling -> 0 allocs!
+        let logits: [f32; 32] = [0.1; 32]
+        let tok: u64 = zero_alloc_sample_token(logits)
+        assert tok < 32
     }
 }

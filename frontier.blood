@@ -87,30 +87,6 @@ pub fn engram_bigram_slot(prev_tok: u64, cur_tok: u64, n_slots: u64) -> u64 {
     h % n_slots
 }
 
-pub fn engram_hash_bigrams(tokens: [u64], n_slots: u64, mut out_slots: Vec<u64>) {
-    out_slots.clear()
-    let prev: u64 = 0x517C_C1B7_2722_0A95
-    for i in 0..tokens.len() {
-        let cur: u64 = tokens[i]
-        out_slots.push(engram_bigram_slot(prev, cur, n_slots))
-        prev = cur
-    }
-}
-
-pub fn EngramMemory.lookup(
-    mem: EngramMemory
-    mut tape: Tape
-    vars: [Var]
-    slot_ids: [u64]
-) -> Var needs { Compute } fails { TensorError } {
-    let raw: Var = tape.embedding(vars[mem.table.id], slot_ids)?
-    if mem.gate_scale != 1.0 {
-        tape.scale(raw, mem.gate_scale)?
-    } else {
-        raw
-    }
-}
-
 // ============================================================================
 // 3. DeepSeek GRPO + RLVR (Group Relative Policy Optimization, DeepSeek-R1)
 // ============================================================================
@@ -194,6 +170,10 @@ pub fn grpo_train_verifiable(
     let tape: Tape = Tape.with_capacity(512, 262144)
     let vars: Vec<Var> = Vec.with_capacity(store.params.len())
     let accum: GradAccum = GradAccum.new(store)
+    let inp: Vec<u64> = Vec.with_capacity(64)
+    let tgt: Vec<u64> = Vec.with_capacity(64)
+    let weights: Vec<f32> = Vec.with_capacity(64)
+    let comp_ids: Vec<u64> = Vec.with_capacity(gen_len)
     let updates: u64 = 0
 
     for _ in 0..epochs {
@@ -213,7 +193,7 @@ pub fn grpo_train_verifiable(
                 let branch: KvBranchGuard = cache.begin_branch()
                 let seq: Vec<u64> = Vec.with_capacity(prompt_len + gen_len)
                 for p in 0..prompt_len { seq.push(prompt_ids[p]) }
-                let comp_ids: Vec<u64> = Vec.with_capacity(gen_len)
+                comp_ids.clear()
                 // First rollout at low temp, rest exploratory to ensure group diversity.
                 let temp: f32 = if g == 0 { 0.35 } else if g < 3 { 0.85 } else { 1.25 }
                 let top_k: u64 = if g == 0 { 4 } else { tok.vocab_size }
@@ -261,9 +241,9 @@ pub fn grpo_train_verifiable(
                     if std.f32.abs(adv) < 0.05 { continue }
 
                     let seq_len: u64 = rollouts[g].len() - 1
-                    let inp: Vec<u64> = Vec.with_capacity(seq_len)
-                    let tgt: Vec<u64> = Vec.with_capacity(seq_len)
-                    let weights: Vec<f32> = Vec.with_capacity(seq_len)
+                    inp.clear()
+                    tgt.clear()
+                    weights.clear()
                     let comp_tokens: f32 = (seq_len + 1 - prompt_len).to_f32()
                     let tok_scale: f32 = if comp_tokens > 0.0 {
                         (seq_len.to_f32() / comp_tokens) / group_size.to_f32()

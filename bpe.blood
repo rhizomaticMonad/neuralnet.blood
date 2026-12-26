@@ -72,7 +72,7 @@ pub fn BpeTokenizer.train(text: str, num_merges: u64) -> BpeTokenizer {
         vocab_bytes.push(move combined)
         merges.push(BpeMerge { left, right, new_id })
 
-        // Apply merge across `ids` into `next_ids`
+        // Apply merge across `ids` into `next_ids` and O(1) swap buffers (zero copy!)
         next_ids.clear()
         let idx: u64 = 0
         while idx < ids.len() {
@@ -84,8 +84,7 @@ pub fn BpeTokenizer.train(text: str, num_merges: u64) -> BpeTokenizer {
                 idx += 1
             }
         }
-        ids.clear()
-        for j in 0..next_ids.len() { ids.push(next_ids[j]) }
+        std.mem.swap(mut ids, mut next_ids)
     }
 
     let vocab_size: u64 = vocab_bytes.len()
@@ -121,8 +120,7 @@ pub fn BpeTokenizer.encode(tok: BpeTokenizer, text: str) -> Vec<u64> {
             }
         }
         if changed {
-            ids.clear()
-            for j in 0..next.len() { ids.push(next[j]) }
+            std.mem.swap(mut ids, mut next)
         }
     }
     ids
