@@ -386,8 +386,144 @@ def run_micro_mode(
 
 
 # =============================================================================
-# 3. Mode B: ~30-80 MB Conversational LoRA Mind Cartridge + 3-Way Blind Eval
+# 3. Mode B: ~30-80 MB Conversational LoRA Mind Cartridge
+#    Stage 1: All-Linear CPT (`cpt.jsonl`)
+#    Stage 2: Zero-Cost Self-Synthesized Grounded Socratic SFT + Active Reading
+#             (Response-Only Loss Masking + 8% General Conversational Anchor!)
 # =============================================================================
+
+CLICHE_BAN_RE = re.compile(
+    r"\b(?:as an ai|language model|it is important to remember|it's important to remember|here are \d+ tips|in conclusion|furthermore, it is crucial|navigate these challenges)\b",
+    re.I,
+)
+
+GENERAL_ANCHOR_PAIRS: List[Tuple[str, str]] = [
+    (
+        "Can you summarize the difference between correlation and causation in plain English?",
+        "Correlation means two things tend to move together; causation means one actually makes the other happen. Ice cream sales and sunburns rise together every summer, yet neither causes the other -- heat drives both.",
+    ),
+    (
+        "I have three urgent tasks and two hours left today. How should I decide what to do first?",
+        "Pick the one task whose delay creates the sharpest irreversible cost, give it an uninterrupted hour, and explicitly defer the other two until tomorrow rather than scattering twenty minutes across all three.",
+    ),
+    (
+        "Why do people often remember an unfinished task more vividly than a completed one?",
+        "An open loop keeps tension alive in working memory until closure releases it; once finished, the mind files it away to free attention for what remains unresolved.",
+    ),
+    (
+        "What makes a good question better than a quick answer?",
+        "A quick answer closes inquiry at the level of your current framing, whereas a sharp question exposes the hidden assumption that made the problem feel stuck in the first place.",
+    ),
+]
+
+
+@torch.no_grad()
+def synthesize_grounded_socratic_sft(
+    base_model: Any,
+    tokenizer: Any,
+    mind_dir: Path,
+    manifest: Dict[str, Any],
+    device: torch.device,
+    n_examples: int,
+    seed: int,
+    cache_path: Path,
+) -> List[Dict[str, str]]:
+    """
+    Zero-API-cost Active Reading + Grounded Socratic Dialogue generator (ADR-04).
+    Uses the base model ALREADY loaded on the A100 to read real primary passages from
+    `passages.jsonl` and generate authentic voice-note <-> thinker Q&A pairs grounded
+    strictly in each passage, rejecting any sample with corporate chatbot clichés.
+    """
+    if cache_path.exists():
+        cached = [json.loads(ln) for ln in cache_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if len(cached) >= max(8, n_examples // 2):
+            print(f"  [Stage-2 SFT] Reusing {len(cached)} cached Socratic dialogues from {cache_path.name}")
+            return cached
+
+    passages = [
+        json.loads(ln)
+        for ln in (mind_dir / "passages.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    # Prefer substantive passages (45..280 words) evenly spread across the author's entire corpus
+    good = [p for p in passages if 45 <= int(p["word_count"]) <= 280]
+    if len(good) < 20:
+        good = [p for p in passages if int(p["word_count"]) >= 25]
+    rng = torch.Generator().manual_seed(seed + 4242)
+    perm = torch.randperm(len(good), generator=rng).tolist()
+    picks = [good[i] for i in perm[: min(len(good), n_examples)]]
+
+    name = manifest["display_name"]
+    voice = manifest["voice_notes"]
+    synth_sys = (
+        f"You are constructing high-craft training dialogues for a philosophical mind model of {name}. "
+        f"Voice profile: {voice}. "
+        "Given a real primary passage by this thinker, output EXACTLY two labeled blocks:\n"
+        "USER: <a candid, natural 2-3 sentence modern voice note from a human wrestling with the theme in this passage>\n"
+        "MIND: <a thoughtful, grounded 4-6 sentence response in the authentic voice, rhythm, and worldview of this thinker, "
+        "directly illuminating the user's dilemma using the core insight of the passage without reciting it word-for-word>\n"
+        "STRICT RULES: Never write 'As an AI', 'It is important to remember', numbered lists, or generic therapy clichés."
+    )
+
+    examples: List[Dict[str, str]] = []
+    t0 = time.perf_counter()
+    print(f"  [Stage-2 SFT] Synthesizing up to {len(picks)} grounded Socratic dialogues on A100 ($0 API cost)...")
+    base_model.eval()
+    for idx, p in enumerate(picks, 1):
+        prompt = f"Work: {p['work_title']} ({p['section']})\nPassage:\n\"{p['text']}\"\n\nWrite USER: and MIND: now."
+        raw = chat_reply(base_model, tokenizer, synth_sys, prompt, device, max_new_tokens=300)
+        m_u = re.search(r"USER:\s*(.+?)\s*MIND:", raw, re.S | re.I)
+        m_m = re.search(r"MIND:\s*(.+)$", raw, re.S | re.I)
+        if not m_u or not m_m:
+            continue
+        user_txt = re.sub(r"\s+", " ", m_u.group(1)).strip().strip('"')
+        mind_txt = re.sub(r"\s+", " ", m_m.group(1)).strip().strip('"')
+        if len(user_txt.split()) < 8 or len(mind_txt.split()) < 20:
+            continue
+        if CLICHE_BAN_RE.search(mind_txt):
+            continue
+        examples.append(
+            {
+                "work": str(p["work_title"]),
+                "section": str(p["section"]),
+                "user": user_txt,
+                "assistant": mind_txt,
+                "is_anchor": False,
+            }
+        )
+        if idx % 20 == 0 or idx == len(picks):
+            print(f"    synthesized {idx}/{len(picks)} -> kept {len(examples)} clean dialogues ({time.perf_counter()-t0:.1f}s)")
+
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    with cache_path.open("w", encoding="utf-8") as fh:
+        for ex in examples:
+            fh.write(json.dumps(ex, ensure_ascii=False) + "\n")
+    return examples
+
+
+def encode_response_only_sft(
+    tokenizer: Any,
+    system_prompt: str,
+    user_txt: str,
+    assistant_txt: str,
+    max_len: int = 768,
+) -> Tuple[List[int], List[int]]:
+    """
+    Encode chat turn with **Response-Only Loss Masking** (`labels = -100` on system+user tokens)
+    so the LoRA weights optimize exclusively on the thinker's voice, never the modern prompt!
+    """
+    prefix_msgs = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_txt},
+    ]
+    full_msgs = prefix_msgs + [{"role": "assistant", "content": assistant_txt}]
+    prefix_str = tokenizer.apply_chat_template(prefix_msgs, tokenize=False, add_generation_prompt=True)
+    full_str = tokenizer.apply_chat_template(full_msgs, tokenize=False, add_generation_prompt=False)
+    prefix_ids = tokenizer.encode(prefix_str, add_special_tokens=False)
+    full_ids = tokenizer.encode(full_str, add_special_tokens=False)[:max_len]
+    mask_until = min(len(prefix_ids), len(full_ids))
+    labels = [-100] * mask_until + full_ids[mask_until:]
+    return full_ids, labels
 
 
 def build_author_system_prompt(manifest: Dict[str, Any], passages: Optional[List[Dict[str, str]]] = None) -> str:
@@ -445,6 +581,8 @@ def run_cartridge_mode(
     out_root: Path,
     base_model_id: str,
     cpt_steps: int,
+    sft_steps: int,
+    sft_synth_count: int,
     lora_r: int,
     lr: float,
     eval_prompts_limit: int,
@@ -459,7 +597,7 @@ def run_cartridge_mode(
             "Cartridge mode requires `transformers` and `peft` (on Colab: `!pip -q install transformers peft accelerate safetensors`)."
         ) from exc
 
-    print(f"\n=== [Mode B: Conversational LoRA Mind Cartridge] `{mind_id}` on `{base_model_id}` ===")
+    print(f"\n=== [Mode B: Two-Stage Conversational LoRA Mind Expert] `{mind_id}` on `{base_model_id}` ===")
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
@@ -475,7 +613,22 @@ def run_cartridge_mode(
     dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
     base_model = AutoModelForCausalLM.from_pretrained(base_model_id, torch_dtype=dtype, device_map="auto")
 
-    # Load frozen 15-prompt Golden Eval Suite (ADR-08 / Gate B3!)
+    # 1. Pre-training synthesis of Stage-2 Grounded Socratic SFT dialogues (using clean base model!)
+    sft_cache = out_dir / "socratic_sft.jsonl"
+    sft_dialogues: List[Dict[str, str]] = []
+    if sft_steps > 0 and sft_synth_count > 0:
+        sft_dialogues = synthesize_grounded_socratic_sft(
+            base_model=base_model,
+            tokenizer=tokenizer,
+            mind_dir=mind_dir,
+            manifest=manifest,
+            device=device,
+            n_examples=sft_synth_count,
+            seed=seed,
+            cache_path=sft_cache,
+        )
+
+    # 2. Load frozen 15-prompt Golden Eval Suite (ADR-08 / Gate B3!)
     golden = json.loads(GOLDEN_EVAL_PATH.read_text(encoding="utf-8"))
     eval_items = golden["prompts"][:eval_prompts_limit]
 
@@ -493,7 +646,7 @@ def run_cartridge_mode(
         ctrl_prompt[pid] = chat_reply(base_model, tokenizer, build_author_system_prompt(manifest, None), vn, device)
         ctrl_rag[pid] = chat_reply(base_model, tokenizer, build_author_system_prompt(manifest, cites), vn, device)
 
-    # Attach all-linear LoRA adapter (ADR-04: q, k, v, o, gate, up, down!)
+    # 3. Attach all-linear LoRA adapter (ADR-04: q, k, v, o, gate, up, down!)
     lora_cfg = LoraConfig(
         r=lora_r,
         lora_alpha=lora_r * 2,
@@ -505,8 +658,9 @@ def run_cartridge_mode(
     model = get_peft_model(base_model, lora_cfg)
     model.print_trainable_parameters()
 
-    # Load Stage-1 CPT chunks (`cpt.jsonl`) and pack into 1024-token blocks with EOS boundaries
+    # 4. Stage-1 CPT on primary passages (`cpt.jsonl`) + held-out `val.txt` perplexity monitor
     cpt_lines = [json.loads(ln) for ln in (mind_dir / "cpt.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    val_text = (mind_dir / "val.txt").read_text(encoding="utf-8")
     eos_id = tokenizer.eos_token_id
     token_blocks: List[List[int]] = []
     block_len = 512
@@ -516,14 +670,29 @@ def run_cartridge_mode(
             seg = ids[i : i + block_len]
             if len(seg) >= 64:
                 token_blocks.append(seg)
+    val_ids_all = tokenizer.encode(val_text, add_special_tokens=False)
+    val_blocks = [val_ids_all[i : i + block_len] for i in range(0, len(val_ids_all) - 64, block_len)][:12]
 
-    print(f"  Stage-1 CPT: {len(token_blocks):,} packed blocks | steps={cpt_steps} | lr={lr}")
+    @torch.no_grad()
+    def eval_cpt_val_ppl() -> float:
+        if not val_blocks:
+            return 0.0
+        model.eval()
+        tot = 0.0
+        for vb in val_blocks:
+            inp = torch.tensor([vb], dtype=torch.long, device=device)
+            tot += float(model(input_ids=inp, labels=inp).loss.item())
+        model.train()
+        return math.exp(min(20.0, tot / len(val_blocks)))
+
+    val_ppl_before = eval_cpt_val_ppl()
+    print(f"  Stage-1 CPT: {len(token_blocks):,} packed blocks | steps={cpt_steps} | lr={lr} | base val_ppl={val_ppl_before:.2f}")
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
     model.train()
     grad_accum = 4
     rng = torch.Generator().manual_seed(seed)
     t0 = time.perf_counter()
-    last_loss = 0.0
+    last_cpt_loss = 0.0
 
     for step in range(1, cpt_steps + 1):
         lr_now = wsd_lr(step, cpt_steps, lr, min_lr_ratio=0.1)
@@ -540,23 +709,69 @@ def run_cartridge_mode(
             step_loss += float(out.loss.item()) / grad_accum
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
-        last_loss = step_loss
-        if step % max(25, cpt_steps // 8) == 0 or step == cpt_steps:
-            print(f"    CPT step {step:4d}/{cpt_steps} | loss={last_loss:.4f} | {time.perf_counter() - t0:.1f}s")
+        last_cpt_loss = step_loss
+        if step % max(25, cpt_steps // 6) == 0 or step == cpt_steps:
+            print(f"    CPT step {step:4d}/{cpt_steps} | loss={last_cpt_loss:.4f} | {time.perf_counter() - t0:.1f}s")
 
-    # Save portable PEFT/MLX-compatible adapter.safetensors!
+    val_ppl_after = eval_cpt_val_ppl()
+    print(f"  Stage-1 CPT complete: val_ppl {val_ppl_before:.2f} -> {val_ppl_after:.2f}")
+
+    # 5. Stage-2 Grounded Socratic Dialogue SFT (Response-Only Masking + 8% General Anchor!)
+    last_sft_loss = 0.0
+    if sft_steps > 0 and sft_dialogues:
+        sys_author = build_author_system_prompt(manifest, None)
+        sys_anchor = "You are a clear, thoughtful, concise conversational partner."
+        encoded_sft: List[Tuple[List[int], List[int]]] = []
+        for ex in sft_dialogues:
+            encoded_sft.append(encode_response_only_sft(tokenizer, sys_author, ex["user"], ex["assistant"]))
+        encoded_anchors = [
+            encode_response_only_sft(tokenizer, sys_anchor, u, a) for u, a in GENERAL_ANCHOR_PAIRS
+        ]
+        sft_lr = lr * 0.5
+        opt_sft = torch.optim.AdamW(model.parameters(), lr=sft_lr, weight_decay=0.01)
+        model.train()
+        t1 = time.perf_counter()
+        print(f"  Stage-2 Socratic SFT: {len(encoded_sft)} grounded dialogues + 8% anchor | steps={sft_steps} | lr={sft_lr}")
+        for step in range(1, sft_steps + 1):
+            lr_now = wsd_lr(step, sft_steps, sft_lr, min_lr_ratio=0.1)
+            for pg in opt_sft.param_groups:
+                pg["lr"] = lr_now
+            opt_sft.zero_grad(set_to_none=True)
+            s_loss = 0.0
+            for _ in range(grad_accum):
+                # 8% general conversational anchor to prevent catastrophic forgetting (ADR-04)
+                use_anchor = (int(torch.randint(0, 100, (1,), generator=rng).item()) < 8)
+                if use_anchor:
+                    ai = int(torch.randint(0, len(encoded_anchors), (1,), generator=rng).item())
+                    ids, labs = encoded_anchors[ai]
+                else:
+                    si = int(torch.randint(0, len(encoded_sft), (1,), generator=rng).item())
+                    ids, labs = encoded_sft[si]
+                inp = torch.tensor([ids], dtype=torch.long, device=device)
+                lbl = torch.tensor([labs], dtype=torch.long, device=device)
+                out = model(input_ids=inp, labels=lbl)
+                (out.loss / grad_accum).backward()
+                s_loss += float(out.loss.item()) / grad_accum
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt_sft.step()
+            last_sft_loss = s_loss
+            if step % max(20, sft_steps // 4) == 0 or step == sft_steps:
+                print(f"    SFT step {step:4d}/{sft_steps} | response_loss={last_sft_loss:.4f} | {time.perf_counter() - t1:.1f}s")
+
+    # 6. Save portable PEFT/Arrow/MLX-compatible adapter.safetensors!
     adapter_dir = out_dir / "adapter"
     model.save_pretrained(str(adapter_dir), safe_serialization=True)
 
-    # Evaluate System C (Mind Cartridge LoRA + Verbatim SQLite RAG) on the EXACT same golden prompts!
-    print(f"  Running post-training System C (Mind Cartridge + SQLite RAG) on {len(eval_items)} golden prompts...")
+    # 7. Evaluate System C (Mind Expert LoRA + Verbatim SQLite RAG) on the EXACT same golden prompts!
+    print(f"  Running post-training System C (Mind Expert + SQLite RAG) on {len(eval_items)} golden prompts...")
     model.eval()
-    leak_re = re.compile(r"\b(?:as an ai|language model|it is important to remember|here are \d+ tips)\b", re.I)
     leaks_a = leaks_b = leaks_c = 0
 
     report_lines = [
         f"# Gate B3 Blind 3-Way Evaluation: {manifest['display_name']} (`{mind_id}`)\n",
-        f"- **Base Model:** `{base_model_id}` | **LoRA:** `r={lora_r}, alpha={lora_r*2}` | **CPT steps:** `{cpt_steps}` | **Final CPT loss:** `{last_loss:.4f}`",
+        f"- **Base Model:** `{base_model_id}` | **LoRA:** `r={lora_r}, alpha={lora_r*2}`",
+        f"- **Stage-1 CPT:** `{cpt_steps}` steps (loss `{last_cpt_loss:.4f}`, val PPL `{val_ppl_before:.2f} -> {val_ppl_after:.2f}`)",
+        f"- **Stage-2 Socratic SFT:** `{sft_steps}` steps on `{len(sft_dialogues)}` grounded dialogues + 8% anchor (response loss `{last_sft_loss:.4f}`)",
         f"- **Corpus SHA-256:** `{manifest['stats']['corpus_sha256']}` (`{manifest['stats']['total_words']:,}` words)\n",
     ]
     for item in eval_items:
@@ -566,11 +781,11 @@ def run_cartridge_mode(
         ans_a = ctrl_prompt[pid]
         ans_b = ctrl_rag[pid]
         ans_c = chat_reply(model, tokenizer, build_author_system_prompt(manifest, cites), vn, device)
-        if leak_re.search(ans_a):
+        if CLICHE_BAN_RE.search(ans_a):
             leaks_a += 1
-        if leak_re.search(ans_b):
+        if CLICHE_BAN_RE.search(ans_b):
             leaks_b += 1
-        if leak_re.search(ans_c):
+        if CLICHE_BAN_RE.search(ans_c):
             leaks_c += 1
 
         report_lines.append(f"---\n\n## {pid}: {item['theme']}\n")
@@ -580,7 +795,7 @@ def run_cartridge_mode(
             report_lines.append(f"**Retrieved Verbatim Context (`memory.sqlite`):** {cite_str}\n")
         report_lines.append(f"### (A) Base + System Prompt\n{ans_a}\n")
         report_lines.append(f"### (B) Base + Verbatim `memory.sqlite` RAG\n{ans_b}\n")
-        report_lines.append(f"### (C) Mind Cartridge LoRA + Verbatim `memory.sqlite` RAG\n{ans_c}\n")
+        report_lines.append(f"### (C) Mind Expert LoRA (CPT+SFT) + Verbatim `memory.sqlite` RAG\n{ans_c}\n")
 
     eval_md_path = out_dir / "eval_blind_comparison.md"
     eval_md_path.write_text("\n".join(report_lines), encoding="utf-8")
@@ -590,7 +805,7 @@ def run_cartridge_mode(
         {
             "schema_version": 1,
             "mind_id": mind_id,
-            "mode": "lora_cartridge",
+            "mode": "lora_mind_expert",
             "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
             "git_commit": get_git_commit(),
             "base_model": base_model_id,
@@ -600,22 +815,29 @@ def run_cartridge_mode(
             "training": {
                 "seed": seed,
                 "stage1_cpt_steps": cpt_steps,
+                "stage1_val_ppl_before": round(val_ppl_before, 2),
+                "stage1_val_ppl_after": round(val_ppl_after, 2),
+                "stage2_sft_steps": sft_steps,
+                "stage2_sft_dialogues": len(sft_dialogues),
+                "completion_only_sft": True,
+                "anchor_ratio": 0.08,
                 "lora_r": lora_r,
                 "lora_alpha": lora_r * 2,
                 "lr": lr,
-                "final_cpt_loss": round(last_loss, 4),
+                "final_cpt_loss": round(last_cpt_loss, 4),
+                "final_sft_loss": round(last_sft_loss, 4),
             },
             "eval": {
                 "golden_suite": "eval/golden_prompts.json",
                 "prompts_evaluated": len(eval_items),
                 "corporate_leaks_base_prompt": leaks_a,
                 "corporate_leaks_base_rag": leaks_b,
-                "corporate_leaks_cartridge_rag": leaks_c,
+                "corporate_leaks_expert_rag": leaks_c,
                 "report_path": str(eval_md_path),
             },
         },
     )
-    print(f"  [OK] Saved Mind Cartridge (`adapter/`) + `lineage.json` + `eval_blind_comparison.md` -> {out_dir}")
+    print(f"  [OK] Saved Mind Expert (`adapter/`) + `lineage.json` + `eval_blind_comparison.md` -> {out_dir}")
 
 
 # =============================================================================
@@ -637,9 +859,11 @@ def main() -> None:
     parser.add_argument("--micro-batch", type=int, default=32)
     parser.add_argument("--micro-lr", type=float, default=3e-3)
 
-    # Mode B (LoRA Mind Cartridge) options
+    # Mode B (LoRA Mind Expert) options
     parser.add_argument("--base-model", type=str, default="Qwen/Qwen2.5-7B-Instruct")
-    parser.add_argument("--cpt-steps", type=int, default=250)
+    parser.add_argument("--cpt-steps", type=int, default=220)
+    parser.add_argument("--sft-steps", type=int, default=100, help="Stage-2 Grounded Socratic SFT steps (0 to disable)")
+    parser.add_argument("--sft-synth-count", type=int, default=80, help="Grounded Socratic dialogues synthesized on GPU ($0 API)")
     parser.add_argument("--lora-r", type=int, default=64)
     parser.add_argument("--cpt-lr", type=float, default=1e-4)
     parser.add_argument("--eval-prompts", type=int, default=6, help="Number of frozen golden prompts to run (up to 15)")
@@ -676,6 +900,8 @@ def main() -> None:
             out_root=args.out_dir,
             base_model_id=args.base_model,
             cpt_steps=args.cpt_steps,
+            sft_steps=args.sft_steps,
+            sft_synth_count=args.sft_synth_count,
             lora_r=args.lora_r,
             lr=args.cpt_lr,
             eval_prompts_limit=args.eval_prompts,

@@ -38,23 +38,34 @@ and clean artifact seams into [../aimodel.blood](../../aimodel.blood/docs/ARCHIT
   a real `+32.9%` super-additive synergy (`GatedDeltaNet-2 + InfiLoop + LLM-JEPA`) via
   2×2 causal factorial ablation (`blood run --release -- ablate 600`).
 
-## ADR-03: 1 Shared Local Reasoning Core + Tiny ~30 MB LoRA "Mind Cartridges"
-- **Status:** Accepted (Target for Mind Cartridge Factory)
+## ADR-03: Shared Core + Independent LoRA Mind Experts -> `Arrow` Mixture-of-Minds
+- **Status:** Accepted (Standing on Microsoft `mttl` / HF `peft` Arrow + `0xbstn/mola` on Apple Silicon)
 - **Context:** Training a conversational reasoning model *from scratch* solely on one
   author's works (~50K–600K words) fails because fluent conversation requires billions of
-  tokens; conversely, training 35 separate 5 GB full models is unshareable and unusable on
-  a 16 GB MacBook.
-- **Decision:** Support **two distinct, clearly labeled model classes**:
-  1. **Conversational Mind Cartridges (Primary):** One shared 4B–8B open-weights reasoning
-     core (~2.5–5 GB quantized on 16 GB Apple Silicon) paired with hot-swappable ~20–60 MB
-     LoRA adapters (`adapter.safetensors`) per thinker. Enables multi-thinker dialogues,
-     LoRA blending, and effortless sharing on Hugging Face.
-  2. **Pure From-Scratch Micro-Minds (Artistic & Scientific Companion):** Tiny 10M–20M
-     models trained *strictly* from zero on a single thinker's words — letting listeners
-     experience pure distilled linguistic cadence without modern base-model influence.
-- **Consequences:** Fits comfortably alongside local Whisper voice-to-text and SQLite
-  memory on a 16 GB MacBook; lets us upgrade the shared reasoning core in future years
-  while keeping the entire data foundry unchanged.
+  tokens; training a monolithic full-weight 35-expert MoE exceeds 100+ GB (impossible on a
+  16 GB MacBook) and forbids adding new thinkers or private personal voice notes without
+  retraining the entire MoE.
+- **Decision:** Train **independent ~20–60 MB LoRA Mind Experts** (`adapter.safetensors`)
+  on top of ONE shared open-weights 4B–8B reasoning core, unlocking **three modes from the
+  exact same trained weights**:
+  1. **Solo Mind Mode (`100%` pinned expert):** Pure 1-on-1 conversation with one thinker.
+  2. **Council Mixture-of-Minds Mode (`PEFT Arrow`, `use_gks=True` GenKnowSub + Prefill Spectral Routing):**
+     Dynamically composes the top-*k* Mind Experts per voice note **zero-shot** (no heavy
+     router retraining!) while subtracting general-language overlap (`GenKnowSub`) and
+     reporting live interpretable expert weights (`%` breakdown per thinker). Compare
+     token-level `PEFT Arrow` vs. prefill-level weighted composition to prevent historical
+     style clash.
+  3. **Pure From-Scratch Micro-Minds (Artistic & Scientific Companion):** Tiny 10M–20M
+     models trained *strictly* from zero on a single thinker's words — experiencing pure
+     distilled cadence without base-model influence.
+- **Validation Guard (Anti-Contamination):** Always include lesser-represented public-domain
+  thinkers (e.g., Frances Ellen Watkins Harper, Charles W. Chesnutt) alongside famous
+  thinkers (`jung`, `dubois`, `marcus_aurelius`) so we prove our pipeline builds a real
+  mind from raw text rather than relying on base-model memorization.
+- **Consequences:** 1 shared 4-bit base (~4 GB) + 35 LoRA experts (~1 GB) fits comfortably
+  in ~5 GB on a 16 GB Apple Silicon MacBook (via `mlx-lm` / `0xbstn/mola`), allows
+  plug-and-play addition of thinker #36 or your own private voice-note expert, and lets
+  every expert be shared cleanly on Hugging Face.
 
 ## ADR-04: Two-Tier Mind Training (CPT + Active Reading -> Response-Only Socratic SFT)
 - **Status:** Accepted (Grounded in 2025–2026 `EntiGraph` / `Active Reading` literature)

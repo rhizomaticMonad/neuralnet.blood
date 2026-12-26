@@ -35,16 +35,18 @@ and the `aimodel.blood` voice-note studio never tangle together.
 * **Step B1 (Polish & Base Selection):**
   - Lock in ONE open-weights **4B–8B base model** verified to run smoothly on a 16 GB Apple Silicon MacBook via `mlx-lm` AND fine-tune fast on Colab A100.
   - Benchmark `FermionResearch/Neutrino-2` (4.8 GB, 131k KV context) as an instant zero-training RAG baseline on the MacBook.
-* **Step B2 (Single-Mind Vertical Slice — Pick ONE Mind First: e.g. `dubois`, `jung`, or `marcus_aurelius`):**
-  - Build `colab/train_mind.py` supporting:
-    1. **Mode A:** Pure from-scratch single-author micro-mind (~10M–20M params, ~15 min on A100).
-    2. **Mode B:** Stage-1 CPT (+ Active Reading study expansion) -> Stage-2 Response-Only Grounded Socratic SFT -> ~30 MB `adapter.safetensors` + `lineage.json` + Model Card.
-* **Gate B3 (Mandatory Blind Fidelity Check BEFORE Scaling to 35 Minds!):**
-  - Run all 15 frozen prompts in [eval/golden_prompts.json](file:///home/jordan-unix/code/neuralnet.blood/eval/golden_prompts.json) across:
-    1. Base Model + plain 3-line system prompt
-    2. Base Model + `memory.sqlite` verbatim RAG (no LoRA)
-    3. **Base Model + Mind Cartridge LoRA + `memory.sqlite` verbatim RAG**
-  - **Pass Criterion:** #3 must unmistakably beat #1 and #2 on voice authenticity, zero corporate chatbot leakage (`0%` `"As an AI..."`), verbatim quote grounding, and thoughtful engagement with modern voice-note prompts.
+* **Step B2 (Starter 4-Expert Council + Anti-Contamination Test — `dubois`, `jung`, `marcus_aurelius`, `harper`):**
+  - Run `colab/train_mind.py` with **Mode A** (Pure From-Scratch Micro-Mind) + **Mode B** (Stage-1 CPT + Stage-2 Grounded Socratic SFT with response-only masking + 8% conversational anchor -> ~30–80 MB `adapter.safetensors` + `lineage.json`).
+  - Including `harper` (Frances Ellen Watkins Harper) alongside famous thinkers verifies genuine learning from primary text rather than base-model pretraining memorization.
+* **Step B2.5 (Live `Arrow` Mixture-of-Minds Council — `colab/council_arrow.py`):**
+  - Compose the 4 trained LoRA experts zero-shot using native Hugging Face `peft` **`create_arrow_model` (`use_gks=True` GenKnowSub)** AND **Prefill Spectral Routing** (with transparent `%` mind-affinity bars!).
+* **Gate B3 (Mandatory Blind Fidelity Check BEFORE Scaling to All 35 Minds!):**
+  - Run frozen prompts in [eval/golden_prompts.json](file:///home/jordan-unix/code/neuralnet.blood/eval/golden_prompts.json) across:
+    1. Base Model + plain system prompt
+    2. Base Model + `memory.sqlite` verbatim RAG
+    3. **Solo Mind Expert LoRA + `memory.sqlite` RAG**
+    4. **`Arrow` Mixture-of-Minds Council (Token-level `PEFT Arrow` vs. Prefill Spectral Composition) + Multi-Mind `memory.sqlite` RAG**
+  - **Pass Criterion:** Solo experts must beat Prompt-only & RAG-only on voice authenticity & `0%` corporate leakage, AND Council mode must produce coherent multi-perspective synthesis without style clash.
 * **Step B4 (Scale & Share):**
   - Once Gate B3 passes, batch-train the Founding Library tiers on Colab Ultra A100 and publish clean Hugging Face Mind Cartridges using [docs/MODEL_CARD_TEMPLATE.md](file:///home/jordan-unix/code/neuralnet.blood/docs/MODEL_CARD_TEMPLATE.md).
 
