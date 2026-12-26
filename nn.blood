@@ -567,3 +567,36 @@ pub fn GradAccum.step_adamw(mut acc: GradAccum, mut store: ParamStore, cfg: Adam
     acc.zero()
     gnorm
 }
+
+/// Compile-time linear mini-batch guard (ADR-09).
+/// Opening a batch via `accum.begin_batch()` zeroes previous gradients automatically and
+/// returns a `linear struct` that the Blood compiler forces you to consume exactly once via
+/// `commit_adamw(...)` or `discard(...)` — making forgotten `.zero()` or forgotten steps impossible!
+pub linear struct GradBatch {
+    pub micro_steps: u64
+}
+
+pub fn GradAccum.begin_batch(mut acc: GradAccum) -> GradBatch {
+    acc.zero()
+    GradBatch { micro_steps: 0 }
+}
+
+pub fn GradBatch.record(mut b: GradBatch, mut acc: GradAccum, tape: Tape, vars: [Var]) {
+    acc.add_from(tape, vars)
+    b.micro_steps += 1
+}
+
+pub fn GradBatch.commit_adamw(
+    move b: GradBatch
+    mut acc: GradAccum
+    mut store: ParamStore
+    cfg: AdamWConfig
+) -> f32 {
+    let GradBatch { .. } = move b
+    acc.step_adamw(mut store, cfg)
+}
+
+pub fn GradBatch.discard(move b: GradBatch, mut acc: GradAccum) {
+    let GradBatch { .. } = move b
+    acc.zero()
+}

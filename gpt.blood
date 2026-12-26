@@ -84,8 +84,20 @@ pub struct GptConfig {
     pub rms_eps: f32 = 1e-6
 }
 
+/// Exhaustive per-mixer parameter payload for `TransformerBlock` (ADR-09).
+/// Makes invalid mixer/parameter combinations unrepresentable at compile time and
+/// eliminates unused `delta_thresh` parameters from non-surprise linear mixers.
+@derive(Copy, Show)
+pub enum MixerParams {
+    CausalGqa
+    FixedDelta { beta: ParamId, decay: ParamId }
+    SurpriseDelta { beta: ParamId, decay: ParamId, thresh: ParamId }
+    GatedDeltaNet2 { w_alpha: Linear, w_erase: Linear, w_write: Linear }
+    SurpriseGdn2 { w_alpha: Linear, w_erase: Linear, w_write: Linear, thresh: ParamId }
+}
+
 /// Modern 2026 Transformer Block:
-/// Pre-Norm RMSNorm -> GQA (with Per-Head QK-Norm + RoPE) -> Residual
+/// Pre-Norm RMSNorm -> Mixer (CausalGQA / DeltaNet / GatedDeltaNet-2 / SurpriseGDN2) -> Residual
 /// Pre-Norm RMSNorm -> SwiGLU FFN -> Residual
 @derive(Show)
 pub struct TransformerBlock {
@@ -96,83 +108,76 @@ pub struct TransformerBlock {
     pub wo: Linear
     pub q_norm: ParamId
     pub k_norm: ParamId
-    pub delta_beta: Option<ParamId>
-    pub delta_decay: Option<ParamId>
-    pub delta_thresh: Option<ParamId>
-    pub w_alpha: Option<Linear>
-    pub w_erase: Option<Linear>
-    pub w_write: Option<Linear>
+    pub mixer_params: MixerParams
     pub ffn_norm: RmsNorm
     pub ffn: SwiGlu
     pub n_heads: u64
     pub n_kv_heads: u64
-    pub mixer: MixerKind
     pub rope_theta: f32
     pub rms_eps: f32
 }
 
+priv fn init_surprise_thresh(mut store: ParamStore, name: str, n_heads: u64) -> ParamId {
+    let th: Vec<f32> = Vec.with_capacity(n_heads)
+    for h in 0..n_heads {
+        let frac = if n_heads > 1 { h.to_f32() / (n_heads - 1).to_f32() } else { 0.5 }
+        th.push(-1.2 + 2.0 * frac)
+    }
+    store.add("${name}.delta_thresh", Tensor { shape: Shape.d1("head", n_heads), data: move th }, true)
+}
+
+priv fn init_gdn2_gates(mut store: ParamStore, name: str, model_dim: u64) -> (Linear, Linear, Linear) needs { Rng } {
+    let w_alpha = Linear.init(mut store, "${name}.w_alpha", "model", model_dim, "q_dim", model_dim, true)
+    // Bias alpha toward high retention (~sigmoid(2.0) = 0.88) at init!
+    if w_alpha.bias is .Some(b_id) {
+        for elem in mut store.params[b_id.id].data.data { elem = 2.0 }
+    }
+    let w_erase = Linear.init(mut store, "${name}.w_erase", "model", model_dim, "q_dim", model_dim, true)
+    let w_write = Linear.init(mut store, "${name}.w_write", "model", model_dim, "q_dim", model_dim, true)
+    (w_alpha, w_erase, w_write)
+}
+
 pub fn TransformerBlock.init(mut store: ParamStore, name: str, cfg: GptConfig) -> TransformerBlock needs { Rng } {
-    let head_dim: u64 = cfg.model_dim / cfg.n_heads
-    let is_delta: bool = cfg.mixer is .FixedDeltaNet | .SurpriseDeltaNet
-    let is_gdn2: bool = cfg.mixer is .GatedDeltaNet2 | .SurpriseGdn2
-    let is_linear: bool = is_delta || is_gdn2
-    let eff_kv_heads: u64 = if is_linear { cfg.n_heads } else { cfg.n_kv_heads }
-    let kv_dim: u64 = eff_kv_heads * head_dim
-    let kv_axis: str = if is_linear { "q_dim" } else { "kv_dim" }
-    let attn_norm: RmsNorm = RmsNorm.init(mut store, "${name}.attn_norm", "model", cfg.model_dim, cfg.rms_eps)
-    let wq: Linear = Linear.init(mut store, "${name}.wq", "model", cfg.model_dim, "q_dim", cfg.model_dim, false)
-    let wk: Linear = Linear.init(mut store, "${name}.wk", "model", cfg.model_dim, kv_axis, kv_dim, false)
-    let wv: Linear = Linear.init(mut store, "${name}.wv", "model", cfg.model_dim, kv_axis, kv_dim, false)
-    let wo: Linear = Linear.init(mut store, "${name}.wo", "q_dim", cfg.model_dim, "model", cfg.model_dim, false)
-    let q_norm: ParamId = store.add("${name}.q_norm", Tensor.ones(Shape.d1("head_dim", head_dim)), true)
-    let k_norm: ParamId = store.add("${name}.k_norm", Tensor.ones(Shape.d1("head_dim", head_dim)), true)
+    let head_dim = cfg.model_dim / cfg.n_heads
+    let is_linear = !(cfg.mixer is .CausalGqa)
+    let eff_kv_heads = if is_linear { cfg.n_heads } else { cfg.n_kv_heads }
+    let kv_dim = eff_kv_heads * head_dim
+    let kv_axis = if is_linear { "q_dim" } else { "kv_dim" }
 
-    let delta_beta: Option<ParamId> = if is_delta {
-        .Some(store.add("${name}.delta_beta", Tensor.full(Shape.d1("head", cfg.n_heads), 0.5), true))
-    } else {
-        .None
-    }
-    let delta_decay: Option<ParamId> = if is_delta {
-        .Some(store.add("${name}.delta_decay", Tensor.full(Shape.d1("head", cfg.n_heads), -1.0), true))
-    } else {
-        .None
-    }
-    let delta_thresh: Option<ParamId> = if is_linear {
-        let th: Vec<f32> = Vec.with_capacity(cfg.n_heads)
-        for h in 0..cfg.n_heads {
-            let frac: f32 = if cfg.n_heads > 1 { h.to_f32() / (cfg.n_heads - 1).to_f32() } else { 0.5 }
-            th.push(-1.2 + 2.0 * frac)
+    let attn_norm = RmsNorm.init(mut store, "${name}.attn_norm", "model", cfg.model_dim, cfg.rms_eps)
+    let wq = Linear.init(mut store, "${name}.wq", "model", cfg.model_dim, "q_dim", cfg.model_dim, false)
+    let wk = Linear.init(mut store, "${name}.wk", "model", cfg.model_dim, kv_axis, kv_dim, false)
+    let wv = Linear.init(mut store, "${name}.wv", "model", cfg.model_dim, kv_axis, kv_dim, false)
+    let wo = Linear.init(mut store, "${name}.wo", "q_dim", cfg.model_dim, "model", cfg.model_dim, false)
+    let q_norm = store.add("${name}.q_norm", Tensor.ones(Shape.d1("head_dim", head_dim)), true)
+    let k_norm = store.add("${name}.k_norm", Tensor.ones(Shape.d1("head_dim", head_dim)), true)
+
+    let mixer_params: MixerParams = match cfg.mixer {
+        .CausalGqa => .CausalGqa
+        .FixedDeltaNet => {
+            let beta = store.add("${name}.delta_beta", Tensor.full(Shape.d1("head", cfg.n_heads), 0.5), true)
+            let decay = store.add("${name}.delta_decay", Tensor.full(Shape.d1("head", cfg.n_heads), -1.0), true)
+            .FixedDelta { beta, decay }
         }
-        let th_t: Tensor = Tensor { shape: Shape.d1("head", cfg.n_heads), data: move th }
-        .Some(store.add("${name}.delta_thresh", move th_t, true))
-    } else {
-        .None
-    }
-
-    // Decoupled per-token channel-wise gates for May 2026 Gated DeltaNet-2 (`arXiv:2605.22791`)
-    let w_alpha: Option<Linear> = if is_gdn2 {
-        let la: Linear = Linear.init(mut store, "${name}.w_alpha", "model", cfg.model_dim, "q_dim", cfg.model_dim, true)
-        // Bias alpha toward high retention (~sigmoid(2.0) = 0.88) at init!
-        if la.bias is .Some(b_id) {
-            for elem in mut store.params[b_id.id].data.data { elem = 2.0 }
+        .SurpriseDeltaNet => {
+            let beta = store.add("${name}.delta_beta", Tensor.full(Shape.d1("head", cfg.n_heads), 0.5), true)
+            let decay = store.add("${name}.delta_decay", Tensor.full(Shape.d1("head", cfg.n_heads), -1.0), true)
+            let thresh = init_surprise_thresh(mut store, name, cfg.n_heads)
+            .SurpriseDelta { beta, decay, thresh }
         }
-        .Some(la)
-    } else {
-        .None
-    }
-    let w_erase: Option<Linear> = if is_gdn2 {
-        .Some(Linear.init(mut store, "${name}.w_erase", "model", cfg.model_dim, "q_dim", cfg.model_dim, true))
-    } else {
-        .None
-    }
-    let w_write: Option<Linear> = if is_gdn2 {
-        .Some(Linear.init(mut store, "${name}.w_write", "model", cfg.model_dim, "q_dim", cfg.model_dim, true))
-    } else {
-        .None
+        .GatedDeltaNet2 => {
+            let (w_alpha, w_erase, w_write) = init_gdn2_gates(mut store, name, cfg.model_dim)
+            .GatedDeltaNet2 { w_alpha, w_erase, w_write }
+        }
+        .SurpriseGdn2 => {
+            let (w_alpha, w_erase, w_write) = init_gdn2_gates(mut store, name, cfg.model_dim)
+            let thresh = init_surprise_thresh(mut store, name, cfg.n_heads)
+            .SurpriseGdn2 { w_alpha, w_erase, w_write, thresh }
+        }
     }
 
-    let ffn_norm: RmsNorm = RmsNorm.init(mut store, "${name}.ffn_norm", "model", cfg.model_dim, cfg.rms_eps)
-    let ffn: SwiGlu = SwiGlu.init(mut store, "${name}.ffn", "model", cfg.model_dim, "ff", cfg.ff_dim)
+    let ffn_norm = RmsNorm.init(mut store, "${name}.ffn_norm", "model", cfg.model_dim, cfg.rms_eps)
+    let ffn = SwiGlu.init(mut store, "${name}.ffn", "model", cfg.model_dim, "ff", cfg.ff_dim)
     TransformerBlock {
         attn_norm
         wq
@@ -181,17 +186,11 @@ pub fn TransformerBlock.init(mut store: ParamStore, name: str, cfg: GptConfig) -
         wo
         q_norm
         k_norm
-        delta_beta
-        delta_decay
-        delta_thresh
-        w_alpha
-        w_erase
-        w_write
+        mixer_params
         ffn_norm
         ffn
         n_heads: cfg.n_heads
         n_kv_heads: eff_kv_heads
-        mixer: cfg.mixer
         rope_theta: cfg.rope_theta
         rms_eps: cfg.rms_eps
     }
@@ -204,52 +203,40 @@ pub fn TransformerBlock.forward(
     x: Var
     residual_scale: f32
 ) -> Var needs { Compute } fails { TensorError } {
-    let h: Var = blk.attn_norm.forward(mut tape, vars, x)?
-    let q_raw: Var = blk.wq.forward(mut tape, vars, h)?
-    let k_raw: Var = blk.wk.forward(mut tape, vars, h)?
-    let v: Var = blk.wv.forward(mut tape, vars, h)?
+    let h = blk.attn_norm.forward(mut tape, vars, x)?
+    let q_raw = blk.wq.forward(mut tape, vars, h)?
+    let k_raw = blk.wk.forward(mut tape, vars, h)?
+    let v = blk.wv.forward(mut tape, vars, h)?
 
     // 2026 SLM stability secret: Per-Head QK-Norm BEFORE RoPE / DeltaNet!
-    let q_normed: Var = tape.rms_norm_heads(q_raw, vars[blk.q_norm.id], blk.n_heads, blk.rms_eps)?
-    let k_normed: Var = tape.rms_norm_heads(k_raw, vars[blk.k_norm.id], blk.n_kv_heads, blk.rms_eps)?
+    let q_normed = tape.rms_norm_heads(q_raw, vars[blk.q_norm.id], blk.n_heads, blk.rms_eps)?
+    let k_normed = tape.rms_norm_heads(k_raw, vars[blk.k_norm.id], blk.n_kv_heads, blk.rms_eps)?
 
-    let attn_out: Var = match blk.mixer {
+    let attn_out = match blk.mixer_params {
         .CausalGqa => {
-            let q: Var = tape.rope(q_normed, blk.n_heads, blk.rope_theta)?
-            let k: Var = tape.rope(k_normed, blk.n_kv_heads, blk.rope_theta)?
+            let q = tape.rope(q_normed, blk.n_heads, blk.rope_theta)?
+            let k = tape.rope(k_normed, blk.n_kv_heads, blk.rope_theta)?
             tape.causal_gqa(q, k, v, blk.n_heads, blk.n_kv_heads)?
         }
-        .FixedDeltaNet => {
-            let .Some(b_id) = blk.delta_beta else { fail TensorError.EmptyTensor { op: "delta_beta" } }
-            let .Some(d_id) = blk.delta_decay else { fail TensorError.EmptyTensor { op: "delta_decay" } }
-            let .Some(t_id) = blk.delta_thresh else { fail TensorError.EmptyTensor { op: "delta_thresh" } }
-            tape.delta_attn(q_normed, k_normed, v, vars[b_id.id], vars[d_id.id], vars[t_id.id], blk.n_heads, false)?
+        .FixedDelta { beta, decay } => {
+            let dummy = tape.input("unused_thresh", Tensor.zeros(Shape.d1("head", blk.n_heads)))
+            tape.delta_attn(q_normed, k_normed, v, vars[beta.id], vars[decay.id], dummy, blk.n_heads, false)?
         }
-        .SurpriseDeltaNet => {
-            let .Some(b_id) = blk.delta_beta else { fail TensorError.EmptyTensor { op: "delta_beta" } }
-            let .Some(d_id) = blk.delta_decay else { fail TensorError.EmptyTensor { op: "delta_decay" } }
-            let .Some(t_id) = blk.delta_thresh else { fail TensorError.EmptyTensor { op: "delta_thresh" } }
-            tape.delta_attn(q_normed, k_normed, v, vars[b_id.id], vars[d_id.id], vars[t_id.id], blk.n_heads, true)?
+        .SurpriseDelta { beta, decay, thresh } => {
+            tape.delta_attn(q_normed, k_normed, v, vars[beta.id], vars[decay.id], vars[thresh.id], blk.n_heads, true)?
         }
-        .GatedDeltaNet2 => {
-            let .Some(la) = blk.w_alpha else { fail TensorError.EmptyTensor { op: "w_alpha" } }
-            let .Some(le) = blk.w_erase else { fail TensorError.EmptyTensor { op: "w_erase" } }
-            let .Some(lw) = blk.w_write else { fail TensorError.EmptyTensor { op: "w_write" } }
-            let .Some(t_id) = blk.delta_thresh else { fail TensorError.EmptyTensor { op: "delta_thresh" } }
-            let alpha_r: Var = la.forward(mut tape, vars, h)?
-            let erase_r: Var = le.forward(mut tape, vars, h)?
-            let write_r: Var = lw.forward(mut tape, vars, h)?
-            tape.gdn2_attn(q_normed, k_normed, v, alpha_r, erase_r, write_r, vars[t_id.id], blk.n_heads, false)?
+        .GatedDeltaNet2 { w_alpha, w_erase, w_write } => {
+            let alpha_r = w_alpha.forward(mut tape, vars, h)?
+            let erase_r = w_erase.forward(mut tape, vars, h)?
+            let write_r = w_write.forward(mut tape, vars, h)?
+            let dummy = tape.input("unused_thresh", Tensor.zeros(Shape.d1("head", blk.n_heads)))
+            tape.gdn2_attn(q_normed, k_normed, v, alpha_r, erase_r, write_r, dummy, blk.n_heads, false)?
         }
-        .SurpriseGdn2 => {
-            let .Some(la) = blk.w_alpha else { fail TensorError.EmptyTensor { op: "w_alpha" } }
-            let .Some(le) = blk.w_erase else { fail TensorError.EmptyTensor { op: "w_erase" } }
-            let .Some(lw) = blk.w_write else { fail TensorError.EmptyTensor { op: "w_write" } }
-            let .Some(t_id) = blk.delta_thresh else { fail TensorError.EmptyTensor { op: "delta_thresh" } }
-            let alpha_r: Var = la.forward(mut tape, vars, h)?
-            let erase_r: Var = le.forward(mut tape, vars, h)?
-            let write_r: Var = lw.forward(mut tape, vars, h)?
-            tape.gdn2_attn(q_normed, k_normed, v, alpha_r, erase_r, write_r, vars[t_id.id], blk.n_heads, true)?
+        .SurpriseGdn2 { w_alpha, w_erase, w_write, thresh } => {
+            let alpha_r = w_alpha.forward(mut tape, vars, h)?
+            let erase_r = w_erase.forward(mut tape, vars, h)?
+            let write_r = w_write.forward(mut tape, vars, h)?
+            tape.gdn2_attn(q_normed, k_normed, v, alpha_r, erase_r, write_r, vars[thresh.id], blk.n_heads, true)?
         }
     }
     let proj: Var = blk.wo.forward(mut tape, vars, attn_out)?

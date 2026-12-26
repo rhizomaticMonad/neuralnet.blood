@@ -316,29 +316,37 @@ priv fn train_and_eval_one_seed(
         let t0: u64 = std.perf.now_ns()
         let last_loss: f32 = 0.0
         for step in 1..=spec.opt_steps {
-            accum.zero()
-            let batch_loss_sum: f64 = 0.0
-            for _ in 0..spec.batch_size {
-                let ep: Episode = sample_task_episode(spec.task)
-                tape.reset()
-                store.bind_all_into(mut tape, mut vars)
-                let (lv, hid) = model.forward_hidden(mut tape, vars, ep.inp, 0)?
-                let ce_v: Var = tape.weighted_cross_entropy(lv, ep.tgt, ep.mask)?
-                let total_v: Var = if model.jepa_loss(mut tape, vars, hid)? is .Some(jl) {
-                    tape.add(ce_v, tape.scale(jl, 0.15)?)?
-                } else {
-                    ce_v
+            let batch: GradBatch = accum.begin_batch()
+            let batch_loss_sum: f64 = try {
+                let sum: f64 = 0.0
+                for _ in 0..spec.batch_size {
+                    let ep: Episode = sample_task_episode(spec.task)
+                    tape.reset()
+                    store.bind_all_into(mut tape, mut vars)
+                    let (lv, hid) = model.forward_hidden(mut tape, vars, ep.inp, 0)?
+                    let ce_v: Var = tape.weighted_cross_entropy(lv, ep.tgt, ep.mask)?
+                    let total_v: Var = if model.jepa_loss(mut tape, vars, hid)? is .Some(jl) {
+                        tape.add(ce_v, tape.scale(jl, 0.15)?)?
+                    } else {
+                        ce_v
+                    }
+                    tape.backward(total_v)?
+                    batch.record(mut accum, tape, vars)
+                    sum += tape.scalar_val(ce_v)?.to_f64()
                 }
-                tape.backward(total_v)?
-                accum.add_from(tape, vars)
-                batch_loss_sum += tape.scalar_val(ce_v)?.to_f64()
+                sum
+            } catch {
+                e => {
+                    batch.discard(mut accum)
+                    fail e
+                }
             }
             let opt: AdamWConfig = AdamWConfig {
                 lr: sched.lr_at(step)
                 weight_decay: 0.002
                 grad_clip: 1.5
             }
-            let _ = accum.step_adamw(mut store, opt)
+            let _ = batch.commit_adamw(mut accum, mut store, opt)
             last_loss = (batch_loss_sum / spec.batch_size.to_f64()).to_f32()
         }
         let wall_ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
@@ -356,15 +364,13 @@ priv fn train_and_eval_one_seed(
         }
         let eval_acc: f32 = if eval_total > 0 { eval_correct.to_f32() / eval_total.to_f32() } else { 0.0 }
 
-        // Inspect learned per-head surprise thresholds ONLY for surprise-gated mixers!
+        // Exhaustive sum-type match on `MixerParams` — zero Option unwrapping!
         let learned_thresholds: Vec<f32> = []
-        if spec.mixer is .SurpriseDeltaNet | .SurpriseGdn2 {
-            let last_l: u64 = model.blocks.len() - 1
-            if model.blocks[last_l].delta_thresh is .Some(th_id) {
-                let raw: [f32] = store.params[th_id.id].data.data
-                for h in 0..raw.len() {
-                    learned_thresholds.push(1.0 / (1.0 + std.f32.exp(-raw[h])))
-                }
+        let last_l: u64 = model.blocks.len() - 1
+        if model.blocks[last_l].mixer_params is .SurpriseDelta { thresh, .. } | .SurpriseGdn2 { thresh, .. } {
+            let raw: [f32] = store.params[thresh.id].data.data
+            for h in 0..raw.len() {
+                learned_thresholds.push(1.0 / (1.0 + std.f32.exp(-raw[h])))
             }
         }
 
@@ -405,8 +411,8 @@ pub fn write_experiment_ledger(path: str, records: [SeedRunRecord]) needs { std.
     std.sys.Fs.write_atomic(path, std.bytes.Bytes.into_vec(move out))?
 }
 
-/// Run a multi-seed ablation for one architecture spec, returning `mean ± std` + raw records.
-pub fn run_multi_seed_ablation(
+/// Sequential multi-seed ablation (kept private as single-threaded reference for parallel parity tests).
+priv fn run_multi_seed_ablation(
     spec: AblationSpec
     seeds: [u64]
     mut log_records: Vec<SeedRunRecord>
@@ -451,4 +457,114 @@ pub fn run_multi_seed_ablation(
         mean_ms: sum_ms / n_f
         sample_thresholds: move sample_th
     }
+}
+
+priv struct ParallelJob {
+    spec: AblationSpec
+    seed: u64
+}
+
+priv fn aggregate_seed_records(
+    spec: AblationSpec
+    recs: [SeedRunRecord]
+) -> MultiSeedReport {
+    let n_f = recs.len().to_f64()
+    let sum_acc = 0.0
+    let sum_ms = 0.0
+    let params: u64 = 0
+    let sample_th: Vec<f32> = []
+    for i in 0..recs.len() {
+        params = recs[i].params
+        sum_acc += recs[i].eval_acc.to_f64()
+        sum_ms += recs[i].wall_ms
+        if i == 0 {
+            for j in 0..recs[i].learned_thresholds.len() {
+                sample_th.push(recs[i].learned_thresholds[j])
+            }
+        }
+    }
+    let mean_a = sum_acc / n_f
+    let var_a = 0.0
+    for i in 0..recs.len() {
+        let d = recs[i].eval_acc.to_f64() - mean_a
+        var_a += d * d
+    }
+    MultiSeedReport {
+        label: spec.label.clone()
+        task_name: task_label(spec.task)
+        params
+        n_seeds: recs.len()
+        mean_acc: mean_a.to_f32()
+        std_acc: std.f64.sqrt(var_a / n_f).to_f32()
+        mean_ms: sum_ms / n_f
+        sample_thresholds: move sample_th
+    }
+}
+
+/// Multi-core parallel ablation suite using Blood's structured `std.tasks.par_map` (ADR-09).
+/// Executes all independent `(spec, seed)` training runs concurrently across CPU cores
+/// while preserving bit-identical per-seed `Rng.Seeded` determinism!
+pub fn run_ablation_suite_parallel(
+    specs: [AblationSpec]
+    seeds: [u64]
+    mut log_records: Vec<SeedRunRecord>
+) -> Vec<MultiSeedReport> needs { Compute, std.tasks.Tasks } fails { TensorError } {
+    let n_seeds = seeds.len()
+    let jobs: Vec<ParallelJob> = Vec.with_capacity(specs.len() * n_seeds)
+    for si in 0..specs.len() {
+        for ki in 0..n_seeds {
+            jobs.push(ParallelJob {
+                spec: AblationSpec {
+                    label: specs[si].label.clone()
+                    task: specs[si].task
+                    mixer: specs[si].mixer
+                    n_layers: specs[si].n_layers
+                    n_loops: specs[si].n_loops
+                    use_infiloop: specs[si].use_infiloop
+                    use_jepa: specs[si].use_jepa
+                    opt_steps: specs[si].opt_steps
+                    batch_size: specs[si].batch_size
+                    eval_episodes: specs[si].eval_episodes
+                }
+                seed: seeds[ki]
+            })
+        }
+    }
+
+    let results: Vec<Result<SeedRunRecord, TensorError>> = std.tasks.par_map(jobs) { job =>
+        try { train_and_eval_one_seed(job.spec, job.seed)? }
+    }
+
+    let flat: Vec<SeedRunRecord> = Vec.with_capacity(results.len())
+    for res in move results {
+        let rec = res?
+        flat.push(move rec)
+    }
+
+    let reports: Vec<MultiSeedReport> = Vec.with_capacity(specs.len())
+    for si in 0..specs.len() {
+        let start = si * n_seeds
+        let group: Vec<SeedRunRecord> = Vec.with_capacity(n_seeds)
+        for ki in 0..n_seeds {
+            let r: view SeedRunRecord = flat[start + ki]
+            let th_copy: Vec<f32> = [x for x in r.learned_thresholds]
+            let copy_rec = SeedRunRecord {
+                label: r.label.clone()
+                task_name: r.task_name.clone()
+                seed: r.seed
+                params: r.params
+                steps: r.steps
+                eval_acc: r.eval_acc
+                final_loss: r.final_loss
+                wall_ms: r.wall_ms
+                learned_thresholds: move th_copy
+            }
+            group.push(move copy_rec)
+        }
+        reports.push(aggregate_seed_records(specs[si], group))
+    }
+    for rec in move flat {
+        log_records.push(move rec)
+    }
+    reports
 }

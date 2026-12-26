@@ -139,3 +139,31 @@ and clean artifact seams into [../aimodel.blood](../../aimodel.blood/docs/ARCHIT
 - **Consequences:** Each piece evolves independently on its own schedule without breaking
   the others, and every trained artifact carries a self-contained `lineage.json` linking
   `git_commit` -> `corpus_sha256` -> `adapter.safetensors` -> `eval_report.json`.
+
+## ADR-09: Idiomatic Blood Architecture (`v0.9` — Sum Types, Linear Protocols & `PoolTasks`)
+- **Status:** Accepted (`v0.9`)
+- **Context:** Auditing `neuralnet.blood` against Blood's native strengths revealed four
+  previous-language smells carried over from Python/C/Rust: (1) `TransformerBlock` used
+  6 separate `Option<...>` fields alongside `MixerKind` (making invalid combinations
+  representable and allocating unused `delta_thresh` params for `GatedDeltaNet-2`);
+  (2) `GradAccum` and `KvCache` branching relied on caller discipline to call `.zero()`,
+  `.step_adamw()`, or `.rewind()`; (3) multi-seed ablations ran sequentially on 1 of 12
+  CPU threads; and (4) `compute.blood` omitted Blood's tuned-kernel linkage header.
+- **Decision:** Adopt four Blood-native patterns across the core engine:
+  1. **Illegal-state-free sum types (`MixerParams`):** Replace `MixerKind` + 6 `Option`
+     fields on `TransformerBlock` with a single `MixerParams` enum carrying exact
+     per-mixer parameter handles — zero runtime `Option` unwrapping in `forward`, zero
+     wasted parameters.
+  2. **Compile-time `linear struct` protocols (`GradBatch` & `KvBranchGuard`):** Opening
+     a mini-batch (`accum.begin_batch()`) or KV speculative branch (`cache.begin_branch()`)
+     returns a `linear struct` that the Blood compiler forces you to consume exactly once
+     (`commit_adamw`/`discard`, `commit`/`rewind`).
+  3. **Structured multi-core parallelism (`std.tasks.par_map` over `PoolTasks`):** Run all
+     independent `(architecture, seed)` training runs concurrently across CPU cores while
+     preserving exact per-seed `Rng.Seeded` determinism.
+  4. **Blood Tuned Kernel header (`// Kernel:`, `// Reference:`, `// Test:`)** linking our
+     4×16 AVX2 micro-kernel directly to its scalar reference and parity test.
+- **Consequences:** Cleaner code, stronger compile-time guarantees (impossible to leak a
+  gradient batch, leak a KV branch, or construct a half-wired mixer), and multi-core
+  wall-clock speedups on local CPU research runs.
+

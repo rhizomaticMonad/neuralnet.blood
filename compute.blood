@@ -1,10 +1,13 @@
+// Kernel: Compute.Simd uses a 4x16 std.simd.f32x8 FMA micro-kernel for matmul and transposed matmul-add.
+// Reference: compute.blood#Compute.Cpu
+// Test: neuralnet_tests.blood#Compute.Simd matches Compute.Cpu exactly across all elementwise and matmul ops
 namespace neuralnet
 
 /// Zero-allocation slice-based compute service.
 /// Every op writes directly into caller-owned slab slices (`mut [f32]`), enabling
 /// zero-heap-allocation training loops AND clean backend swapping (`Cpu` / `Simd` / `Blas` / `Cuda`)
 /// plus stackable middleware (`NanGuard`, `Profile`) via `provide { ... }`.
-pub service Compute default Compute.Simd {
+pub shareable service Compute default Compute.Simd {
     fn add_into(a: [f32], b: [f32], mut out: [f32]) fails { TensorError };
     fn sub_into(a: [f32], b: [f32], mut out: [f32]) fails { TensorError };
     fn mul_into(a: [f32], b: [f32], mut out: [f32]) fails { TensorError };

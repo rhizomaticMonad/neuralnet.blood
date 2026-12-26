@@ -86,6 +86,28 @@ pub fn KvCache.rewind(mut c: KvCache, prefix_len: u64, prev_tok: u64) {
     }
 }
 
+/// Compile-time linear KV-Cache branch guard (ADR-09).
+/// Opening a speculative/agent branch via `cache.begin_branch()` returns a `linear struct`
+/// that the Blood compiler forces you to explicitly `commit()` or `rewind(mut cache)` —
+/// making leaked speculative prefix tokens impossible at compile time (O(1), zero allocs)!
+pub linear struct KvBranchGuard {
+    pub saved_len: u64
+    pub saved_prev_tok: u64
+}
+
+pub fn KvCache.begin_branch(c: KvCache) -> KvBranchGuard {
+    KvBranchGuard { saved_len: c.seq_len, saved_prev_tok: c.prev_tok }
+}
+
+pub fn KvBranchGuard.commit(move g: KvBranchGuard) {
+    let KvBranchGuard { .. } = move g
+}
+
+pub fn KvBranchGuard.rewind(move g: KvBranchGuard, mut c: KvCache) {
+    let KvBranchGuard { saved_len, saved_prev_tok } = move g
+    c.rewind(saved_len, saved_prev_tok)
+}
+
 /// Save a portable snapshot of the current prefix KV state.
 pub fn KvCache.snapshot(c: KvCache) -> KvSnapshot {
     let per_slot_live: u64 = c.seq_len * c.kv_dim
