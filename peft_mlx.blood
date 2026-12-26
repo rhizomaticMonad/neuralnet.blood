@@ -57,17 +57,34 @@ pub fn transpose_2d_raw(src: [u8], rows: u64, cols: u64, itemsize: u64) -> Vec<u
             msg: "expected $expected bytes for [${rows}, ${cols}] x ${itemsize}B, got ${src.len}"
         }
     }
-    let out: Vec<u8> = Vec.filled(expected, 0u8)
+    let out: Vec<u8> = Vec.zeroed_u8(expected)
     let row_stride: u64 = cols * itemsize
     let out_row_stride: u64 = rows * itemsize
-    for r in 0..rows {
-        let r_base: u64 = r * row_stride
-        let r_off: u64 = r * itemsize
-        for c in 0..cols {
-            let s_idx: u64 = r_base + c * itemsize
-            let d_idx: u64 = c * out_row_stride + r_off
-            for b in 0..itemsize {
-                out[d_idx + b] = src[s_idx + b]
+    {
+        let dst: [u8] = out.slice_mut(0, expected)
+        if itemsize == 4 {
+            for r in 0..rows {
+                let r_base: u64 = r * row_stride
+                let r_off: u64 = r * 4
+                for c in 0..cols { std.bytes.store_u32_le_slice(mut dst, c * out_row_stride + r_off, std.bytes.load_u32_le(src, r_base + c * 4)) }
+            }
+        } else if itemsize == 2 {
+            for r in 0..rows {
+                let r_base: u64 = r * row_stride
+                let r_off: u64 = r * 2
+                for c in 0..cols { std.bytes.store_u16_le_slice(mut dst, c * out_row_stride + r_off, std.bytes.load_u16_le(src, r_base + c * 2)) }
+            }
+        } else {
+            for r in 0..rows {
+                let r_base: u64 = r * row_stride
+                let r_off: u64 = r * itemsize
+                for c in 0..cols {
+                    let s_idx: u64 = r_base + c * itemsize
+                    let d_idx: u64 = c * out_row_stride + r_off
+                    for b in 0..itemsize {
+                        dst[d_idx + b] = src[s_idx + b]
+                    }
+                }
             }
         }
     }
@@ -163,13 +180,16 @@ pub fn parse_raw_safetensors(blob: [u8]) -> Vec<RawStTensor> fails { PeftMlxErro
         if off1 < off0 || data_start + off1 > blob.len {
             fail PeftMlxError.BadHeader { msg: "out-of-bounds offsets [$off0, $off1] for $name" }
         }
-        let data: Vec<u8> = Vec.with_capacity(off1 - off0)
-        for bi in (data_start + off0)..(data_start + off1) {
-            data.push(blob[bi])
-        }
+        let data: Vec<u8> = copy_u8_slice(blob[(data_start + off0)..(data_start + off1)])
         out.push(RawStTensor { name, dtype, shape, data })
     }
     out
+}
+
+priv fn copy_u8_slice(src: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len)
+    b.push_bytes(src)
+    std.bytes.Bytes.into_vec(move b)
 }
 
 /// Encode raw tensors into an 8-byte-aligned Safetensors binary buffer.
@@ -396,13 +416,13 @@ pub fn verify_peft_mlx_f32_parity(peft_blob: [u8], mlx_blob: [u8], cfg: PeftConf
 }
 
 /// Parse PEFT `adapter_config.json` into a `PeftConfig`.
-pub fn parse_peft_config_json(raw_json: str) -> PeftConfig {
-    let raw_b: Vec<u8> = std.bytes.of_str(raw_json)
-    let cur: std.json.Cursor = std.json.Cursor.new(raw_b.view_of())
-    let r: u64 = (try { cur.u64_or("r", 16)? }).ok() ?? 16
-    let alpha: f64 = (try { cur.f64_or("lora_alpha", (r * 2).to_f64())? }).ok() ?? (r * 2).to_f64()
-    let drop: f64 = (try { cur.f64_or("lora_dropout", 0.0)? }).ok() ?? 0.0
-    let base: str = (try { cur.str_or("base_model_name_or_path", "")? }).ok() ?? ""
+pub fn parse_peft_config_json(raw_json: str) -> PeftConfig fails { PeftMlxError } {
+    let raw_b: [u8] = raw_json
+    let cur: std.json.Cursor = std.json.Cursor.new(raw_b)
+    let r: u64 = cur.u64_or("r", 16) catch { std.json.Bad { .. } => fail PeftMlxError.BadHeader { msg: "malformed adapter_config.json" } }
+    let alpha: f64 = cur.f64_or("lora_alpha", (r * 2).to_f64()) catch { std.json.Bad { .. } => fail PeftMlxError.BadHeader { msg: "malformed adapter_config.json" } }
+    let drop: f64 = cur.f64_or("lora_dropout", 0.0) catch { std.json.Bad { .. } => fail PeftMlxError.BadHeader { msg: "malformed adapter_config.json" } }
+    let base: str = cur.str_or("base_model_name_or_path", "") catch { std.json.Bad { .. } => fail PeftMlxError.BadHeader { msg: "malformed adapter_config.json" } }
     PeftConfig { r, lora_alpha: alpha, lora_dropout: drop, base_model: base }
 }
 
@@ -414,11 +434,11 @@ pub fn convert_peft_dir_to_mlx(peft_dir: str, mlx_out_dir: str) -> MlxConverted 
     let blob: Vec<u8> = std.sys.Fs.read(st_path) catch {
         std.sys.IoError { .. } => fail PeftMlxError.Io { msg: "could not read $st_path" }
     }
-    let cfg_txt: str = try { std.sys.Fs.read_text(cfg_path)? } catch {
-        std.sys.IoError { .. } => "{}"
-        std.Malformed { .. } => "{}"
+    let cfg_txt: str = std.sys.Fs.read_text(cfg_path) catch {
+        std.sys.IoError { .. } => fail PeftMlxError.Io { msg: "could not read $cfg_path" }
+        std.Malformed { .. } => fail PeftMlxError.BadHeader { msg: "invalid utf8 in $cfg_path" }
     }
-    let cfg: PeftConfig = parse_peft_config_json(cfg_txt)
+    let cfg: PeftConfig = parse_peft_config_json(cfg_txt)?
     let conv: MlxConverted = convert_peft_bytes_to_mlx(blob.view_of(), cfg)?
     std.sys.Fs.make_dir_all(mlx_out_dir) catch {
         std.sys.IoError { .. } => fail PeftMlxError.Io { msg: "could not mkdir $mlx_out_dir" }

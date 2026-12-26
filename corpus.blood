@@ -132,35 +132,20 @@ pub fn build_personal_mind_blood(spec: PersonalBuildSpec) -> MindSummary needs {
 
     // Incremental append: load existing passages.jsonl if requested
     let p_jsonl_path: str = std.path.join(mind_dir, "passages.jsonl")
-    let prev_exists: bool = (try { std.sys.Fs.exists(p_jsonl_path)? }).ok() ?? false
+    let prev_exists: bool = std.sys.Fs.exists(p_jsonl_path) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "could not stat $p_jsonl_path" }
+    }
     if append && prev_exists {
-        let prev_txt: str = (try { std.sys.Fs.read_text(p_jsonl_path)? }).ok() ?? ""
-        for ln in prev_txt.lines() {
-            let t: str = ln.trim()
-            if t.is_empty() { continue }
-            let lb: Vec<u8> = std.bytes.of_str(t)
-            let c: std.json.Cursor = std.json.Cursor.new(lb.view_of())
-            let txt: str = (try { c.str_or("text", "")? }).ok() ?? ""
-            if txt.is_empty() { continue }
-            let fb_sha: str = sha256_hex(std.bytes.of_str(txt).view_of())
-            let sha: str = (try { c.str_or("sha256", fb_sha)? }).ok() ?? fb_sha
-            if seen_hashes.insert(sha.clone()) {
-                let work: str = (try { c.str_or("work_title", "Voice Note")? }).ok() ?? "Voice Note"
-                let pidx: u64 = (try { c.u64_or("para_idx", witnesses.len() + 1)? }).ok() ?? (witnesses.len() + 1)
-                let fb_urn: str = make_witness_urn(mind_id, work, pidx)
-                witnesses.push(Witness {
-                    urn: (try { c.str_or("urn", fb_urn)? }).ok() ?? fb_urn
-                    work_title: work
-                    section: (try { c.str_or("section", "Journal")? }).ok() ?? "Journal"
-                    para_idx: pidx
-                    genre: .VoiceNote
-                    created_at: (try { c.str_or("created_at", "")? }).ok() ?? ""
-                    word_count: (try { c.u64_or("word_count", count_words(txt))? }).ok() ?? count_words(txt)
-                    sha256: sha
-                    source_url: (try { c.str_or("source_url", "local://personal")? }).ok() ?? "local://personal"
-                    license: "Personal / Private"
-                    text: txt
-                })
+        let prev_txt: str = std.sys.Fs.read_text(p_jsonl_path) catch {
+            std.sys.IoError { .. } => fail MindError.Io { msg: "could not read $p_jsonl_path" }
+            std.Malformed { .. } => fail MindError.BadJson { msg: "invalid utf8 in existing passages.jsonl" }
+        }
+        let pdefaults: WitnessDefaults = WitnessDefaults { default_work: "Voice Note", section: "Journal", source_url: "local://personal", license: "Personal / Private", preserve_lb: false, force_voice_note: true }
+        for ln in prev_txt.lines_views() {
+            let w_opt: Option<Witness> = parse_witness_line(ln, mind_id, pdefaults, witnesses.len() + 1)?
+            let .Some(w) = w_opt else { continue }
+            if seen_hashes.insert_str_view(w.sha256) {
+                witnesses.push(move w)
             }
         }
     }
@@ -173,19 +158,21 @@ pub fn build_personal_mind_blood(spec: PersonalBuildSpec) -> MindSummary needs {
         let bname: str = basename_of(fpath)
         let title: str = strip_ext(bname).replace("_", " ").replace("-", " ")
         let created_at: str = extract_iso_date_from_name(bname)
+        let source_url: str = "local://${bname}"
 
         // Split paragraphs on blank lines; keep >= 2-word spoken aphorisms!
         let cur_para: str = ""
         let pidx: u64 = 0
-        for line in raw.lines() {
-            let trimmed: str = line.trim()
+        for line in raw.lines_views() {
+            let trimmed: view str = line.trim_view()
             if trimmed.is_empty() {
                 if !cur_para.is_empty() {
-                    let wc: u64 = count_words(cur_para)
+                    let para: str = std.mem.take(mut cur_para)
+                    let wc: u64 = count_words(para)
                     if wc >= 2 {
                         pidx += 1
-                        let sha: str = sha256_hex(std.bytes.of_str(ascii_lower(cur_para)).view_of())
-                        if seen_hashes.insert(sha.clone()) {
+                        let sha: str = sha256_hex_lower(para)
+                        if seen_hashes.insert_str_view(sha) {
                             witnesses.push(Witness {
                                 urn: make_witness_urn(mind_id, title, pidx)
                                 work_title: title.clone()
@@ -195,13 +182,12 @@ pub fn build_personal_mind_blood(spec: PersonalBuildSpec) -> MindSummary needs {
                                 created_at: created_at.clone()
                                 word_count: wc
                                 sha256: sha
-                                source_url: "local://${bname}"
+                                source_url: source_url.clone()
                                 license: "Personal / Private"
-                                text: cur_para.clone()
+                                text: para
                             })
                         }
                     }
-                    cur_para = ""
                 }
             } else {
                 if !cur_para.is_empty() { cur_para.push(" ") }
@@ -209,11 +195,12 @@ pub fn build_personal_mind_blood(spec: PersonalBuildSpec) -> MindSummary needs {
             }
         }
         if !cur_para.is_empty() {
-            let wc: u64 = count_words(cur_para)
+            let para: str = std.mem.take(mut cur_para)
+            let wc: u64 = count_words(para)
             if wc >= 2 {
                 pidx += 1
-                let sha: str = sha256_hex(std.bytes.of_str(ascii_lower(cur_para)).view_of())
-                if seen_hashes.insert(sha.clone()) {
+                let sha: str = sha256_hex_lower(para)
+                if seen_hashes.insert_str_view(sha) {
                     witnesses.push(Witness {
                         urn: make_witness_urn(mind_id, title, pidx)
                         work_title: title.clone()
@@ -223,9 +210,9 @@ pub fn build_personal_mind_blood(spec: PersonalBuildSpec) -> MindSummary needs {
                         created_at: created_at.clone()
                         word_count: wc
                         sha256: sha
-                        source_url: "local://${bname}"
+                        source_url: source_url.clone()
                         license: "Personal / Private"
-                        text: cur_para
+                        text: para
                     })
                 }
             }
@@ -240,26 +227,26 @@ pub fn build_personal_mind_blood(spec: PersonalBuildSpec) -> MindSummary needs {
     let corpus_b: std.bytes.Bytes = std.bytes.Bytes.new()
     let p_jsonl_b: std.bytes.Bytes = std.bytes.Bytes.new()
     let total_words: u64 = 0
-    for w in witnesses {
-        total_words += w.word_count
-        corpus_b.push_str(w.text)
+    for wi in 0..witnesses.len() {
+        total_words += witnesses[wi].word_count
+        corpus_b.push_str(witnesses[wi].text)
         corpus_b.push_str("\n\n")
-        let jw: std.json.Writer = std.json.Writer.new()
+        let jw: std.json.Writer = std.json.Writer.from_bytes(move p_jsonl_b)
         jw.begin_object()
         jw.field_str("mind_id", mind_id)
-        jw.field_str("urn", w.urn)
-        jw.field_str("work_title", w.work_title)
-        jw.field_str("section", w.section)
-        jw.field_u64("para_idx", w.para_idx)
+        jw.field_str("urn", witnesses[wi].urn)
+        jw.field_str("work_title", witnesses[wi].work_title)
+        jw.field_str("section", witnesses[wi].section)
+        jw.field_u64("para_idx", witnesses[wi].para_idx)
         jw.field_str("genre", "voice_note")
-        jw.field_str("created_at", w.created_at)
-        jw.field_u64("word_count", w.word_count)
-        jw.field_str("sha256", w.sha256)
-        jw.field_str("source_url", w.source_url)
-        jw.field_str("license", w.license)
-        jw.field_str("text", w.text)
+        jw.field_str("created_at", witnesses[wi].created_at)
+        jw.field_u64("word_count", witnesses[wi].word_count)
+        jw.field_str("sha256", witnesses[wi].sha256)
+        jw.field_str("source_url", witnesses[wi].source_url)
+        jw.field_str("license", witnesses[wi].license)
+        jw.field_str("text", witnesses[wi].text)
         jw.end_object()
-        p_jsonl_b.push_bytes(jw.finish_bytes().view_of())
+        p_jsonl_b = jw.finish_bytes()
         p_jsonl_b.push_byte('\n')
     }
     let corpus_sha: str = sha256_hex(corpus_b.view_of())
@@ -315,9 +302,11 @@ pub fn audit_mind_blood(mind_dir: str) -> AuditReport needs { std.sys.Fs } fails
         std.sys.IoError { .. } => fail MindError.Io { msg: "missing manifest.json in $mind_dir" }
         std.Malformed { .. } => fail MindError.BadJson { msg: "bad utf8 manifest.json" }
     }
-    let mb: Vec<u8> = std.bytes.of_str(man_txt)
-    let mc: std.json.Cursor = std.json.Cursor.new(mb.view_of())
-    let mind_id: str = mc.str_or("mind_id", basename_of(mind_dir)) catch { std.json.Bad { .. } => basename_of(mind_dir) }
+    let mb: [u8] = man_txt
+    let mc: std.json.Cursor = std.json.Cursor.new(mb)
+    let mind_id: str = mc.str_or("mind_id", basename_of(mind_dir)) catch {
+        std.json.Bad { .. } => fail MindError.BadJson { msg: "malformed manifest.json in $mind_dir" }
+    }
 
     let p_txt: str = std.sys.Fs.read_text(std.path.join(mind_dir, "passages.jsonl")) catch {
         std.sys.IoError { .. } => fail MindError.Io { msg: "missing passages.jsonl in $mind_dir" }
@@ -328,20 +317,24 @@ pub fn audit_mind_blood(mind_dir: str) -> AuditReport needs { std.sys.Fs } fails
     let leaks: u64 = 0
     let ocr_hits: u64 = 0
 
-    for ln in p_txt.lines() {
-        let t: str = ln.trim()
+    for ln in p_txt.lines_views() {
+        let t: view str = ln.trim_view()
         if t.is_empty() { continue }
-        let lb: Vec<u8> = std.bytes.of_str(t)
-        let lc: std.json.Cursor = std.json.Cursor.new(lb.view_of())
-        let txt: str = (try { lc.str_or("text", "")? }).ok() ?? ""
+        let lc: std.json.Cursor = std.json.Cursor.new(t)
+        let txt: str = lc.str_or("text", "") catch {
+            std.json.Bad { .. } => fail MindError.BadJson { msg: "malformed JSON in passages.jsonl" }
+        }
         if txt.is_empty() { continue }
-        let wc: u64 = (try { lc.u64_or("word_count", count_words(txt))? }).ok() ?? count_words(txt)
+        let wc_opt: Option<u64> = lc.opt_u64("word_count") catch {
+            std.json.Bad { .. } => fail MindError.BadJson { msg: "malformed JSON in passages.jsonl" }
+        }
+        let wc: u64 = if wc_opt is .Some(v) { v } else { count_words(txt) }
         lengths.push(wc)
         total_words += wc
-        let low: str = ascii_lower(txt)
-        for m in BOILERPLATE_MARKERS {
-            if low.contains(m) { leaks += 1; break }
-        }
+        let leaked: bool = for m in BOILERPLATE_MARKERS {
+            if text_contains_fold(txt, m) { break true }
+        } else { false }
+        if leaked { leaks += 1 }
         // OCR corruption signal: replacement char U+FFFD (EF BF BD) or control chars
         if txt.contains("\u{FFFD}") { ocr_hits += 1 }
     }
@@ -405,17 +398,17 @@ pub fn sync_results_blood(
 
     for src in all_files {
         if !is_allowed_sync_ext(src) { continue }
-        let st_opt: Option<std.sys.Stat> = (try { std.sys.Fs.lstat(src)? }).ok()
-        if st_opt is .Some(st) {
-            if st.len > 5_242_880 { continue }
+        let st: std.sys.Stat = std.sys.Fs.lstat(src) catch {
+            std.sys.IoError { .. } => fail MindError.Io { msg: "could not stat $src" }
         }
-        // Privacy Data Diode check!
+        if st.len > 5_242_880 { continue }
+        // Privacy Data Diode check (fail closed on denied; fail loud on corrupt/untagged data).
         let allowed: bool = try {
             assert_public_export_allowed(src, "blood mind sync")?
             true
         } catch {
             MindError.PrivacyDiodeDenied { .. } => false
-            MindError.BadCartridge { .. } | MindError.Sqlite { .. } | MindError.Io { .. } | MindError.BadJson { .. } | MindError.Peft { .. } => true
+            e => fail e
         }
         if !allowed {
             blocked += 1
@@ -431,11 +424,15 @@ pub fn sync_results_blood(
         let dst: str = std.path.join(dest_dir, rel)
 
         let src_bytes: Vec<u8> = std.sys.Fs.read(src) catch {
-            std.sys.IoError { .. } => continue
+            std.sys.IoError { .. } => fail MindError.Io { msg: "could not read $src" }
         }
-        let dst_exists: bool = (try { std.sys.Fs.exists(dst)? }).ok() ?? false
+        let dst_exists: bool = std.sys.Fs.exists(dst) catch {
+            std.sys.IoError { .. } => fail MindError.Io { msg: "could not stat $dst" }
+        }
         if dst_exists {
-            let dst_bytes: Vec<u8> = std.sys.Fs.read(dst) catch { std.sys.IoError { .. } => [] }
+            let dst_bytes: Vec<u8> = std.sys.Fs.read(dst) catch {
+                std.sys.IoError { .. } => fail MindError.Io { msg: "could not read $dst" }
+            }
             if sha256_hex(src_bytes.view_of()) == sha256_hex(dst_bytes.view_of()) {
                 unchanged += 1
                 continue

@@ -280,3 +280,52 @@ test "Blood .mind bsqlite cartridge, Data Diode, Personal aphorisms, BagIt, Witn
     assert run_ok.is_some()
     }
 }
+
+test "pack_mind_dir batches >2k witnesses, escapes apostrophes, dedups URNs, rejects bad JSON" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("nn_pack_")?
+        let root: str = td.path().clone()
+        let run_ok: Option<()> = try {
+        let mind_dir: str = std.path.join(root, "big")
+        std.sys.Fs.make_dir_all(mind_dir)?
+        let man: str = "{\"mind_id\":\"bigmind\",\"display_name\":\"Big\",\"tradition\":\"\",\"voice_notes\":\"\",\"trust_domain\":\"PUBLIC\",\"preserve_linebreaks\":false,\"stats\":{\"corpus_sha256\":\"abc\"}}"
+        std.sys.Fs.write_atomic(std.path.join(mind_dir, "manifest.json"), std.bytes.of_str(man).view_of())?
+        let rows: std.bytes.Bytes = std.bytes.Bytes.with_capacity(300_000)
+        let variants: [str; 4] = ["alpha", "beta", "gamma", "delta"]
+        for i in 0..2050 {
+            rows.push_str("{\"work_title\":\"King's Novel\",\"section\":\"S\",\"para_idx\":${i + 1},\"genre\":\"essay\",\"created_at\":\"\",\"word_count\":6,\"sha256\":\"h${i}\",\"source_url\":\"\",\"license\":\"\",\"text\":\"don't stop king's dream ${variants[i % 4]} house\"}\n")
+        }
+        rows.push_str("{\"urn\":\"urn:dup:1\",\"work_title\":\"Dup\",\"section\":\"D\",\"para_idx\":1,\"genre\":\"essay\",\"created_at\":\"\",\"word_count\":3,\"sha256\":\"d1\",\"source_url\":\"\",\"license\":\"\",\"text\":\"unique duplicate marker alpha\"}\n")
+        rows.push_str("{\"urn\":\"urn:dup:1\",\"work_title\":\"Dup\",\"section\":\"D\",\"para_idx\":2,\"genre\":\"essay\",\"created_at\":\"\",\"word_count\":3,\"sha256\":\"d2\",\"source_url\":\"\",\"license\":\"\",\"text\":\"unique duplicate marker beta\"}\n")
+        std.sys.Fs.write_atomic(std.path.join(mind_dir, "passages.jsonl"), rows.view_of())?
+        let out_path: str = std.path.join(root, "big.mind")
+        let sum: MindSummary = pack_mind_dir_to_cartridge(mind_dir, out_path, .None, "base")?
+        assert sum.witnesses == 2052 && sum.centroid_terms > 0 && sum.centroid_terms <= 1200
+        let insp: MindSummary = inspect_mind_cartridge(out_path)?
+        assert insp.witnesses == 2052 && insp.centroid_terms == sum.centroid_terms
+
+        let hits: Vec<WitnessHit> = retrieve_witnesses_mind(out_path, "don't king's dream", 5, false, 0.0)?
+        assert !hits.is_empty()
+        let dup_hits: Vec<WitnessHit> = retrieve_witnesses_mind(out_path, "unique duplicate marker", 5, false, 0.0)?
+        assert dup_hits.len() == 2
+        let routed: Vec<RouteResult> = route_across_cartridges("don't king's dream house", [out_path.clone()], 0.55)?
+        assert routed.len() == 1 && routed[0].mind_id == "bigmind"
+
+        let bad_dir: str = std.path.join(root, "bad")
+        std.sys.Fs.make_dir_all(bad_dir)?
+        std.sys.Fs.write_atomic(std.path.join(bad_dir, "manifest.json"), std.bytes.of_str(man).view_of())?
+        std.sys.Fs.write_atomic(std.path.join(bad_dir, "passages.jsonl"), std.bytes.of_str("{\"text\": broken\n").view_of())?
+        let bad_rejected: bool = try {
+            let _ = pack_mind_dir_to_cartridge(bad_dir, std.path.join(root, "bad.mind"), .None, "base")?
+            false
+        } catch {
+            MindError.BadJson { .. } => true
+            MindError.PrivacyDiodeDenied { .. } | MindError.BadCartridge { .. } | MindError.Sqlite { .. } | MindError.Io { .. } | MindError.Peft { .. } => false
+        }
+        assert bad_rejected
+        ()
+        }
+        td.close()?
+        assert run_ok.is_some()
+    }
+}

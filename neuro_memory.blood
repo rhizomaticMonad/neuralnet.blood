@@ -48,14 +48,9 @@ pub struct FastWeightMemory {
 
 pub fn FastWeightMemory.new(d_k: u64, d_v: u64, rule: MemoryRule) -> FastWeightMemory {
     let n: u64 = d_k * d_v
-    let weights: Vec<f32> = Vec.with_capacity(n)
-    for _ in 0..n { weights.push(0.0) }
-    let v_hat: Vec<f32> = Vec.with_capacity(d_v)
-    let err: Vec<f32> = Vec.with_capacity(d_v)
-    for _ in 0..d_v {
-        v_hat.push(0.0)
-        err.push(0.0)
-    }
+    let weights: Vec<f32> = Vec.filled(n, 0.0)
+    let v_hat: Vec<f32> = Vec.filled(d_v, 0.0)
+    let err: Vec<f32> = Vec.filled(d_v, 0.0)
     FastWeightMemory {
         d_k
         d_v
@@ -241,8 +236,7 @@ pub fn run_memory_interference_experiment(
     }
 
     // Phase 3: Measure recall on rare facts (2..n_facts) and all facts (0..n_facts)
-    let pred: Vec<f32> = Vec.with_capacity(dim)
-    for _ in 0..dim { pred.push(0.0) }
+    let pred: Vec<f32> = Vec.filled(dim, 0.0)
     let cos_rare_sum: f64 = 0.0
     let mse_rare_sum: f64 = 0.0
     let cos_all_sum: f64 = 0.0

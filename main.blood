@@ -62,44 +62,30 @@ priv const MHC_INIT_STREAMS: [f32; 16] = [
     0.2, -0.8, 2.5, 1.0, 1.1, 0.9, -0.4, 0.6
 ]
 
-priv fn fmt_fixed4(x: f32) -> str {
-    let neg: bool = x < 0.0
-    let ax: f64 = if neg { (-x).to_f64() } else { x.to_f64() }
-    let scaled: u64 = (ax * 10000.0 + 0.5).to_u64()
-    let whole: u64 = scaled / 10000
-    let frac: u64 = scaled % 10000
-    let out: str = if neg { "-" } else { "" }
-    std.text.push_u64(mut out, whole)
-    out.push(".")
-    if frac < 1000 { out.push("0") }
-    if frac < 100 { out.push("0") }
-    if frac < 10 { out.push("0") }
-    std.text.push_u64(mut out, frac)
-    out
-}
-
-priv fn fmt_fixed2(x: f64) -> str {
+priv fn fmt_fixed(x: f64, decimals: u64) -> str {
     let neg: bool = x < 0.0
     let ax: f64 = if neg { -x } else { x }
-    let scaled: u64 = (ax * 100.0 + 0.5).to_u64()
-    let whole: u64 = scaled / 100
-    let frac: u64 = scaled % 100
+    let scale: u64 = if decimals == 4 { 10000 } else if decimals == 2 { 100 } else { 10 }
+    let scaled: u64 = (ax * scale.to_f64() + 0.5).to_u64()
+    let whole: u64 = scaled / scale
+    let frac: u64 = scaled % scale
     let out: str = if neg { "-" } else { "" }
     std.text.push_u64(mut out, whole)
     out.push(".")
-    if frac < 10 { out.push("0") }
+    let div: u64 = scale / 10
+    while div > 1 {
+        if frac < div { out.push("0") }
+        div /= 10
+    }
     std.text.push_u64(mut out, frac)
     out
 }
 
+priv fn fmt_fixed4(x: f32) -> str { fmt_fixed(x.to_f64(), 4) }
+priv fn fmt_fixed2(x: f64) -> str { fmt_fixed(x, 2) }
+
 priv fn fmt_pct(x: f32) -> str {
-    let scaled: u64 = (x.to_f64() * 1000.0 + 0.5).to_u64()
-    let whole: u64 = scaled / 10
-    let tenths: u64 = scaled % 10
-    let out: str = ""
-    std.text.push_u64(mut out, whole)
-    out.push(".")
-    std.text.push_u64(mut out, tenths)
+    let out: str = fmt_fixed(x.to_f64() * 100.0, 1)
     out.push("%")
     out
 }
@@ -418,8 +404,7 @@ Blood runs local reasoning cores with RoPE, GQA, Engram, and Muon.
         }
         // Also exercise multi-byte BPE grammar masking + trained MiniGpt constrained JSON decoding!
         let j_bpe: CompactBpe = CompactBpe.from_text("{\"tool\":\"calc\",\"val\":42}", 8)
-        let bpe_logits: Vec<f32> = Vec.with_capacity(j_bpe.vocab_size)
-        for _ in 0..j_bpe.vocab_size { bpe_logits.push(0.0) }
+        let bpe_logits: Vec<f32> = Vec.filled(j_bpe.vocab_size, 0.0)
         let bpe_fsm: JsonFsm = JsonFsm.new(2, 2, 6)
         let _ = mask_logits_bpe_json(j_bpe, bpe_fsm, mut bpe_logits.slice_mut(0, j_bpe.vocab_size))
         let _ = bpe_fsm.step_bytes("{")
@@ -623,8 +608,8 @@ neuralnet.blood — Native Mind Cartridge CLI (`caps`: NO .Net!)
     } else if verb == "convert-mlx" && args.len >= 4 {
         let conv: MlxConverted = convert_peft_dir_to_mlx(args[2], args[3])?
         let peft_raw: Vec<u8> = std.sys.Fs.read(std.path.join(args[2], "adapter_model.safetensors"))?
-        let cfg_raw: str = (try { std.sys.Fs.read_text(std.path.join(args[2], "adapter_config.json"))? }).ok() ?? "{}"
-        let err: f64 = verify_peft_mlx_f32_parity(peft_raw.view_of(), conv.safetensors_bytes.view_of(), parse_peft_config_json(cfg_raw))?
+        let cfg_raw: str = std.sys.Fs.read_text(std.path.join(args[2], "adapter_config.json"))?
+        let err: f64 = verify_peft_mlx_f32_parity(peft_raw.view_of(), conv.safetensors_bytes.view_of(), parse_peft_config_json(cfg_raw)?)?
         std.sys.Stdio.write_out("[OK] Converted PEFT -> MLX (${conv.tensor_count} tensors, r=${conv.rank}, scale=${fmt_fixed2(conv.scale)}, parity_err=${fmt_fixed4(err.to_f32())}) -> ${args[3]}\n")?
     } else if verb == "verify-quotes" && args.len >= 4 {
         let hits: Vec<WitnessHit> = retrieve_witnesses_mind(args[2], args[3], 5, true, 0.05)?

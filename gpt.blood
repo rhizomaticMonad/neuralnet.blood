@@ -8,15 +8,13 @@ pub struct CharTokenizer {
 }
 
 pub fn CharTokenizer.from_text(text: str) -> CharTokenizer {
-    let seen: Vec<bool> = Vec.with_capacity(256)
-    for _ in 0..256 { seen.push(false) }
+    let seen: Vec<bool> = Vec.filled(256, false)
     let bytes: [u8] = text
     for i in 0..bytes.len() {
         seen[bytes[i].to_u64()] = true
     }
     let id_to_byte: Vec<u8> = []
-    let byte_to_id: Vec<u64> = Vec.with_capacity(256)
-    for _ in 0..256 { byte_to_id.push(0) }
+    let byte_to_id: Vec<u64> = Vec.filled(256, 0)
     for b in 0..256 {
         if seen[b] {
             let id: u64 = id_to_byte.len()
@@ -395,72 +393,10 @@ pub fn MiniGpt.jepa_loss(
     }
 }
 
-/// Sample one next token from a logit slice using temperature + top-k sampling.
-pub fn sample_next_token_pub(logits: [f32], temperature: f32, top_k: u64) -> u64 needs { Rng } {
-    let vocab: u64 = logits.len()
-    if temperature <= 1e-4 || top_k <= 1 {
-        let best_id: u64 = 0
-        let best_v: f32 = logits[0]
-        for i in 1..vocab {
-            if logits[i] > best_v {
-                best_v = logits[i]
-                best_id = i
-            }
-        }
-        return best_id
-    }
-    // Find the k-th largest threshold cleanly for small vocabularies.
-    let k: u64 = if top_k > vocab { vocab } else { top_k }
-    let max_z: f32 = logits[0]
-    for i in 1..vocab {
-        if logits[i] > max_z { max_z = logits[i] }
-    }
-    let inv_temp: f64 = 1.0 / temperature.to_f64()
-    // Fast zero-alloc stack path for vocabs <= 256 (eliminates ~960 heap allocs/run!).
-    if vocab <= 256 {
-        let probs: [f64; 256] = [0.0; 256]
-        let sum_p: f64 = 0.0
-        for i in 0..vocab {
-            let p: f64 = std.f64.exp(((logits[i] - max_z).to_f64()) * inv_temp)
-            probs[i] = p
-            sum_p += p
-        }
-        if k < vocab {
-            let kept: [bool; 256] = [false; 256]
-            for _ in 0..k {
-                let best_i: u64 = 0
-                let best_p: f64 = -1.0
-                for i in 0..vocab {
-                    if !kept[i] && probs[i] > best_p {
-                        best_p = probs[i]
-                        best_i = i
-                    }
-                }
-                kept[best_i] = true
-            }
-            sum_p = 0.0
-            for i in 0..vocab {
-                if kept[i] { sum_p += probs[i] } else { probs[i] = 0.0 }
-            }
-        }
-        let r: f64 = Rng.unit() * sum_p
-        let cdf: f64 = 0.0
-        for i in 0..vocab {
-            cdf += probs[i]
-            if cdf >= r { return i }
-        }
-        return vocab - 1
-    }
-    let probs: Vec<f64> = Vec.with_capacity(vocab)
-    let sum_p: f64 = 0.0
-    for i in 0..vocab {
-        let p: f64 = std.f64.exp(((logits[i] - max_z).to_f64()) * inv_temp)
-        probs.push(p)
-        sum_p += p
-    }
+priv fn sample_probs(mut probs: [f64], mut kept: [bool], sum_p_in: f64, k: u64) -> u64 needs { Rng } {
+    let vocab: u64 = probs.len()
+    let sum_p: f64 = sum_p_in
     if k < vocab {
-        let kept: Vec<bool> = Vec.with_capacity(vocab)
-        for _ in 0..vocab { kept.push(false) }
         for _ in 0..k {
             let best_i: u64 = 0
             let best_p: f64 = -1.0
@@ -484,6 +420,49 @@ pub fn sample_next_token_pub(logits: [f32], temperature: f32, top_k: u64) -> u64
         if cdf >= r { return i }
     }
     vocab - 1
+}
+
+/// Sample one next token from a logit slice using temperature + top-k sampling.
+pub fn sample_next_token_pub(logits: [f32], temperature: f32, top_k: u64) -> u64 needs { Rng } {
+    let vocab: u64 = logits.len()
+    if temperature <= 1e-4 || top_k <= 1 {
+        let best_id: u64 = 0
+        let best_v: f32 = logits[0]
+        for i in 1..vocab {
+            if logits[i] > best_v {
+                best_v = logits[i]
+                best_id = i
+            }
+        }
+        return best_id
+    }
+    let k: u64 = if top_k > vocab { vocab } else { top_k }
+    let max_z: f32 = logits[0]
+    for i in 1..vocab {
+        if logits[i] > max_z { max_z = logits[i] }
+    }
+    let inv_temp: f64 = 1.0 / temperature.to_f64()
+    // Fast zero-alloc stack path for vocabs <= 256; heap path only for larger vocabs.
+    if vocab <= 256 {
+        let probs: [f64; 256] = [0.0; 256]
+        let kept: [bool; 256] = [false; 256]
+        let sum_p: f64 = 0.0
+        for i in 0..vocab {
+            let p: f64 = std.f64.exp(((logits[i] - max_z).to_f64()) * inv_temp)
+            probs[i] = p
+            sum_p += p
+        }
+        return sample_probs(mut probs[0..vocab], mut kept[0..vocab], sum_p, k)
+    }
+    let probs: Vec<f64> = Vec.with_capacity(vocab)
+    let sum_p: f64 = 0.0
+    for i in 0..vocab {
+        let p: f64 = std.f64.exp(((logits[i] - max_z).to_f64()) * inv_temp)
+        probs.push(p)
+        sum_p += p
+    }
+    let kept: Vec<bool> = Vec.filled(vocab, false)
+    sample_probs(mut probs.slice_mut(0, vocab), mut kept.slice_mut(0, vocab), sum_p, k)
 }
 
 /// Autoregressively generate `max_new_tokens` from a text prompt!

@@ -32,12 +32,8 @@ pub fn ParamStore.add(
 ) -> ParamId {
     let id: u64 = store.params.len()
     let n: u64 = data.numel()
-    let m: Vec<f32> = Vec.with_capacity(n)
-    let v: Vec<f32> = Vec.with_capacity(n)
-    for _ in 0..n {
-        m.push(0.0)
-        v.push(0.0)
-    }
+    let m: Vec<f32> = Vec.filled(n, 0.0)
+    let v: Vec<f32> = Vec.filled(n, 0.0)
     store.params.push(Param {
         name: name.clone()
         data: move data
@@ -203,11 +199,6 @@ pub fn MuonScratch.new() -> MuonScratch {
     }
 }
 
-priv fn resize_zero(mut v: Vec<f32>, n: u64) {
-    v.clear()
-    for _ in 0..n { v.push(0.0) }
-}
-
 /// 5-step quintic Newton-Schulz orthogonalization (Keller Jordan's Muon coefficients):
 /// `a = 3.4445, b = -4.7750, c = 2.0315`.
 /// Operates on `[rows, cols]` where `rows <= cols` (caller transposes if taller than wide).
@@ -223,10 +214,10 @@ priv fn newton_schulz_5(
     let inv_norm: f32 = 1.0 / norm
     for i in 0..n { sc.x[i] *= inv_norm }
 
-    resize_zero(mut sc.a, sq_n)
-    resize_zero(mut sc.aa, sq_n)
-    resize_zero(mut sc.b_mat, sq_n)
-    resize_zero(mut sc.x_next, n)
+    ensure_len(mut sc.a, sq_n)
+    ensure_len(mut sc.aa, sq_n)
+    ensure_len(mut sc.b_mat, sq_n)
+    ensure_len(mut sc.x_next, n)
 
     let c_a: f32 = 3.4445
     let c_b: f32 = -4.7750
@@ -299,7 +290,7 @@ pub fn muon_step(
             let tall: bool = r > c
             let ns_r: u64 = if tall { c } else { r }
             let ns_c: u64 = if tall { r } else { c }
-            resize_zero(mut sc.x, n)
+            ensure_len(mut sc.x, n)
 
             // Update momentum buffer B and stage U into `sc.x` (transposed if tall).
             for row in 0..r {
@@ -508,8 +499,7 @@ pub fn GradAccum.new(store: ParamStore) -> GradAccum {
     let grads: Vec<Vec<f32>> = Vec.with_capacity(store.params.len())
     for i in 0..store.params.len() {
         let n: u64 = store.params[i].data.data.len()
-        let z: Vec<f32> = Vec.with_capacity(n)
-        for _ in 0..n { z.push(0.0) }
+        let z: Vec<f32> = Vec.filled(n, 0.0)
         grads.push(move z)
     }
     GradAccum { grads: move grads, count: 0 }

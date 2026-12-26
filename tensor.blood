@@ -65,11 +65,7 @@ pub fn Tensor.ones(move shape: Shape) -> Tensor {
 
 pub fn Tensor.full(move shape: Shape, value: f32) -> Tensor {
     let n: u64 = shape.numel()
-    let data: Vec<f32> = Vec.with_capacity(n)
-    for _ in 0..n {
-        data.push(value)
-    }
-    Tensor { shape: move shape, data: move data }
+    Tensor { shape: move shape, data: Vec.filled(n, value) }
 }
 
 pub fn Tensor.from_vec(move shape: Shape, move data: Vec<f32>) -> Tensor fails { TensorError } {

@@ -6,25 +6,22 @@ pub struct Var {
     pub id: u64
 }
 
-priv fn prep_scratch(mut t: Tape, len: u64) {
-    t.scratch.clear()
-    for _ in 0..len { t.scratch.push(0.0) }
-}
-
-priv fn prep_work(mut t: Tape, len: u64) {
-    if t.work.len() < len {
-        let add: u64 = len - t.work.len()
-        for _ in 0..add { t.work.push(0.0) }
+priv fn ensure_len(mut v: Vec<f32>, len: u64) {
+    if v.len() < len {
+        let add: u64 = len - v.len()
+        for _ in 0..add { v.push(0.0) }
     }
 }
 
-priv fn prep_aux(mut t: Tape, len: u64) {
-    t.aux.clear()
-    for _ in 0..len { t.aux.push(0.0) }
+priv fn alloc_out(mut t: Tape, len: u64) -> u64 {
+    let off: u64 = slab_alloc(mut t, len)
+    ensure_len(mut t.scratch, len)
+    off
 }
 
-priv fn commit_scratch(mut t: Tape, out_off: u64, len: u64) {
+priv fn finish_out(mut t: Tape, out_off: u64, len: u64, move shape: Shape, req: bool, op: TapeOp) -> Var {
     for i in 0..len { t.values[out_off + i] = t.scratch[i] }
+    tape_add_node(mut t, out_off, len, move shape, req, op)
 }
 
 @derive(Copy)
@@ -221,15 +218,13 @@ pub fn Tape.add(mut t: Tape, a: Var, b: Var) -> Var needs { Compute } fails { Te
     let len: u64 = t.nodes[a.id].len
     let req: bool = t.nodes[a.id].requires_grad || t.nodes[b.id].requires_grad
     let out_shape: Shape = t.nodes[a.id].shape.clone()
-    let out_off: u64 = slab_alloc(mut t, len)
-    prep_scratch(mut t, len)
+    let out_off: u64 = alloc_out(mut t, len)
     Compute.add_into(
         t.values.view_of()[a_off..(a_off + len)],
         t.values.view_of()[b_off..(b_off + len)],
         mut t.scratch.slice_mut(0, len)
     )?
-    commit_scratch(mut t, out_off, len)
-    tape_add_node(mut t, out_off, len, move out_shape, req, .Add { a, b })
+    finish_out(mut t, out_off, len, move out_shape, req, .Add { a, b })
 }
 
 pub fn Tape.sub(mut t: Tape, a: Var, b: Var) -> Var needs { Compute } fails { TensorError } {
@@ -239,15 +234,13 @@ pub fn Tape.sub(mut t: Tape, a: Var, b: Var) -> Var needs { Compute } fails { Te
     let len: u64 = t.nodes[a.id].len
     let req: bool = t.nodes[a.id].requires_grad || t.nodes[b.id].requires_grad
     let out_shape: Shape = t.nodes[a.id].shape.clone()
-    let out_off: u64 = slab_alloc(mut t, len)
-    prep_scratch(mut t, len)
+    let out_off: u64 = alloc_out(mut t, len)
     Compute.sub_into(
         t.values.view_of()[a_off..(a_off + len)],
         t.values.view_of()[b_off..(b_off + len)],
         mut t.scratch.slice_mut(0, len)
     )?
-    commit_scratch(mut t, out_off, len)
-    tape_add_node(mut t, out_off, len, move out_shape, req, .Sub { a, b })
+    finish_out(mut t, out_off, len, move out_shape, req, .Sub { a, b })
 }
 
 pub fn Tape.mul(mut t: Tape, a: Var, b: Var) -> Var needs { Compute } fails { TensorError } {
@@ -257,15 +250,13 @@ pub fn Tape.mul(mut t: Tape, a: Var, b: Var) -> Var needs { Compute } fails { Te
     let len: u64 = t.nodes[a.id].len
     let req: bool = t.nodes[a.id].requires_grad || t.nodes[b.id].requires_grad
     let out_shape: Shape = t.nodes[a.id].shape.clone()
-    let out_off: u64 = slab_alloc(mut t, len)
-    prep_scratch(mut t, len)
+    let out_off: u64 = alloc_out(mut t, len)
     Compute.mul_into(
         t.values.view_of()[a_off..(a_off + len)],
         t.values.view_of()[b_off..(b_off + len)],
         mut t.scratch.slice_mut(0, len)
     )?
-    commit_scratch(mut t, out_off, len)
-    tape_add_node(mut t, out_off, len, move out_shape, req, .Mul { a, b })
+    finish_out(mut t, out_off, len, move out_shape, req, .Mul { a, b })
 }
 
 pub fn Tape.scale(mut t: Tape, a: Var, s: f32) -> Var needs { Compute } fails { TensorError } {
@@ -273,15 +264,13 @@ pub fn Tape.scale(mut t: Tape, a: Var, s: f32) -> Var needs { Compute } fails { 
     let len: u64 = t.nodes[a.id].len
     let req: bool = t.nodes[a.id].requires_grad
     let out_shape: Shape = t.nodes[a.id].shape.clone()
-    let out_off: u64 = slab_alloc(mut t, len)
-    prep_scratch(mut t, len)
+    let out_off: u64 = alloc_out(mut t, len)
     Compute.scale_into(
         t.values.view_of()[a_off..(a_off + len)],
         s,
         mut t.scratch.slice_mut(0, len)
     )?
-    commit_scratch(mut t, out_off, len)
-    tape_add_node(mut t, out_off, len, move out_shape, req, .Scale { a, s })
+    finish_out(mut t, out_off, len, move out_shape, req, .Scale { a, s })
 }
 
 pub fn Tape.add_bias(mut t: Tape, x: Var, bias: Var) -> Var needs { Compute } fails { TensorError } {
@@ -307,16 +296,14 @@ pub fn Tape.add_bias(mut t: Tape, x: Var, bias: Var) -> Var needs { Compute } fa
     let b_off: u64 = t.nodes[bias.id].offset
     let req: bool = t.nodes[x.id].requires_grad || t.nodes[bias.id].requires_grad
     let out_shape: Shape = t.nodes[x.id].shape.clone()
-    let out_off: u64 = slab_alloc(mut t, len)
-    prep_scratch(mut t, len)
+    let out_off: u64 = alloc_out(mut t, len)
     Compute.add_bias_into(
         t.values.view_of()[x_off..(x_off + len)],
         t.values.view_of()[b_off..(b_off + cols)],
         rows, cols,
         mut t.scratch.slice_mut(0, len)
     )?
-    commit_scratch(mut t, out_off, len)
-    tape_add_node(mut t, out_off, len, move out_shape, req, .AddBias { x, bias })
+    finish_out(mut t, out_off, len, move out_shape, req, .AddBias { x, bias })
 }
 
 pub fn Tape.matmul(mut t: Tape, a: Var, b: Var) -> Var needs { Compute } fails { TensorError } {
@@ -325,16 +312,14 @@ pub fn Tape.matmul(mut t: Tape, a: Var, b: Var) -> Var needs { Compute } fails {
     let a_off: u64 = t.nodes[a.id].offset
     let b_off: u64 = t.nodes[b.id].offset
     let req: bool = t.nodes[a.id].requires_grad || t.nodes[b.id].requires_grad
-    let out_off: u64 = slab_alloc(mut t, out_len)
-    prep_scratch(mut t, out_len)
+    let out_off: u64 = alloc_out(mut t, out_len)
     Compute.matmul_into(
         t.values.view_of()[a_off..(a_off + m * k)],
         t.values.view_of()[b_off..(b_off + k * n)],
         m, k, n,
         mut t.scratch.slice_mut(0, out_len)
     )?
-    commit_scratch(mut t, out_off, out_len)
-    tape_add_node(mut t, out_off, out_len, move out_shape, req, .MatMul { a, b })
+    finish_out(mut t, out_off, out_len, move out_shape, req, .MatMul { a, b })
 }
 
 pub fn Tape.transpose(mut t: Tape, a: Var) -> Var needs { Compute } fails { TensorError } {
@@ -347,15 +332,13 @@ pub fn Tape.transpose(mut t: Tape, a: Var) -> Var needs { Compute } fails { Tens
     let a_off: u64 = t.nodes[a.id].offset
     let req: bool = t.nodes[a.id].requires_grad
     let out_shape: Shape = Shape.d2(t.nodes[a.id].shape.ax1_name, n, t.nodes[a.id].shape.ax0_name, m)
-    let out_off: u64 = slab_alloc(mut t, len)
-    prep_scratch(mut t, len)
+    let out_off: u64 = alloc_out(mut t, len)
     Compute.transpose_into(
         t.values.view_of()[a_off..(a_off + len)],
         m, n,
         mut t.scratch.slice_mut(0, len)
     )?
-    commit_scratch(mut t, out_off, len)
-    tape_add_node(mut t, out_off, len, move out_shape, req, .Transpose { a })
+    finish_out(mut t, out_off, len, move out_shape, req, .Transpose { a })
 }
 
 pub fn Tape.relu(mut t: Tape, a: Var) -> Var needs { Compute } fails { TensorError } {
@@ -363,14 +346,12 @@ pub fn Tape.relu(mut t: Tape, a: Var) -> Var needs { Compute } fails { TensorErr
     let len: u64 = t.nodes[a.id].len
     let req: bool = t.nodes[a.id].requires_grad
     let out_shape: Shape = t.nodes[a.id].shape.clone()
-    let out_off: u64 = slab_alloc(mut t, len)
-    prep_scratch(mut t, len)
+    let out_off: u64 = alloc_out(mut t, len)
     Compute.relu_into(
         t.values.view_of()[a_off..(a_off + len)],
         mut t.scratch.slice_mut(0, len)
     )?
-    commit_scratch(mut t, out_off, len)
-    tape_add_node(mut t, out_off, len, move out_shape, req, .Relu { a })
+    finish_out(mut t, out_off, len, move out_shape, req, .Relu { a })
 }
 
 pub fn Tape.silu(mut t: Tape, a: Var) -> Var needs { Compute } fails { TensorError } {
@@ -378,14 +359,12 @@ pub fn Tape.silu(mut t: Tape, a: Var) -> Var needs { Compute } fails { TensorErr
     let len: u64 = t.nodes[a.id].len
     let req: bool = t.nodes[a.id].requires_grad
     let out_shape: Shape = t.nodes[a.id].shape.clone()
-    let out_off: u64 = slab_alloc(mut t, len)
-    prep_scratch(mut t, len)
+    let out_off: u64 = alloc_out(mut t, len)
     Compute.silu_into(
         t.values.view_of()[a_off..(a_off + len)],
         mut t.scratch.slice_mut(0, len)
     )?
-    commit_scratch(mut t, out_off, len)
-    tape_add_node(mut t, out_off, len, move out_shape, req, .Silu { a })
+    finish_out(mut t, out_off, len, move out_shape, req, .Silu { a })
 }
 
 pub fn Tape.rms_norm(mut t: Tape, x: Var, weight: Var, eps: f32) -> Var needs { Compute } fails { TensorError } {
@@ -411,16 +390,14 @@ pub fn Tape.rms_norm(mut t: Tape, x: Var, weight: Var, eps: f32) -> Var needs { 
     let w_off: u64 = t.nodes[weight.id].offset
     let req: bool = t.nodes[x.id].requires_grad || t.nodes[weight.id].requires_grad
     let out_shape: Shape = t.nodes[x.id].shape.clone()
-    let out_off: u64 = slab_alloc(mut t, len)
-    prep_scratch(mut t, len)
+    let out_off: u64 = alloc_out(mut t, len)
     Compute.rms_norm_into(
         t.values.view_of()[x_off..(x_off + len)],
         t.values.view_of()[w_off..(w_off + cols)],
         rows, cols, eps,
         mut t.scratch.slice_mut(0, len)
     )?
-    commit_scratch(mut t, out_off, len)
-    tape_add_node(mut t, out_off, len, move out_shape, req, .RmsNorm { x, weight, eps })
+    finish_out(mut t, out_off, len, move out_shape, req, .RmsNorm { x, weight, eps })
 }
 
 pub fn Tape.sum(mut t: Tape, a: Var) -> Var needs { Compute } fails { TensorError } {
@@ -577,16 +554,14 @@ pub fn Tape.rms_norm_heads(
     let w_off: u64 = t.nodes[weight.id].offset
     let req: bool = t.nodes[x.id].requires_grad || t.nodes[weight.id].requires_grad
     let out_shape: Shape = t.nodes[x.id].shape.clone()
-    let out_off: u64 = slab_alloc(mut t, len)
-    prep_scratch(mut t, len)
+    let out_off: u64 = alloc_out(mut t, len)
     Compute.rms_norm_into(
         t.values.view_of()[x_off..(x_off + len)],
         t.values.view_of()[w_off..(w_off + head_dim)],
         seq_len * n_heads, head_dim, eps,
         mut t.scratch.slice_mut(0, len)
     )?
-    commit_scratch(mut t, out_off, len)
-    tape_add_node(mut t, out_off, len, move out_shape, req, .RmsNormHeads { x, weight, n_heads, eps })
+    finish_out(mut t, out_off, len, move out_shape, req, .RmsNormHeads { x, weight, n_heads, eps })
 }
 
 /// Rotary Positional Embeddings (RoPE) applied per head across `[seq, n_heads * head_dim]`.
@@ -620,7 +595,7 @@ pub fn Tape.rope(mut t: Tape, x: Var, n_heads: u64, base_theta: f32) -> Var fail
     let base_f64: f64 = base_theta.to_f64()
     let hd_f64: f64 = head_dim.to_f64()
     // Precompute `half` inverse frequencies ONCE instead of `seq_len * n_heads * half` pow() calls!
-    prep_aux(mut t, half)
+    ensure_len(mut t.aux, half)
     for p in 0..half {
         t.aux[p] = (1.0 / std.f64.pow(base_f64, (2 * p).to_f64() / hd_f64)).to_f32()
     }
@@ -699,8 +674,7 @@ pub fn Tape.causal_gqa(
     let out_len: u64 = seq_len * q_dim
     let out_off: u64 = slab_alloc(mut t, out_len)
 
-    t.aux.clear()
-    for _ in 0..seq_len { t.aux.push(0.0) }
+    ensure_len(mut t.aux, seq_len)
 
     for h in 0..n_heads {
         let kvh: u64 = h / group_size
@@ -892,7 +866,7 @@ pub fn Tape.delta_attn(
     let o_state: u64 = 0
     let o_khat: u64 = hd2
     let o_err: u64 = hd2 + hd
-    prep_work(mut t, hd2 + 2 * hd)
+    ensure_len(mut t.work, hd2 + 2 * hd)
 
     let sharp: f32 = 6.0
     let eps_k: f32 = 1e-6
@@ -1031,7 +1005,7 @@ pub fn Tape.gdn2_attn(
     let o_aeff: u64 = hd2 + hd
     let o_bvec: u64 = hd2 + 2 * hd
     let o_mvec: u64 = hd2 + 3 * hd
-    prep_work(mut t, hd2 + 4 * hd)
+    ensure_len(mut t.work, hd2 + 4 * hd)
 
     let sharp: f32 = 6.0
     let eps_k: f32 = 1e-6
@@ -1178,7 +1152,7 @@ pub fn Tape.jepa_next_loss(mut t: Tape, pred: Var, hidden: Var, var_weight: f32)
 }
 
 /// Shared RMSNorm backward pass for both full-row `.RmsNorm` and per-head `.RmsNormHeads`.
-priv fn rms_norm_backward_into(mut t: Tape, x: Var, weight: Var, rows: u64, cols: u64, eps: f32) {
+priv fn rms_norm_backward_into(mut t: Tape, g_off: u64, x: Var, weight: Var, rows: u64, cols: u64, eps: f32) {
     let inv_cols: f32 = 1.0 / cols.to_f32()
     let xo: u64 = t.nodes[x.id].offset
     let wo: u64 = t.nodes[weight.id].offset
@@ -1195,7 +1169,7 @@ priv fn rms_norm_backward_into(mut t: Tape, x: Var, weight: Var, rows: u64, cols
         let dot: f32 = 0.0
         for c in 0..cols {
             let xhat: f32 = t.values[xo + base + c] * inv_rms
-            let gc: f32 = t.scratch[base + c]
+            let gc: f32 = t.grads[g_off + base + c]
             if need_w {
                 t.grads[wo + c] += gc * xhat
             }
@@ -1205,7 +1179,7 @@ priv fn rms_norm_backward_into(mut t: Tape, x: Var, weight: Var, rows: u64, cols
         if need_x {
             for c in 0..cols {
                 let xhat: f32 = t.values[xo + base + c] * inv_rms
-                let u: f32 = t.scratch[base + c] * t.values[wo + c]
+                let u: f32 = t.grads[g_off + base + c] * t.values[wo + c]
                 t.grads[xo + base + c] += inv_rms * (u - xhat * dot)
             }
         }
@@ -1227,7 +1201,7 @@ priv fn causal_gqa_backward(mut t: Tape, g_off: u64, q: Var, k: Var, v: Var, n_h
     let need_k: bool = t.nodes[k.id].requires_grad
     let need_v: bool = t.nodes[v.id].requires_grad
 
-    prep_aux(mut t, seq_len)
+    ensure_len(mut t.aux, seq_len)
 
     for h in 0..n_heads {
         let kvh: u64 = h / group_size
@@ -1260,7 +1234,7 @@ priv fn causal_gqa_backward(mut t: Tape, g_off: u64, q: Var, k: Var, v: Var, n_h
 
             let d_i: f32 = 0.0
             for d in 0..head_dim {
-                d_i += t.scratch[doi + d] * t.values[oi_val + d]
+                d_i += t.grads[g_off + doi + d] * t.values[oi_val + d]
             }
 
             for j in 0..=i {
@@ -1269,7 +1243,7 @@ priv fn causal_gqa_backward(mut t: Tape, g_off: u64, q: Var, k: Var, v: Var, n_h
                 let kj_val: u64 = ko + j * kv_dim + kvh_off
                 let dp: f32 = 0.0
                 for d in 0..head_dim {
-                    let g_d: f32 = t.scratch[doi + d]
+                    let g_d: f32 = t.grads[g_off + doi + d]
                     dp += g_d * t.values[vj_val + d]
                     if need_v {
                         t.grads[vj_val + d] += p * g_d
@@ -1294,6 +1268,7 @@ priv fn causal_gqa_backward(mut t: Tape, g_off: u64, q: Var, k: Var, v: Var, n_h
 /// Zero-alloc extracted backward pass for `.DeltaAttn` using reusable `t.work` slab.
 priv fn delta_attn_backward(
     mut t: Tape
+    g_off: u64
     q: Var
     k: Var
     v: Var
@@ -1337,7 +1312,7 @@ priv fn delta_attn_backward(
     let o_dsp: u64 = o_ds + hd2
     let o_dkh: u64 = o_dsp + hd2
     let o_de: u64 = o_dkh + hd
-    prep_work(mut t, o_de + hd)
+    ensure_len(mut t.work, o_de + hd)
 
     for h in 0..n_heads {
         let sb: f32 = sig_f32(t.values[bo + h])
@@ -1411,7 +1386,7 @@ priv fn delta_attn_backward(
                 let qi: f32 = t.values[qo + row_off + i]
                 let dq_acc: f32 = 0.0
                 for j in 0..hd {
-                    let do_j: f32 = t.scratch[row_off + j]
+                    let do_j: f32 = t.grads[g_off + row_off + j]
                     let idx_ij: u64 = i * hd + j
                     dq_acc += t.work[s_nxt + idx_ij] * do_j
                     t.work[o_ds + idx_ij] += qi * do_j
@@ -1489,6 +1464,7 @@ priv fn delta_attn_backward(
 /// Skips predictive-coding replay completely when `surprise_gated == false`.
 priv fn gdn2_attn_backward(
     mut t: Tape
+    g_off: u64
     q: Var
     k: Var
     v: Var
@@ -1542,7 +1518,7 @@ priv fn gdn2_attn_backward(
     let o_dkh: u64 = o_dsp + hd2
     let o_dm: u64 = o_dkh + hd
     let o_daeff: u64 = o_dm + hd
-    prep_work(mut t, o_daeff + hd)
+    ensure_len(mut t.work, o_daeff + hd)
 
     for h in 0..n_heads {
         let sth: f32 = if surprise_gated { sig_f32(t.values[to_ + h]) } else { 0.0 }
@@ -1624,7 +1600,7 @@ priv fn gdn2_attn_backward(
                 let qi: f32 = t.values[qo + row_off + i]
                 let dq_acc: f32 = 0.0
                 for j in 0..hd {
-                    let do_j: f32 = t.scratch[row_off + j]
+                    let do_j: f32 = t.grads[g_off + row_off + j]
                     let idx_ij: u64 = i * hd + j
                     dq_acc += t.work[s_nxt + idx_ij] * do_j
                     t.work[o_ds + idx_ij] += qi * do_j
@@ -1737,12 +1713,12 @@ priv fn gdn2_attn_backward(
 }
 
 /// Extracted backward pass for `.JepaNextLoss`.
-priv fn jepa_next_loss_backward(mut t: Tape, pred: Var, hidden: Var, var_weight: f32) {
+priv fn jepa_next_loss_backward(mut t: Tape, g_off: u64, pred: Var, hidden: Var, var_weight: f32) {
     let seq_len: u64 = t.nodes[pred.id].shape.ax0_size
     let dim: u64 = t.nodes[pred.id].shape.ax1_size
     let po: u64 = t.nodes[pred.id].offset
     let ho: u64 = t.nodes[hidden.id].offset
-    let g0: f64 = t.scratch[0].to_f64()
+    let g0: f64 = t.grads[g_off].to_f64()
     let pairs: u64 = seq_len - 1
 
     if t.nodes[pred.id].requires_grad {
@@ -1806,55 +1782,49 @@ pub fn Tape.backward(mut t: Tape, loss: Var) needs { Compute } fails { TensorErr
             continue
         }
         let op: TapeOp = t.nodes[idx].op
-        // Skip `.Leaf` nodes BEFORE copying gradients into `t.scratch`!
+        // Skip `.Leaf` nodes: leaves accumulate gradients but have no backward op.
         if op is .Leaf {
             continue
         }
         let g_off: u64 = t.nodes[idx].offset
         let g_len: u64 = t.nodes[idx].len
 
-        // Stage current node's gradient into reusable `t.scratch` (0 heap allocs once warm).
-        t.scratch.clear()
-        for i in 0..g_len {
-            t.scratch.push(t.grads[g_off + i])
-        }
-
         match op {
             .Leaf => ()
             .Add { a, b } => {
                 if t.nodes[a.id].requires_grad {
                     let ao: u64 = t.nodes[a.id].offset
-                    for i in 0..g_len { t.grads[ao + i] += t.scratch[i] }
+                    for i in 0..g_len { t.grads[ao + i] += t.grads[g_off + i] }
                 }
                 if t.nodes[b.id].requires_grad {
                     let bo: u64 = t.nodes[b.id].offset
-                    for i in 0..g_len { t.grads[bo + i] += t.scratch[i] }
+                    for i in 0..g_len { t.grads[bo + i] += t.grads[g_off + i] }
                 }
             }
             .Sub { a, b } => {
                 if t.nodes[a.id].requires_grad {
                     let ao: u64 = t.nodes[a.id].offset
-                    for i in 0..g_len { t.grads[ao + i] += t.scratch[i] }
+                    for i in 0..g_len { t.grads[ao + i] += t.grads[g_off + i] }
                 }
                 if t.nodes[b.id].requires_grad {
                     let bo: u64 = t.nodes[b.id].offset
-                    for i in 0..g_len { t.grads[bo + i] -= t.scratch[i] }
+                    for i in 0..g_len { t.grads[bo + i] -= t.grads[g_off + i] }
                 }
             }
             .Mul { a, b } => {
                 let ao: u64 = t.nodes[a.id].offset
                 let bo: u64 = t.nodes[b.id].offset
                 if t.nodes[a.id].requires_grad {
-                    for i in 0..g_len { t.grads[ao + i] += t.scratch[i] * t.values[bo + i] }
+                    for i in 0..g_len { t.grads[ao + i] += t.grads[g_off + i] * t.values[bo + i] }
                 }
                 if t.nodes[b.id].requires_grad {
-                    for i in 0..g_len { t.grads[bo + i] += t.scratch[i] * t.values[ao + i] }
+                    for i in 0..g_len { t.grads[bo + i] += t.grads[g_off + i] * t.values[ao + i] }
                 }
             }
             .Scale { a, s } => {
                 if t.nodes[a.id].requires_grad {
                     let ao: u64 = t.nodes[a.id].offset
-                    for i in 0..g_len { t.grads[ao + i] += t.scratch[i] * s }
+                    for i in 0..g_len { t.grads[ao + i] += t.grads[g_off + i] * s }
                 }
             }
             .AddBias { x, bias } => {
@@ -1862,14 +1832,14 @@ pub fn Tape.backward(mut t: Tape, loss: Var) needs { Compute } fails { TensorErr
                 let cols: u64 = t.nodes[x.id].shape.ax1_size
                 if t.nodes[x.id].requires_grad {
                     let xo: u64 = t.nodes[x.id].offset
-                    for i in 0..g_len { t.grads[xo + i] += t.scratch[i] }
+                    for i in 0..g_len { t.grads[xo + i] += t.grads[g_off + i] }
                 }
                 if t.nodes[bias.id].requires_grad {
                     let bo: u64 = t.nodes[bias.id].offset
                     for r in 0..rows {
                         let base: u64 = r * cols
                         for c in 0..cols {
-                            t.grads[bo + c] += t.scratch[base + c]
+                            t.grads[bo + c] += t.grads[g_off + base + c]
                         }
                     }
                 }
@@ -1880,6 +1850,10 @@ pub fn Tape.backward(mut t: Tape, loss: Var) needs { Compute } fails { TensorErr
                 let n: u64 = t.nodes[b.id].shape.ax1_size
                 let ao: u64 = t.nodes[a.id].offset
                 let bo: u64 = t.nodes[b.id].offset
+                // Both matmul kernels need the upstream gradient as an immutable slice while
+                // accumulating into `grads`, so stage just this node into reusable `t.scratch`.
+                ensure_len(mut t.scratch, m * n)
+                for i in 0..(m * n) { t.scratch[i] = t.grads[g_off + i] }
                 if t.nodes[a.id].requires_grad {
                     Compute.matmul_a_bt_add_into(
                         t.scratch.view_of()[0..(m * n)],
@@ -1904,7 +1878,7 @@ pub fn Tape.backward(mut t: Tape, loss: Var) needs { Compute } fails { TensorErr
                     let ao: u64 = t.nodes[a.id].offset
                     for i in 0..m {
                         for j in 0..n {
-                            t.grads[ao + i * n + j] += t.scratch[j * m + i]
+                            t.grads[ao + i * n + j] += t.grads[g_off + j * m + i]
                         }
                     }
                 }
@@ -1914,7 +1888,7 @@ pub fn Tape.backward(mut t: Tape, loss: Var) needs { Compute } fails { TensorErr
                     let ao: u64 = t.nodes[a.id].offset
                     for i in 0..g_len {
                         if t.values[ao + i] > 0.0 {
-                            t.grads[ao + i] += t.scratch[i]
+                            t.grads[ao + i] += t.grads[g_off + i]
                         }
                     }
                 }
@@ -1926,18 +1900,18 @@ pub fn Tape.backward(mut t: Tape, loss: Var) needs { Compute } fails { TensorErr
                         let x: f32 = t.values[ao + i]
                         let sig: f32 = 1.0 / (1.0 + std.f32.exp(-x))
                         let deriv: f32 = sig * (1.0 + x * (1.0 - sig))
-                        t.grads[ao + i] += t.scratch[i] * deriv
+                        t.grads[ao + i] += t.grads[g_off + i] * deriv
                     }
                 }
             }
             .RmsNorm { x, weight, eps } => {
-                rms_norm_backward_into(mut t, x, weight, t.nodes[x.id].shape.ax0_size, t.nodes[x.id].shape.ax1_size, eps)
+                rms_norm_backward_into(mut t, g_off, x, weight, t.nodes[x.id].shape.ax0_size, t.nodes[x.id].shape.ax1_size, eps)
             }
             .Sum { a } => {
                 if t.nodes[a.id].requires_grad {
                     let ao: u64 = t.nodes[a.id].offset
                     let alen: u64 = t.nodes[a.id].len
-                    let g0: f32 = t.scratch[0]
+                    let g0: f32 = t.grads[g_off]
                     for i in 0..alen {
                         t.grads[ao + i] += g0
                     }
@@ -1947,7 +1921,7 @@ pub fn Tape.backward(mut t: Tape, loss: Var) needs { Compute } fails { TensorErr
                 let po: u64 = t.nodes[pred.id].offset
                 let yo: u64 = t.nodes[target.id].offset
                 let n: u64 = t.nodes[pred.id].len
-                let scale_factor: f32 = 2.0 * t.scratch[0] / n.to_f32()
+                let scale_factor: f32 = 2.0 * t.grads[g_off] / n.to_f32()
                 if t.nodes[pred.id].requires_grad {
                     for i in 0..n {
                         t.grads[po + i] += scale_factor * (t.values[po + i] - t.values[yo + i])
@@ -1964,9 +1938,9 @@ pub fn Tape.backward(mut t: Tape, loss: Var) needs { Compute } fails { TensorErr
                     let rows: u64 = t.nodes[logits.id].shape.ax0_size
                     let cols: u64 = t.nodes[logits.id].shape.ax1_size
                     let lo: u64 = t.nodes[logits.id].offset
-                    let inv_rows: f32 = t.scratch[0] / rows.to_f32()
+                    let inv_rows: f32 = t.grads[g_off] / rows.to_f32()
                     let _ = tgt_len
-                    prep_aux(mut t, cols)
+                    ensure_len(mut t.aux, cols)
                     for r in 0..rows {
                         let base: u64 = r * cols
                         let max_z: f32 = t.values[lo + base]
@@ -1999,13 +1973,13 @@ pub fn Tape.backward(mut t: Tape, loss: Var) needs { Compute } fails { TensorErr
                         let dst: u64 = to + tok * dim
                         let src: u64 = i * dim
                         for j in 0..dim {
-                            t.grads[dst + j] += t.scratch[src + j]
+                            t.grads[dst + j] += t.grads[g_off + src + j]
                         }
                     }
                 }
             }
             .RmsNormHeads { x, weight, n_heads, eps } => {
-                rms_norm_backward_into(mut t, x, weight, t.nodes[x.id].shape.ax0_size * n_heads, t.nodes[weight.id].shape.ax0_size, eps)
+                rms_norm_backward_into(mut t, g_off, x, weight, t.nodes[x.id].shape.ax0_size * n_heads, t.nodes[weight.id].shape.ax0_size, eps)
             }
             .Rope { x, n_heads, base_theta } => {
                 if t.nodes[x.id].requires_grad {
@@ -2016,7 +1990,7 @@ pub fn Tape.backward(mut t: Tape, loss: Var) needs { Compute } fails { TensorErr
                     let xo: u64 = t.nodes[x.id].offset
                     let base_f64: f64 = base_theta.to_f64()
                     let hd_f64: f64 = head_dim.to_f64()
-                    prep_aux(mut t, half)
+                    ensure_len(mut t.aux, half)
                     for p in 0..half {
                         t.aux[p] = (1.0 / std.f64.pow(base_f64, (2 * p).to_f64() / hd_f64)).to_f32()
                     }
@@ -2031,8 +2005,8 @@ pub fn Tape.backward(mut t: Tape, loss: Var) needs { Compute } fails { TensorErr
                             for h in 0..n_heads {
                                 let idx0: u64 = row_off + h * head_dim + p2
                                 let idx1: u64 = idx0 + 1
-                                let dy0: f32 = t.scratch[idx0]
-                                let dy1: f32 = t.scratch[idx1]
+                                let dy0: f32 = t.grads[g_off + idx0]
+                                let dy1: f32 = t.grads[g_off + idx1]
                                 t.grads[xo + idx0] += dy0 * c + dy1 * s
                                 t.grads[xo + idx1] += -dy0 * s + dy1 * c
                             }
@@ -2046,7 +2020,7 @@ pub fn Tape.backward(mut t: Tape, loss: Var) needs { Compute } fails { TensorErr
             .SqueezeRow { a } => {
                 if t.nodes[a.id].requires_grad {
                     let ao: u64 = t.nodes[a.id].offset
-                    for i in 0..g_len { t.grads[ao + i] += t.scratch[i] }
+                    for i in 0..g_len { t.grads[ao + i] += t.grads[g_off + i] }
                 }
             }
             .WeightedCrossEntropy { logits, tgt_off, w_off, count } => {
@@ -2054,8 +2028,8 @@ pub fn Tape.backward(mut t: Tape, loss: Var) needs { Compute } fails { TensorErr
                     let rows: u64 = count
                     let cols: u64 = t.nodes[logits.id].shape.ax1_size
                     let lo: u64 = t.nodes[logits.id].offset
-                    let inv_rows: f64 = t.scratch[0].to_f64() / rows.to_f64()
-                    prep_aux(mut t, cols)
+                    let inv_rows: f64 = t.grads[g_off].to_f64() / rows.to_f64()
+                    ensure_len(mut t.aux, cols)
                     for r in 0..rows {
                         let w: f64 = t.weights_slab[w_off + r].to_f64()
                         if w == 0.0 { continue }
@@ -2083,13 +2057,13 @@ pub fn Tape.backward(mut t: Tape, loss: Var) needs { Compute } fails { TensorErr
                 }
             }
             .DeltaAttn { q, k, v, beta_raw, decay_raw, thresh_raw, n_heads } => {
-                delta_attn_backward(mut t, q, k, v, beta_raw, decay_raw, thresh_raw, n_heads)
+                delta_attn_backward(mut t, g_off, q, k, v, beta_raw, decay_raw, thresh_raw, n_heads)
             }
             .Gdn2Attn { q, k, v, alpha_raw, erase_raw, write_raw, thresh_raw, n_heads } => {
-                gdn2_attn_backward(mut t, q, k, v, alpha_raw, erase_raw, write_raw, thresh_raw, n_heads)
+                gdn2_attn_backward(mut t, g_off, q, k, v, alpha_raw, erase_raw, write_raw, thresh_raw, n_heads)
             }
             .JepaNextLoss { pred, hidden, var_weight } => {
-                jepa_next_loss_backward(mut t, pred, hidden, var_weight)
+                jepa_next_loss_backward(mut t, g_off, pred, hidden, var_weight)
             }
         }
     }

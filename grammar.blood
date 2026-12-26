@@ -362,8 +362,7 @@ pub fn generate_constrained_json_gpt(
     let branch: KvBranchGuard = cache.begin_branch()
     let fsm: JsonFsm = JsonFsm.new(max_depth, max_fields, max_str_len)
     let gen_ids: Vec<u64> = []
-    let masked: Vec<f32> = Vec.with_capacity(tok.vocab_size)
-    for _ in 0..tok.vocab_size { masked.push(0.0) }
+    let masked: Vec<f32> = Vec.filled(tok.vocab_size, 0.0)
 
     try {
         for _ in 0..max_tokens {

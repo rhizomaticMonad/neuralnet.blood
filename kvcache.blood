@@ -33,12 +33,11 @@ pub struct KvCache {
     priv ffn_buf: Vec<f32>
     priv logits: Vec<f32>
     priv scores: Vec<f32>
+    priv rope_inv_freq: Vec<f32>
 }
 
 priv fn alloc_zero_vec(n: u64) -> Vec<f32> {
-    let v: Vec<f32> = Vec.with_capacity(n)
-    for _ in 0..n { v.push(0.0) }
-    v
+    Vec.filled(n, 0.0)
 }
 
 priv fn sig_f32_kv(x: f32) -> f32 {
@@ -54,6 +53,15 @@ pub fn KvCache.new(cfg: GptConfig, max_seq: u64, loop_override: u64) -> KvCache 
     let kv_dim: u64 = eff_kv_heads * head_dim
     let total_kv: u64 = if is_gqa { n_slots * max_seq * kv_dim } else { 0 }
     let total_state: u64 = if is_gqa { 0 } else { n_slots * cfg.n_heads * head_dim * head_dim }
+    let rope_half: u64 = head_dim / 2
+    let rope_inv_freq: Vec<f32> = Vec.with_capacity(if is_gqa { rope_half } else { 0 })
+    if is_gqa {
+        let base_f64: f64 = cfg.rope_theta.to_f64()
+        let hd_f64: f64 = head_dim.to_f64()
+        for p in 0..rope_half {
+            rope_inv_freq.push((1.0 / std.f64.pow(base_f64, (2 * p).to_f64() / hd_f64)).to_f32())
+        }
+    }
     KvCache {
         max_seq
         seq_len: 0
@@ -83,6 +91,7 @@ pub fn KvCache.new(cfg: GptConfig, max_seq: u64, loop_override: u64) -> KvCache 
         ffn_buf: alloc_zero_vec(cfg.model_dim)
         logits: alloc_zero_vec(cfg.vocab_size)
         scores: alloc_zero_vec(max_seq)
+        rope_inv_freq
     }
 }
 
@@ -127,29 +136,6 @@ pub fn KvBranchGuard.rewind(move g: KvBranchGuard, mut c: KvCache) {
 
 pub fn KvCache.logits_view(c: KvCache) -> [f32] from { c } {
     c.logits.view_of()
-}
-
-priv fn apply_rope_single_pos(mut buf: [f32], n_heads: u64, head_dim: u64, pos: u64, base_theta: f32) {
-    let half: u64 = head_dim / 2
-    let pos_f: f64 = pos.to_f64()
-    let base_f64: f64 = base_theta.to_f64()
-    let hd_f64: f64 = head_dim.to_f64()
-    // Compute trig once per frequency pair and share across all `n_heads`!
-    for p in 0..half {
-        let freq: f64 = 1.0 / std.f64.pow(base_f64, (2 * p).to_f64() / hd_f64)
-        let angle: f64 = pos_f * freq
-        let c: f32 = std.f64.cos(angle).to_f32()
-        let s: f32 = std.f64.sin(angle).to_f32()
-        let p2: u64 = 2 * p
-        for h in 0..n_heads {
-            let i0: u64 = h * head_dim + p2
-            let i1: u64 = i0 + 1
-            let x0: f32 = buf[i0]
-            let x1: f32 = buf[i1]
-            buf[i0] = x0 * c - x1 * s
-            buf[i1] = x0 * s + x1 * c
-        }
-    }
 }
 
 /// Process ONE token incrementally through `model` at position `cache.seq_len` (zero heap allocs!).
@@ -270,9 +256,31 @@ pub fn MiniGpt.step_cached(
 
             match model.blocks[l].mixer_params {
                 .CausalGqa => {
-                    // RoPE at exact position `pos`
-                    apply_rope_single_pos(mut cache.q_buf.slice_mut(0, d), n_heads, head_dim, pos, model.blocks[l].rope_theta)
-                    apply_rope_single_pos(mut cache.k_buf.slice_mut(0, kv_dim), n_kv, head_dim, pos, model.blocks[l].rope_theta)
+                    // RoPE at exact position `pos`: hoisted frequencies, one trig pair shared by Q and K!
+                    let half_hd: u64 = head_dim / 2
+                    let pos_f: f64 = pos.to_f64()
+                    for p in 0..half_hd {
+                        let angle: f64 = pos_f * cache.rope_inv_freq[p].to_f64()
+                        let c: f32 = std.f64.cos(angle).to_f32()
+                        let s: f32 = std.f64.sin(angle).to_f32()
+                        let p2: u64 = 2 * p
+                        for h in 0..n_heads {
+                            let i0: u64 = h * head_dim + p2
+                            let i1: u64 = i0 + 1
+                            let x0: f32 = cache.q_buf[i0]
+                            let x1: f32 = cache.q_buf[i1]
+                            cache.q_buf[i0] = x0 * c - x1 * s
+                            cache.q_buf[i1] = x0 * s + x1 * c
+                        }
+                        for h in 0..n_kv {
+                            let i0: u64 = h * head_dim + p2
+                            let i1: u64 = i0 + 1
+                            let x0: f32 = cache.k_buf[i0]
+                            let x1: f32 = cache.k_buf[i1]
+                            cache.k_buf[i0] = x0 * c - x1 * s
+                            cache.k_buf[i1] = x0 * s + x1 * c
+                        }
+                    }
 
                     // Append K and V into KV-cache at `pos`
                     let kv_pos_off: u64 = slot_base + pos * kv_dim

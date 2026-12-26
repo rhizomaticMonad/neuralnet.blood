@@ -209,19 +209,27 @@ test "Compute.Profile counts ops and FLOPs across stacked layers" {
     }
 }
 
-test "Compute.Simd matches Compute.Cpu on aligned and unaligned shapes" {
-    let (a, b, c_cpu, c_simd) = provide { Rng.Seeded(11) } {
+test "Compute.Simd matches scalar matmul on aligned and unaligned shapes" {
+    let (a, b, c_ref, c_simd) = provide { Rng.Seeded(11) } {
         let a: Tensor = Tensor.randn(Shape.d2("m", 11, "k", 19), 0.5)
         let b: Tensor = Tensor.randn(Shape.d2("k", 19, "n", 23), 0.5)
-        let c_cpu: Tensor = provide { Compute.Cpu } { tensor_matmul(a, b)? }
+        let c_ref: Tensor = Tensor.zeros(Shape.d2("m", 11, "n", 23))
+        for i in 0..11 {
+            for p in 0..19 {
+                let av: f32 = a.data[i * 19 + p]
+                for j in 0..23 {
+                    c_ref.data[i * 23 + j] += av * b.data[p * 23 + j]
+                }
+            }
+        }
         let c_simd: Tensor = provide { Compute.Simd } { tensor_matmul(a, b)? }
-        (move a, move b, move c_cpu, move c_simd)
+        (move a, move b, move c_ref, move c_simd)
     }
     let _ = a
     let _ = b
-    assert c_cpu.data.len() == c_simd.data.len()
-    for i in 0..c_cpu.data.len() {
-        assert_close(c_cpu.data[i], c_simd.data[i], 1e-4)
+    assert c_ref.data.len() == c_simd.data.len()
+    for i in 0..c_ref.data.len() {
+        assert_close(c_ref.data[i], c_simd.data[i], 1e-4)
     }
 }
 

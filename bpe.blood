@@ -151,12 +151,8 @@ pub struct CompactBpe {
 pub fn CompactBpe.from_text(text: str, num_merges: u64) -> CompactBpe {
     let bpe: BpeTokenizer = BpeTokenizer.train(text, num_merges)
     let encoded: Vec<u64> = bpe.encode(text)
-    let seen: Vec<bool> = Vec.with_capacity(bpe.vocab_size)
-    let bpe_to_dense: Vec<u64> = Vec.with_capacity(bpe.vocab_size)
-    for _ in 0..bpe.vocab_size {
-        seen.push(false)
-        bpe_to_dense.push(0)
-    }
+    let seen: Vec<bool> = Vec.filled(bpe.vocab_size, false)
+    let bpe_to_dense: Vec<u64> = Vec.filled(bpe.vocab_size, 0)
     for i in 0..encoded.len() {
         seen[encoded[i]] = true
     }

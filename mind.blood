@@ -170,62 +170,60 @@ priv const SACRED_HINTS: [str; 4] = [
     "chuang tzu"
 ]
 
-priv const MIND_STOPWORDS: [str; 120] = [
-    "about", "above", "after", "again", "against", "almost", "alone", "along",
-    "already", "also", "although", "always", "among", "another", "anyone", "anything",
-    "around", "back", "became", "because", "become", "been", "before", "being",
-    "between", "both", "came", "cannot", "could", "does", "doing", "done",
-    "down", "during", "each", "either", "else", "enough", "even", "ever",
-    "every", "feel", "feeling", "feels", "find", "first", "found", "from",
-    "give", "given", "going", "good", "great", "have", "having", "here",
-    "hers", "herself", "himself", "however", "into", "itself", "just", "keep",
-    "know", "known", "last", "least", "less", "like", "little", "long",
-    "look", "made", "make", "making", "many", "might", "more", "most",
-    "much", "must", "myself", "never", "next", "nothing", "often", "once",
-    "only", "other", "others", "ours", "over", "part", "people", "perhaps",
-    "place", "quite", "rather", "really", "right", "said", "same", "saying",
-    "says", "seem", "seemed", "seems", "seen", "shall", "should", "show",
-    "since", "some", "someone", "something", "sometimes", "still", "such", "take"
+// Sorted (binary-searched) union of the old stopword chain + both stopword tables (len >= 3).
+priv const STOPWORDS: [str; 233] = [
+    "about", "above", "after", "again", "against", "all", "almost", "alone", "along", "already", "also", "although",
+    "always", "among", "and", "another", "any", "anyone", "anything", "are", "around", "back", "became", "because",
+    "become", "been", "before", "being", "between", "both", "but", "came", "can", "cannot", "could", "day",
+    "did", "does", "doing", "done", "doth", "down", "during", "each", "either", "else", "enough", "even",
+    "ever", "every", "feel", "feeling", "feels", "few", "find", "first", "for", "found", "from", "get",
+    "give", "given", "going", "good", "got", "great", "had", "has", "hath", "have", "having", "her",
+    "here", "hers", "herself", "him", "himself", "his", "how", "however", "into", "its", "itself", "just",
+    "keep", "know", "known", "last", "least", "less", "let", "like", "little", "long", "look", "made",
+    "make", "making", "man", "many", "may", "men", "might", "more", "most", "much", "must", "myself",
+    "never", "new", "next", "nor", "not", "nothing", "now", "off", "often", "old", "once", "one",
+    "only", "other", "others", "our", "ours", "out", "over", "own", "part", "people", "perhaps", "place",
+    "put", "quite", "rather", "really", "right", "said", "same", "saw", "say", "saying", "says", "see",
+    "seem", "seemed", "seems", "seen", "set", "shall", "shalt", "she", "should", "show", "since", "some",
+    "someone", "something", "sometimes", "still", "such", "take", "taken", "tell", "than", "that", "the", "thee",
+    "their", "theirs", "them", "themselves", "then", "there", "these", "they", "thing", "things", "think", "thinking",
+    "this", "those", "thou", "though", "three", "through", "thus", "thy", "time", "today", "together", "too",
+    "toward", "towards", "two", "under", "until", "unto", "upon", "use", "used", "very", "want", "was",
+    "way", "well", "went", "were", "what", "whatever", "when", "where", "whether", "which", "while", "who",
+    "whom", "whose", "will", "with", "within", "without", "word", "words", "work", "would", "year", "years",
+    "yet", "you", "your", "yours", "yourself"
 ]
 
-priv const MIND_STOPWORDS_2: [str; 64] = [
-    "taken", "tell", "than", "that", "their", "theirs", "them", "themselves",
-    "then", "there", "these", "they", "thing", "things", "think", "thinking",
-    "this", "those", "though", "three", "through", "thus", "time", "today",
-    "together", "toward", "towards", "under", "until", "upon", "used", "very",
-    "want", "well", "went", "were", "what", "whatever", "when", "where",
-    "whether", "which", "while", "whom", "whose", "will", "with", "within",
-    "without", "word", "words", "work", "would", "year", "years", "your",
-    "yours", "yourself", "thee", "thou", "hath", "doth", "shalt", "unto"
-]
-
-// =============================================================================
-// 1. Helpers: ASCII Lowering, SHA-256 Hex, Genre, URN, & Stopword Tokenization
-// =============================================================================
+// --- Helpers: ASCII Lowering, SHA-256 Hex, Genre, URN, & Stopword Tokenization ---
 
 pub fn ascii_lower(s: str) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let b: u8 = s.byte(i)
+    let src: [u8] = s
+    for i in 0..src.len() {
+        let b: u8 = src[i]
         if b >= 'A' && b <= 'Z' {
             out.push_byte(b + 32u8)
         } else {
             out.push_byte(b)
         }
     }
-    out.to_str() catch { std.Malformed { .. } => s.clone() }
+    out.into_str() catch { std.Malformed { .. } => s.clone() }
 }
 
 priv const HEX_DIGITS: [u8; 16] = [
     '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
 ]
 
-priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
-    (try { b.to_str()? }).ok() ?? ""
+priv fn json_str_field(c: std.json.Cursor, key: str, fallback: str) -> str fails { MindError } {
+    c.str_or(key, fallback) catch {
+        std.json.Bad { .. } => fail MindError.BadJson { msg: "malformed JSON while reading `$key`" }
+    }
 }
 
-priv fn json_str_field(c: std.json.Cursor, key: str, fallback: str) -> str {
-    (try { c.str_or(key, fallback)? }).ok() ?? fallback.clone()
+priv fn json_u64_field(c: std.json.Cursor, key: str, fallback: u64) -> u64 fails { MindError } {
+    c.u64_or(key, fallback) catch {
+        std.json.Bad { .. } => fail MindError.BadJson { msg: "malformed JSON while reading `$key`" }
+    }
 }
 
 pub fn sha256_hex(data: [u8]) -> str {
@@ -236,7 +234,22 @@ pub fn sha256_hex(data: [u8]) -> str {
         out.push_byte(HEX_DIGITS[(b >> 4u8).to_u64()])
         out.push_byte(HEX_DIGITS[(b & 15u8).to_u64()])
     }
-    bytes_to_str_lossy(out)
+    out.into_str_lossy()
+}
+
+/// SHA-256 of the ASCII-lowercased text in one pass (used for dedup keys of personal notes).
+priv fn sha256_hex_lower(s: str) -> str {
+    let src: [u8] = s
+    let low: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0..src.len() {
+        let b: u8 = src[i]
+        if b >= 'A' && b <= 'Z' {
+            low.push_byte(b + 32u8)
+        } else {
+            low.push_byte(b)
+        }
+    }
+    sha256_hex(low.view_of())
 }
 
 pub fn trust_domain_str(td: TrustDomain) -> str {
@@ -256,13 +269,27 @@ pub fn genre_str(g: Genre) -> str {
     }
 }
 
-pub fn parse_genre(s: str) -> Genre {
-    let low: str = ascii_lower(s)
-    if low == "fiction" { return .Fiction }
-    if low == "poetry" { return .Poetry }
-    if low == "sacred" { return .Sacred }
-    if low == "voice_note" { return .VoiceNote }
+priv fn ascii_eq_ci(b: [u8], low: str) -> bool {
+    let lb: [u8] = low
+    if b.len() != lb.len() { return false }
+    for i in 0..b.len() {
+        let ch: u8 = b[i]
+        let lo: u8 = if ch >= 'A' && ch <= 'Z' { ch + 32u8 } else { ch }
+        if lo != lb[i] { return false }
+    }
+    true
+}
+
+priv fn parse_genre_bytes(b: [u8]) -> Genre {
+    if ascii_eq_ci(b, "fiction") { return .Fiction }
+    if ascii_eq_ci(b, "poetry") { return .Poetry }
+    if ascii_eq_ci(b, "sacred") { return .Sacred }
+    if ascii_eq_ci(b, "voice_note") { return .VoiceNote }
     .Essay
+}
+
+pub fn parse_genre(s: str) -> Genre {
+    parse_genre_bytes(s)
 }
 
 pub fn infer_work_genre(work_title: str, explicit_genre: str, preserve_linebreaks: bool) -> Genre {
@@ -271,27 +298,31 @@ pub fn infer_work_genre(work_title: str, explicit_genre: str, preserve_linebreak
     {
         return parse_genre(explicit_genre)
     }
-    let low: str = ascii_lower(work_title)
     for h in FICTION_HINTS {
-        if low.contains(h) { return .Fiction }
+        if text_contains_fold(work_title, h) { return .Fiction }
     }
     for h in SACRED_HINTS {
-        if low.contains(h) { return .Sacred }
+        if text_contains_fold(work_title, h) { return .Sacred }
     }
     if preserve_linebreaks { return .Poetry }
     for h in POETRY_HINTS {
-        if low.contains(h) { return .Poetry }
+        if text_contains_fold(work_title, h) { return .Poetry }
     }
     .Essay
 }
 
+priv fn text_contains_fold(s: str, needle: str) -> bool {
+    (try { s.find_fold_from(needle, 0)? }).is_ok()
+}
+
 pub fn make_witness_urn(mind_id: str, work_title: str, para_idx: u64) -> str {
-    let low: str = ascii_lower(work_title)
+    let wb: [u8] = work_title
     let slug_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40)
     let prev_us: bool = true
-    for i in 0..low.len() {
+    for i in 0..wb.len() {
         if slug_b.len() >= 40 { break }
-        let b: u8 = low.byte(i)
+        let ch: u8 = wb[i]
+        let b: u8 = if ch >= 'A' && ch <= 'Z' { ch + 32u8 } else { ch }
         let is_alnum: bool = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
         if is_alnum {
             slug_b.push_byte(b)
@@ -301,76 +332,71 @@ pub fn make_witness_urn(mind_id: str, work_title: str, para_idx: u64) -> str {
             prev_us = true
         }
     }
-    let slug: str = slug_b.to_str() catch { std.Malformed { .. } => "work" }
-    let trimmed: str = slug.trim()
-    let end_i: u64 = trimmed.len()
-    while end_i > 0 && trimmed.byte(end_i - 1) == '_' {
+    let end_i: u64 = slug_b.len()
+    while end_i > 0 && slug_b.byte(end_i - 1) == '_' {
         end_i -= 1
     }
-    let clean_slug: str = if end_i == 0 { "work" } else { trimmed[0..end_i].clone() }
+    let clean_slug: str = if end_i == 0 { "work" } else { slug_b.to_str_range(0, end_i) catch { std.Malformed { .. } => "work" } }
     "urn:mind:${mind_id}:${clean_slug}:${para_idx}"
 }
 
 priv fn is_stopword(t: str) -> bool {
-    if t.len() < 3 { return true }
-    if t == "the" || t == "and" || t == "for" || t == "are" || t == "but" || t == "not"
-        || t == "you" || t == "all" || t == "any" || t == "can" || t == "had" || t == "her"
-        || t == "was" || t == "one" || t == "our" || t == "out" || t == "day" || t == "get"
-        || t == "has" || t == "him" || t == "his" || t == "how" || t == "man" || t == "men"
-        || t == "new" || t == "now" || t == "old" || t == "see" || t == "two" || t == "way"
-        || t == "who" || t == "did" || t == "its" || t == "let" || t == "put" || t == "say"
-        || t == "she" || t == "too" || t == "use" || t == "may" || t == "own" || t == "yet"
-        || t == "nor" || t == "off" || t == "few" || t == "got" || t == "saw" || t == "set"
-        || t == "thy"
-    {
-        return true
-    }
-    for sw in MIND_STOPWORDS {
-        if t == sw { return true }
-    }
-    for sw in MIND_STOPWORDS_2 {
-        if t == sw { return true }
+    let tl: u64 = t.len()
+    if tl < 3 { return true }
+    if tl > 10 { return false }
+    let sws: [str] = STOPWORDS
+    let lo: u64 = 0
+    let hi: u64 = sws.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let sw: str = sws[mid]
+        if sw == t { return true }
+        if sw < t { lo = mid + 1 } else { hi = mid }
     }
     false
+}
+
+priv fn flush_term(mut out: Vec<str>, mut cur: std.bytes.Bytes) {
+    let end_i: u64 = cur.len()
+    while end_i > 0 && cur.byte(end_i - 1) == '\'' { end_i -= 1 }
+    if end_i >= 3 {
+        let tok: str = cur.to_str_range(0, end_i) ?? ""
+        if !is_stopword(tok) { out.push(tok) }
+    }
+    cur.clear()
+}
+
+priv fn tokenize_terms_into(text: str, mut out: Vec<str>) {
+    out.clear()
+    let cur: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    let b: [u8] = text
+    for i in 0..b.len() {
+        let ch: u8 = b[i]
+        let lo: u8 = if ch >= 'A' && ch <= 'Z' { ch + 32u8 } else { ch }
+        if (lo >= 'a' && lo <= 'z') || (lo == '\'' && cur.len() > 0) {
+            cur.push_byte(lo)
+        } else if cur.len() > 0 {
+            flush_term(mut out, mut cur)
+        }
+    }
+    if cur.len() > 0 {
+        flush_term(mut out, mut cur)
+    }
 }
 
 /// Extract clean lowercase alphabetic content terms (stopwords stripped) — zero regex deps!
 pub fn tokenize_terms(text: str) -> Vec<str> {
     let out: Vec<str> = []
-    let cur: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
-    for i in 0..text.len() {
-        let b: u8 = text.byte(i)
-        let lo: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
-        if (lo >= 'a' && lo <= 'z') || (lo == '\'' && cur.len() > 0) {
-            cur.push_byte(lo)
-        } else if cur.len() > 0 {
-            let s: str = bytes_to_str_lossy(cur)
-            cur.clear()
-            let end_i: u64 = s.len()
-            while end_i > 0 && s.byte(end_i - 1) == '\'' { end_i -= 1 }
-            if end_i >= 3 {
-                let tok: str = s[0..end_i].clone()
-                if !is_stopword(tok) { out.push(tok) }
-            }
-        }
-    }
-    if cur.len() > 0 {
-        let s: str = bytes_to_str_lossy(cur)
-        let end_i: u64 = s.len()
-        while end_i > 0 && s.byte(end_i - 1) == '\'' { end_i -= 1 }
-        if end_i >= 3 {
-            let tok: str = s[0..end_i].clone()
-            if !is_stopword(tok) { out.push(tok) }
-        }
-    }
+    tokenize_terms_into(text, mut out)
     out
 }
 
 pub fn count_words(text: str) -> u64 {
     let n: u64 = 0
     let in_w: bool = false
-    for i in 0..text.len() {
-        let b: u8 = text.byte(i)
+    let src: [u8] = text
+    for i in 0..src.len() {
+        let b: u8 = src[i]
         let ws: bool = b == ' ' || b == '\n' || b == '\r' || b == '\t'
         if ws {
             in_w = false
@@ -382,9 +408,7 @@ pub fn count_words(text: str) -> u64 {
     n
 }
 
-// =============================================================================
-// 2. bsqlite Typed Cell Helpers
-// =============================================================================
+// --- bsqlite Typed Cell Helpers ---
 
 priv fn ov_text(s: str) -> bsqlite.OwnedVal {
     bsqlite.OwnedVal.Text(std.bytes.of_str(s))
@@ -397,6 +421,14 @@ priv fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
         .Int(i) => "$i"
         .Real(f) => "$f"
         _ => ""
+    }
+}
+
+priv fn cell_bytes(rs: bsqlite.RowSet, row: u64, col: u64) -> [u8] from { rs } {
+    let .Some(v) = rs.cell(row, col) else { return [] }
+    match v {
+        .Text(bs) => bs.view_of()
+        _ => []
     }
 }
 
@@ -418,13 +450,42 @@ priv fn cell_f64(rs: bsqlite.RowSet, row: u64, col: u64) -> f64 {
     }
 }
 
+priv fn cell_year(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<u64> {
+    let b: [u8] = cell_bytes(rs, row, col)
+    if b.len() < 4 { return .None }
+    let yr: u64 = 0
+    for i in 0..4 {
+        let ch: u8 = b[i]
+        if ch < '0' || ch > '9' { return .None }
+        yr = yr * 10 + (ch - '0').to_u64()
+    }
+    .Some(yr)
+}
+
+/// Count whole-word, ASCII-case-insensitive occurrences using the stdlib's fast folded search.
+priv fn count_word_fold(text: str, term: str) -> u64 {
+    let tb: [u8] = text
+    let tl: u64 = term.len()
+    if tl == 0 || tb.len() < tl { return 0 }
+    let cnt: u64 = 0
+    let pos: u64 = 0
+    while pos + tl <= tb.len() {
+        let idx_opt: Option<u64> = (try { text.find_fold_from(term, pos)? }).ok()
+        let .Some(idx) = idx_opt else { break }
+        let left_ok: bool = idx == 0 || !is_ascii_alpha(tb[idx - 1])
+        let right_i: u64 = idx + tl
+        let right_ok: bool = right_i >= tb.len() || !is_ascii_alpha(tb[right_i])
+        if left_ok && right_ok { cnt += 1 }
+        pos = idx + tl
+    }
+    cnt
+}
+
 priv fn map_sql_err(e: bsqlite.Error) -> MindError {
     MindError.Sqlite { msg: bsqlite.error_text(e) }
 }
 
-// =============================================================================
-// 3. Qubes-Style Software Data Diode (`PUBLIC` vs `PRIVATE` hard boundary)
-// =============================================================================
+// --- Qubes-Style Software Data Diode (`PUBLIC` vs `PRIVATE` hard boundary) ---
 
 /// Unconditional Data Diode gate: rejects any artifact marked `PRIVATE` or lacking an
 /// explicit `PUBLIC` trust_domain tag. Combined with omitting `.Net` from `package.blood`
@@ -464,11 +525,11 @@ pub fn assert_public_export_allowed(path: str, context: str) needs { std.sys.Fs 
     if low.ends_with(".json") {
         let txt_opt: Option<str> = (try { std.sys.Fs.read_text(path)? }).ok()
         if txt_opt is .Some(txt) {
-            let raw: Vec<u8> = std.bytes.of_str(txt)
-            let cur: std.json.Cursor = std.json.Cursor.new(raw.view_of())
-            let dom: str = ascii_lower(json_str_field(cur, "trust_domain", ""))
-            let trad: str = ascii_lower(json_str_field(cur, "tradition", ""))
-            let lic: str = ascii_lower(json_str_field(cur, "license", ""))
+            let raw: [u8] = txt
+            let cur: std.json.Cursor = std.json.Cursor.new(raw)
+            let dom: str = ascii_lower(json_str_field(cur, "trust_domain", "")?)
+            let trad: str = ascii_lower(json_str_field(cur, "tradition", "")?)
+            let lic: str = ascii_lower(json_str_field(cur, "license", "")?)
             if dom == "private" || trad.contains("personal voice notes") || lic.contains("private") || lic.contains("personal") {
                 fail MindError.PrivacyDiodeDenied {
                     context: context.clone()
@@ -479,92 +540,88 @@ pub fn assert_public_export_allowed(path: str, context: str) needs { std.sys.Fs 
     }
 }
 
-// =============================================================================
-// 4. Single-File `.mind` SQLite 3 Container (Pack / Inspect / Replays)
-// =============================================================================
+// --- Single-File `.mind` SQLite 3 Container (Pack / Inspect / Replays) ---
 
 priv fn init_mind_tables(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec(
-        "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS witnesses (id INTEGER PRIMARY KEY AUTOINCREMENT, urn TEXT NOT NULL UNIQUE, work_title TEXT NOT NULL, section TEXT NOT NULL, para_idx INTEGER NOT NULL, genre TEXT NOT NULL DEFAULT 'essay', created_at TEXT NOT NULL DEFAULT '', word_count INTEGER NOT NULL, sha256 TEXT NOT NULL, source_url TEXT NOT NULL, license TEXT NOT NULL, text TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_witnesses_genre ON witnesses(genre); CREATE TABLE IF NOT EXISTS routing_centroid (term TEXT PRIMARY KEY, weight REAL NOT NULL); CREATE TABLE IF NOT EXISTS adapter_blobs (name TEXT PRIMARY KEY, format TEXT NOT NULL, rank INTEGER NOT NULL, alpha REAL NOT NULL, scale REAL NOT NULL, sha256 TEXT NOT NULL, config_json TEXT NOT NULL, payload BLOB NOT NULL); CREATE TABLE IF NOT EXISTS lineage (id INTEGER PRIMARY KEY AUTOINCREMENT, created_utc TEXT NOT NULL, kind TEXT NOT NULL, materials_json TEXT NOT NULL, products_json TEXT NOT NULL, payload_json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS eval_replays (replay_id TEXT PRIMARY KEY, created_utc TEXT NOT NULL, base_hash TEXT NOT NULL, cartridge_hashes_json TEXT NOT NULL, weights_json TEXT NOT NULL, prompt TEXT NOT NULL, witness_urns_json TEXT NOT NULL, seed INTEGER NOT NULL, top_k_checksum TEXT NOT NULL, output_text TEXT NOT NULL)"
     )?
-    let _ = db.exec(
-        "CREATE TABLE IF NOT EXISTS witnesses (id INTEGER PRIMARY KEY AUTOINCREMENT, urn TEXT NOT NULL UNIQUE, work_title TEXT NOT NULL, section TEXT NOT NULL, para_idx INTEGER NOT NULL, genre TEXT NOT NULL DEFAULT 'essay', created_at TEXT NOT NULL DEFAULT '', word_count INTEGER NOT NULL, sha256 TEXT NOT NULL, source_url TEXT NOT NULL, license TEXT NOT NULL, text TEXT NOT NULL)"
-    )?
-    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_witnesses_genre ON witnesses(genre)")?
-    let _ = db.exec(
-        "CREATE TABLE IF NOT EXISTS routing_centroid (term TEXT PRIMARY KEY, weight REAL NOT NULL)"
-    )?
-    let _ = db.exec(
-        "CREATE TABLE IF NOT EXISTS adapter_blobs (name TEXT PRIMARY KEY, format TEXT NOT NULL, rank INTEGER NOT NULL, alpha REAL NOT NULL, scale REAL NOT NULL, sha256 TEXT NOT NULL, config_json TEXT NOT NULL, payload BLOB NOT NULL)"
-    )?
-    let _ = db.exec(
-        "CREATE TABLE IF NOT EXISTS lineage (id INTEGER PRIMARY KEY AUTOINCREMENT, created_utc TEXT NOT NULL, kind TEXT NOT NULL, materials_json TEXT NOT NULL, products_json TEXT NOT NULL, payload_json TEXT NOT NULL)"
-    )?
-    let _ = db.exec(
-        "CREATE TABLE IF NOT EXISTS eval_replays (replay_id TEXT PRIMARY KEY, created_utc TEXT NOT NULL, base_hash TEXT NOT NULL, cartridge_hashes_json TEXT NOT NULL, weights_json TEXT NOT NULL, prompt TEXT NOT NULL, witness_urns_json TEXT NOT NULL, seed INTEGER NOT NULL, top_k_checksum TEXT NOT NULL, output_text TEXT NOT NULL)"
-    )?
-}
-
-priv struct TermScore {
-    term: str
-    weight: f64
 }
 
 /// Build an L2-normalized essay-weighted TF-IDF concept centroid (~16 KB) directly from witnesses.
 /// Essays/philosophy get 1.0x weight; fiction gets 0.25x so novel characters never hijack routing!
 pub fn compute_centroid_from_witnesses(witnesses: [Witness], top_terms: u64) -> Vec<(str, f64)> {
-    let tf: Map<str, f64> = Map.new()
-    let df: Map<str, u64> = Map.new()
+    let stats: Map<str, (f64, u64, u64)> = Map.new()
+    let terms: Vec<str> = []
     let n_docs: u64 = 0
 
     for wi in 0..witnesses.len {
         let g_w: f64 = if witnesses[wi].genre is .Fiction { 0.25 } else { 1.0 }
-        let terms: Vec<str> = tokenize_terms(witnesses[wi].text)
+        tokenize_terms_into(witnesses[wi].text, mut terms)
         if terms.is_empty() { continue }
         n_docs += 1
-        let seen: Set<str> = Set.new()
-        for t in move terms {
-            let prev: f64 = tf.lookup(t) ?? 0.0
-            tf.insert(t.clone(), prev + g_w)
-            if seen.insert(t.clone()) {
-                let pdf: u64 = df.lookup(t) ?? 0
-                df.insert(move t, pdf + 1)
-            }
+        let tv: [str] = terms.view_of()
+        for ti in 0..tv.len() {
+            let t: str = tv[ti]
+            let idx: u64 = stats.ensure_str(t, (0.0, 0, 0))
+            stats.with_value_mut(idx, |mut s| {
+                s.0 += g_w
+                if s.2 != n_docs {
+                    s.2 = n_docs
+                    s.1 += 1
+                }
+            })
         }
     }
     if n_docs == 0 { return [] }
 
-    let scored: Vec<TermScore> = []
+    let scored: Vec<(str, f64)> = []
     let n_f: f64 = n_docs.to_f64()
-    for k in tf.keys_view() {
-        let raw_c: f64 = tf.lookup(k) ?? 0.0
+    let keys: [str] = stats.keys_view()
+    let vals: [(f64, u64, u64)] = stats.values_view()
+    for i in 0..keys.len() {
+        let raw_c: f64 = vals[i].0
         if raw_c < 2.0 { continue }
-        let d_c: u64 = df.lookup(k) ?? 1
+        let d_c: u64 = vals[i].1
         let frac: f64 = d_c.to_f64() / n_f
         if frac > 0.65 { continue }
         let w: f64 = (1.0 + std.f64.ln(raw_c)) * std.f64.ln(1.0 + (n_f / (1.0 + d_c.to_f64())))
-        scored.push(TermScore { term: k.clone(), weight: w })
+        scored.push((keys[i].clone(), w))
     }
     scored.sort_by { a, b =>
-        if a.weight > b.weight { .Less }
-        else if a.weight < b.weight { .Greater }
+        if a.1 > b.1 { .Less }
+        else if a.1 < b.1 { .Greater }
         else { .Equal }
     }
 
     let keep_n: u64 = if scored.len() < top_terms { scored.len() } else { top_terms }
     let norm_sq: f64 = 0.0
     for i in 0..keep_n {
-        norm_sq += scored[i].weight * scored[i].weight
+        norm_sq += scored[i].1 * scored[i].1
     }
     let norm: f64 = if norm_sq > 1e-12 { std.f64.sqrt(norm_sq) } else { 1.0 }
-    let out: Vec<(str, f64)> = Vec.with_capacity(keep_n)
-    for i in 0..keep_n {
-        out.push((scored[i].term.clone(), scored[i].weight / norm))
+    for i in 0..keep_n { scored[i].1 = scored[i].1 / norm }
+    scored.truncate(keep_n)
+    scored
+}
+
+/// Write a single-file `.mind` SQLite 3 cartridge natively via `bsqlite`!
+priv const WITNESS_BATCH: u64 = 2048
+priv const CENTROID_BATCH: u64 = 4096
+
+/// Build a `(?,?,...),(?,?,...)` VALUES list for parameterized multi-row INSERTs.
+priv fn sql_values_placeholders(rows: u64, cols: u64) -> str {
+    let tuple: str = "(?"
+    for _ in 1..cols { tuple.push(",?") }
+    tuple.push(")")
+    let out: str = tuple.clone()
+    for _ in 1..rows {
+        out.push(",")
+        out.push(tuple)
     }
     out
 }
 
-/// Write a single-file `.mind` SQLite 3 cartridge natively via `bsqlite`!
 pub fn write_mind_cartridge(
     out_path: str
     meta: MindMeta
@@ -594,60 +651,73 @@ pub fn write_mind_cartridge(
             "${MIND_SCHEMA_VERSION}", meta.mind_id.clone(), meta.display_name.clone(), meta.tradition.clone(),
             meta.voice_notes.clone(), td_str.clone(), meta.corpus_sha256.clone(), meta.base_model.clone()
         ]
+        let meta_p: Vec<bsqlite.OwnedVal> = Vec.with_capacity(16)
         for mi in 0..8 {
-            let p: [bsqlite.OwnedVal; 2] = [ov_text(meta_keys[mi]), ov_text(meta_vals[mi])]
-            let _ = db.exec_params("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", p)?
+            meta_p.push(ov_text(meta_keys[mi]))
+            meta_p.push(ov_text(meta_vals[mi]))
         }
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?,?),(?,?),(?,?),(?,?),(?,?),(?,?),(?,?),(?,?)",
+            meta_p
+        )?
 
-        // Insert witnesses with safe URN deduplication
+        // Insert witnesses with safe URN deduplication, batched to amortize SQL parse cost.
         let seen_urns: Map<str, u64> = Map.new()
-        for wi in 0..witnesses.len {
-            let base_urn: str = witnesses[wi].urn.clone()
-            let cnt: u64 = seen_urns.lookup(base_urn) ?? 0
-            seen_urns.insert(base_urn.clone(), cnt + 1)
-            let final_urn: str = if cnt == 0 { move base_urn } else { "${base_urn}_${cnt}" }
-            let p: [bsqlite.OwnedVal; 11] = [
-                ov_text(final_urn),
-                ov_text(witnesses[wi].work_title),
-                ov_text(witnesses[wi].section),
-                bsqlite.OwnedVal.Int(witnesses[wi].para_idx.to_i64()),
-                ov_text(genre_str(witnesses[wi].genre)),
-                ov_text(witnesses[wi].created_at),
-                bsqlite.OwnedVal.Int(witnesses[wi].word_count.to_i64()),
-                ov_text(witnesses[wi].sha256),
-                ov_text(witnesses[wi].source_url),
-                ov_text(witnesses[wi].license),
-                ov_text(witnesses[wi].text)
-            ]
-            let _ = db.exec_params(
-                "INSERT INTO witnesses (urn, work_title, section, para_idx, genre, created_at, word_count, sha256, source_url, license, text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                p
-            )?
+        let wi: u64 = 0
+        while wi < witnesses.len {
+            let n: u64 = if witnesses.len - wi < WITNESS_BATCH { witnesses.len - wi } else { WITNESS_BATCH }
+            let sql: str = "INSERT INTO witnesses (urn, work_title, section, para_idx, genre, created_at, word_count, sha256, source_url, license, text) VALUES ${sql_values_placeholders(n, 11)}"
+            let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(n * 11)
+            for k in 0..n {
+                let row: u64 = wi + k
+                let cnt: u64 = seen_urns.lookup_str(witnesses[row].urn) ?? 0
+                seen_urns.insert(witnesses[row].urn.clone(), cnt + 1)
+                if cnt == 0 {
+                    params.push(ov_text(witnesses[row].urn))
+                } else {
+                    params.push(ov_text("${witnesses[row].urn}_${cnt}"))
+                }
+                params.push(ov_text(witnesses[row].work_title))
+                params.push(ov_text(witnesses[row].section))
+                params.push(bsqlite.OwnedVal.Int(witnesses[row].para_idx.to_i64()))
+                params.push(ov_text(genre_str(witnesses[row].genre)))
+                params.push(ov_text(witnesses[row].created_at))
+                params.push(bsqlite.OwnedVal.Int(witnesses[row].word_count.to_i64()))
+                params.push(ov_text(witnesses[row].sha256))
+                params.push(ov_text(witnesses[row].source_url))
+                params.push(ov_text(witnesses[row].license))
+                params.push(ov_text(witnesses[row].text))
+            }
+            let _ = db.exec_params(sql, params)?
+            wi += n
         }
 
-        for ci in 0..centroid.len() {
-            let p: [bsqlite.OwnedVal; 2] = [
-                ov_text(centroid[ci].0),
-                bsqlite.OwnedVal.Real(centroid[ci].1)
-            ]
-            let _ = db.exec_params("INSERT OR REPLACE INTO routing_centroid (term, weight) VALUES (?, ?)", p)?
+        let ci: u64 = 0
+        while ci < centroid.len() {
+            let n: u64 = if centroid.len() - ci < CENTROID_BATCH { centroid.len() - ci } else { CENTROID_BATCH }
+            let sql: str = "INSERT OR REPLACE INTO routing_centroid (term, weight) VALUES ${sql_values_placeholders(n, 2)}"
+            let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(n * 2)
+            for k in 0..n {
+                params.push(ov_text(centroid[ci + k].0))
+                params.push(bsqlite.OwnedVal.Real(centroid[ci + k].1))
+            }
+            let _ = db.exec_params(sql, params)?
+            ci += n
         }
 
         // Optional: embed PEFT + MLX-normalized adapter BLOBs natively via peft_mlx.blood!
         if adapter_dir is .Some(adir) {
             let st_p: str = std.path.join(adir, "adapter_model.safetensors")
-            let st_ok: bool = try { std.sys.Fs.exists(st_p)? } catch { std.sys.IoError { .. } => false }
-            if st_ok {
-                let raw_peft: Vec<u8> = std.sys.Fs.read(st_p) catch {
-                    std.sys.IoError { .. } => []
+            let raw_peft: Vec<u8> = std.sys.Fs.read(st_p) catch { std.sys.IoError { .. } => [] }
+            if !raw_peft.is_empty() {
+                let cfg_p: str = std.path.join(adir, "adapter_config.json")
+                let cfg_txt: str = std.sys.Fs.read_text(cfg_p) catch {
+                    std.sys.IoError { .. } => fail bsqlite.Error.Io
+                    std.Malformed { .. } => fail bsqlite.Error.Usage
                 }
-                if !raw_peft.is_empty() {
-                    let cfg_p: str = std.path.join(adir, "adapter_config.json")
-                    let cfg_txt: str = try { std.sys.Fs.read_text(cfg_p)? } catch {
-                        std.sys.IoError { .. } => "{}"
-                        std.Malformed { .. } => "{}"
-                    }
-                    let pcfg: PeftConfig = parse_peft_config_json(cfg_txt)
+                let pcfg: PeftConfig = parse_peft_config_json(cfg_txt) catch {
+                    e => fail bsqlite.Error.Usage
+                }
                     let scale: f64 = pcfg.lora_alpha / (if pcfg.r > 0 { pcfg.r } else { 1 }).to_f64()
                     let peft_sha: str = sha256_hex(raw_peft.view_of())
                     let conv_opt: Option<MlxConverted> = try {
@@ -687,7 +757,6 @@ pub fn write_mind_cartridge(
                         )?
                         adapter_count += 1
                     }
-                }
             }
         }
 
@@ -725,6 +794,59 @@ pub fn write_mind_cartridge(
     }
 }
 
+priv struct WitnessDefaults {
+    default_work: str
+    section: str
+    source_url: str
+    license: str
+    preserve_lb: bool
+    force_voice_note: bool
+}
+
+/// Parse one `passages.jsonl` object in a single streaming pass; defaults are computed lazily.
+priv fn parse_witness_line(
+    line: view str
+    mind_id: str
+    defaults: WitnessDefaults
+    default_para: u64
+) -> Option<Witness> fails { MindError } {
+    let raw: [u8] = line
+    let trimmed: [u8] = std.bytes.trim_ascii(raw)
+    if trimmed.len() == 0 { return .None }
+    let cur: std.json.Cursor = std.json.Cursor.new(trimmed)
+    let text: str = json_str_field(cur, "text", "")?
+    if text.is_empty() { return .None }
+    let work: str = json_str_field(cur, "work_title", defaults.default_work)?
+    let sec: str = json_str_field(cur, "section", defaults.section)?
+    let pidx: u64 = json_u64_field(cur, "para_idx", default_para)?
+    let expl_g: str = json_str_field(cur, "genre", "")?
+    let g: Genre = if defaults.force_voice_note { .VoiceNote } else { infer_work_genre(work, expl_g, defaults.preserve_lb) }
+    let urn_raw: str = json_str_field(cur, "urn", "")?
+    let urn: str = if urn_raw.is_empty() { make_witness_urn(mind_id, work, pidx) } else { move urn_raw }
+    let created_at: str = json_str_field(cur, "created_at", "")?
+    let wc_opt: Option<u64> = cur.opt_u64("word_count") catch {
+        std.json.Bad { .. } => fail MindError.BadJson { msg: "malformed JSON while reading `word_count`" }
+    }
+    let wc: u64 = if wc_opt is .Some(v) { v } else { count_words(text) }
+    let sha_raw: str = json_str_field(cur, "sha256", "")?
+    let sha: str = if sha_raw.is_empty() { sha256_hex(text) } else { move sha_raw }
+    let surl: str = json_str_field(cur, "source_url", defaults.source_url)?
+    let lic: str = json_str_field(cur, "license", defaults.license)?
+    .Some(Witness {
+        urn
+        work_title: work
+        section: sec
+        para_idx: pidx
+        genre: g
+        created_at
+        word_count: wc
+        sha256: sha
+        source_url: surl
+        license: lic
+        text
+    })
+}
+
 /// Pack an existing `minds/data/<id>/` directory (`manifest.json` + `passages.jsonl`) into `<out_path>.mind`.
 pub fn pack_mind_dir_to_cartridge(
     mind_dir: str
@@ -736,50 +858,37 @@ pub fn pack_mind_dir_to_cartridge(
         std.sys.IoError { .. } => fail MindError.Io { msg: "missing manifest.json in $mind_dir" }
         std.Malformed { .. } => fail MindError.BadJson { msg: "invalid utf8 in manifest.json" }
     }
-    let man_raw: Vec<u8> = std.bytes.of_str(man_txt)
-    let mc: std.json.Cursor = std.json.Cursor.new(man_raw.view_of())
-    let mind_id: str = json_str_field(mc, "mind_id", "unknown")
-    let display_name: str = json_str_field(mc, "display_name", mind_id)
-    let tradition: str = json_str_field(mc, "tradition", "")
-    let voice_notes: str = json_str_field(mc, "voice_notes", "")
-    let preserve_lb: bool = (try { mc.bool_or("preserve_linebreaks", false)? }).ok() ?? false
-    let td_raw: str = ascii_lower(json_str_field(mc, "trust_domain", ""))
+    let man_raw: [u8] = man_txt
+    let mc: std.json.Cursor = std.json.Cursor.new(man_raw)
+    let mind_id: str = json_str_field(mc, "mind_id", "unknown")?
+    let display_name: str = json_str_field(mc, "display_name", mind_id)?
+    let tradition: str = json_str_field(mc, "tradition", "")?
+    let voice_notes: str = json_str_field(mc, "voice_notes", "")?
+    let preserve_lb: bool = mc.bool_or("preserve_linebreaks", false) catch {
+        std.json.Bad { .. } => fail MindError.BadJson { msg: "malformed manifest.json" }
+    }
+    let td_raw: str = ascii_lower(json_str_field(mc, "trust_domain", "")?)
     let td: TrustDomain = if td_raw == "private" || ascii_lower(tradition).contains("personal") {
         .Private
     } else {
         .Public
     }
-    let corpus_sha: str = (try { mc.field("stats")?.str_or("corpus_sha256", "")? }).ok() ?? ""
+    let corpus_sha: str = try {
+        if mc.get_field("stats")? is .Some(sc) { sc.str_or("corpus_sha256", "")? } else { "" }
+    } catch {
+        std.json.Bad { .. } => fail MindError.BadJson { msg: "malformed manifest.json" }
+    }
 
     let p_txt: str = std.sys.Fs.read_text(std.path.join(mind_dir, "passages.jsonl")) catch {
         std.sys.IoError { .. } => fail MindError.Io { msg: "missing passages.jsonl in $mind_dir" }
         std.Malformed { .. } => fail MindError.BadJson { msg: "invalid utf8 in passages.jsonl" }
     }
     let witnesses: Vec<Witness> = []
-    for line in p_txt.lines() {
-        let trimmed: str = line.trim()
-        if trimmed.is_empty() { continue }
-        let lb: Vec<u8> = std.bytes.of_str(trimmed)
-        let lc: std.json.Cursor = std.json.Cursor.new(lb.view_of())
-        let work: str = json_str_field(lc, "work_title", "Main")
-        let sec: str = json_str_field(lc, "section", "Main")
-        let pidx: u64 = (try { lc.u64_or("para_idx", witnesses.len() + 1)? }).ok() ?? (witnesses.len() + 1)
-        let expl_g: str = json_str_field(lc, "genre", "")
-        let g: Genre = infer_work_genre(work, expl_g, preserve_lb)
-        let text: str = json_str_field(lc, "text", "")
-        if text.is_empty() { continue }
-        let urn_raw: str = json_str_field(lc, "urn", "")
-        let urn: str = if urn_raw.is_empty() { make_witness_urn(mind_id, work, pidx) } else { move urn_raw }
-        let created_at: str = json_str_field(lc, "created_at", "")
-        let wc: u64 = (try { lc.u64_or("word_count", count_words(text))? }).ok() ?? count_words(text)
-        let sha_raw: str = json_str_field(lc, "sha256", "")
-        let sha: str = if sha_raw.is_empty() { sha256_hex(std.bytes.of_str(text).view_of()) } else { move sha_raw }
-        let surl: str = json_str_field(lc, "source_url", "")
-        let lic: str = json_str_field(lc, "license", "")
-        witnesses.push(Witness {
-            urn, work_title: work, section: sec, para_idx: pidx, genre: g,
-            created_at, word_count: wc, sha256: sha, source_url: surl, license: lic, text
-        })
+    let defaults: WitnessDefaults = WitnessDefaults { default_work: "Main", section: "Main", source_url: "", license: "", preserve_lb, force_voice_note: false }
+    for line in p_txt.lines_views() {
+        let w_opt: Option<Witness> = parse_witness_line(line, mind_id, defaults, witnesses.len() + 1)?
+        let .Some(w) = w_opt else { continue }
+        witnesses.push(move w)
     }
 
     let meta: MindMeta = MindMeta {
@@ -805,10 +914,9 @@ pub fn inspect_mind_cartridge(path: str) -> MindSummary needs { std.sys.Fs } fai
         for i in 0..mrs.len() {
             meta.insert(cell_str(mrs, i, 0), cell_str(mrs, i, 1))
         }
-        let wrs: bsqlite.RowSet = db.query("SELECT COUNT(*) FROM witnesses")?
-        let crs: bsqlite.RowSet = db.query("SELECT COUNT(*) FROM routing_centroid")?
-        let ars: bsqlite.RowSet = db.query("SELECT COUNT(*) FROM adapter_blobs")?
-        let rrs: bsqlite.RowSet = db.query("SELECT COUNT(*) FROM eval_replays")?
+        let counts: bsqlite.RowSet = db.query(
+            "SELECT (SELECT COUNT(*) FROM witnesses), (SELECT COUNT(*) FROM routing_centroid), (SELECT COUNT(*) FROM adapter_blobs), (SELECT COUNT(*) FROM eval_replays)"
+        )?
         let td_s: str = ascii_lower(meta.lookup("trust_domain") ?? "public")
         let td: TrustDomain = if td_s == "private" { .Private } else { .Public }
         MindSummary {
@@ -818,10 +926,10 @@ pub fn inspect_mind_cartridge(path: str) -> MindSummary needs { std.sys.Fs } fai
             tradition: meta.lookup("tradition") ?? ""
             trust_domain: td
             corpus_sha256: meta.lookup("corpus_sha256") ?? ""
-            witnesses: cell_i64(wrs, 0, 0).to_u64()
-            centroid_terms: cell_i64(crs, 0, 0).to_u64()
-            adapter_count: cell_i64(ars, 0, 0).to_u64()
-            eval_replays: cell_i64(rrs, 0, 0).to_u64()
+            witnesses: cell_i64(counts, 0, 0).to_u64()
+            centroid_terms: cell_i64(counts, 0, 1).to_u64()
+            adapter_count: cell_i64(counts, 0, 2).to_u64()
+            eval_replays: cell_i64(counts, 0, 3).to_u64()
         }
     }
     db.close()
@@ -865,86 +973,91 @@ pub fn record_eval_replay(
     }
 }
 
-// =============================================================================
-// 5. Genre-Aware Relevance-Gated Native Blood BM25 Witness Retriever
-// =============================================================================
+// --- Genre-Aware Relevance-Gated Native Blood BM25 Witness Retriever ---
 
-/// Stream witnesses natively from a `.mind` SQLite 3 cartridge, compute true BM25 +
-/// lexical overlap + genre multiplier (`allow_fiction=false` excludes novel bleed!) +
-/// temporal recency boost (`2026 > 2021` for `voice_note`) + hard relevance floor!
-pub fn retrieve_witnesses_mind(
-    cartridge_path: str
-    query_text: str
-    limit: u64
-    allow_fiction: bool
-    min_score_ratio: f64
-) -> Vec<WitnessHit> needs { std.sys.Fs } fails { MindError } {
+priv fn query_terms_from_text(query_text: str) -> Vec<str> {
     let q_all: Vec<str> = tokenize_terms(query_text)
     let q_terms: Vec<str> = []
     let q_set: Set<str> = Set.new()
     for qt in move q_all {
         if q_terms.len() >= 12 { break }
-        if q_set.insert(qt.clone()) { q_terms.push(move qt) }
+        if q_set.insert_str_view(qt) { q_terms.push(move qt) }
     }
-    if q_terms.is_empty() { return [] }
+    q_terms
+}
 
-    let db: bsqlite.Database = bsqlite.Database.open(cartridge_path) catch {
-        e => fail map_sql_err(e)
+/// Build a SQL `LIKE` candidate filter from ASCII `[a-z']` tokens (no `%`/`_`/NUL wildcards).
+priv fn like_prefilter_sql(q_terms: [str]) -> str {
+    let sql: str = "("
+    for qi in 0..q_terms.len {
+        if qi > 0 { sql.push(" OR ") }
+        sql.push("text LIKE '%")
+        sql.push(q_terms[qi].replace("'", "''"))
+        sql.push("%'")
     }
-    let rows_res = try {
-        let sql: str = if allow_fiction {
-            "SELECT urn, work_title, section, para_idx, genre, created_at, word_count, text FROM witnesses"
-        } else {
-            "SELECT urn, work_title, section, para_idx, genre, created_at, word_count, text FROM witnesses WHERE genre != 'fiction'"
-        }
-        db.query(sql)?
+    sql.push(")")
+    sql
+}
+
+/// Build a safely quoted comma-separated SQL string list from lowercase ASCII terms.
+priv fn sql_term_list(terms: [str]) -> str {
+    let out: str = ""
+    for i in 0..terms.len {
+        if i > 0 { out.push(",") }
+        out.push("'")
+        out.push(terms[i].replace("'", "''"))
+        out.push("'")
     }
-    db.close()
-    let rs: bsqlite.RowSet = match move rows_res {
-        .Ok(v) => move v
-        .Err(e) => fail map_sql_err(e)
+    out
+}
+
+/// Stream witnesses from an already-open `.mind` database, compute true BM25 +
+/// lexical overlap + genre multiplier (`allow_fiction=false` excludes novel bleed!) +
+/// temporal recency boost (`2026 > 2021` for `voice_note`) + hard relevance floor!
+priv fn retrieve_witnesses_db(
+    mut db: bsqlite.Database
+    q_terms: [str]
+    limit: u64
+    allow_fiction: bool
+    min_score_ratio: f64
+) -> Vec<WitnessHit> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if q_terms.len == 0 || limit == 0 { return [] }
+    let n_q: u64 = q_terms.len
+    let genre_filter: str = if allow_fiction { "" } else { "genre != 'fiction' AND " }
+    let sql: str = "SELECT urn, work_title, section, para_idx, genre, created_at, word_count, text FROM witnesses WHERE ${genre_filter}${like_prefilter_sql(q_terms)}"
+    let rs: bsqlite.RowSet = db.query(sql)?
+    if rs.len() == 0 { return [] }
+
+    let agg_sql: str = if allow_fiction {
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN word_count > 0 THEN word_count ELSE 1 END), 0) FROM witnesses"
+    } else {
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN word_count > 0 THEN word_count ELSE 1 END), 0) FROM witnesses WHERE genre != 'fiction'"
     }
-    let n_docs: u64 = rs.len()
+    let agg: bsqlite.RowSet = db.query(agg_sql)?
+    let n_docs: u64 = cell_i64(agg, 0, 0).to_u64()
     if n_docs == 0 { return [] }
+    let total_wc: u64 = cell_i64(agg, 0, 1).to_u64()
 
-    // Pass 1: document frequency of each query term + average doc length (true BM25!)
-    let df_arr: Vec<u64> = Vec.filled(q_terms.len(), 0)
-    let total_wc: u64 = 0
-    // Store per-row lowercase text only for rows that match >= 1 query term
+    // Pass 1: exact whole-word term frequencies on LIKE-prefiltered candidate rows.
+    let df_arr: Vec<u64> = Vec.filled(n_q, 0)
     let matched_rows: Vec<u64> = []
     let matched_hits: Vec<u64> = []
-    let matched_tf_flat: Vec<u64> = [] // flat [matched_idx * n_q + qi]
-    let n_q: u64 = q_terms.len()
+    let matched_tf: Vec<u64> = [] // flat [matched_idx * n_q + qi]
 
-    for r in 0..n_docs {
-        let wc: u64 = cell_i64(rs, r, 6).to_u64()
-        total_wc += if wc > 0 { wc } else { 1 }
-        let low_txt: str = ascii_lower(cell_str(rs, r, 7))
+    let cand_n: u64 = rs.len()
+    for r in 0..cand_n {
+        let text: str = cell_str(rs, r, 7)
         let row_hits: u64 = 0
-        let base_off: u64 = matched_tf_flat.len()
+        let base_off: u64 = matched_tf.len()
         for qi in 0..n_q {
-            if low_txt.contains(q_terms[qi]) {
-                // Count whole-word occurrences accurately
-                let cnt: u64 = 0
-                let pos: u64 = 0
-                let qlen: u64 = q_terms[qi].len()
-                while pos + qlen <= low_txt.len() {
-                    let f_opt: Option<u64> = (try { low_txt.find_from(q_terms[qi], pos)? }).ok()
-                    let .Some(idx) = f_opt else { break }
-                    let left_ok: bool = idx == 0 || !is_ascii_alpha(low_txt.byte(idx - 1))
-                    let right_i: u64 = idx + qlen
-                    let right_ok: bool = right_i >= low_txt.len() || !is_ascii_alpha(low_txt.byte(right_i))
-                    if left_ok && right_ok { cnt += 1 }
-                    pos = idx + qlen
+            let cnt: u64 = count_word_fold(text, q_terms[qi])
+            if cnt > 0 {
+                if row_hits == 0 {
+                    for _ in 0..n_q { matched_tf.push(0) }
                 }
-                if cnt > 0 {
-                    if row_hits == 0 {
-                        for _ in 0..n_q { matched_tf_flat.push(0) }
-                    }
-                    matched_tf_flat[base_off + qi] = cnt
-                    df_arr[qi] += 1
-                    row_hits += 1
-                }
+                matched_tf[base_off + qi] = cnt
+                df_arr[qi] += 1
+                row_hits += 1
             }
         }
         if row_hits > 0 {
@@ -960,14 +1073,14 @@ pub fn retrieve_witnesses_mind(
     let q_denom: f64 = (if n_q < 6 { n_q } else { 6 }).to_f64()
     let n_f: f64 = n_docs.to_f64()
 
-    let hits: Vec<WitnessHit> = []
+    let ranked: Vec<(f64, u64)> = []
     for mi in 0..matched_rows.len() {
         let r: u64 = matched_rows[mi]
         let rh: u64 = matched_hits[mi]
         let dl: f64 = cell_i64(rs, r, 6).to_f64()
         let bm25: f64 = 0.0
         for qi in 0..n_q {
-            let tf_q: u64 = matched_tf_flat[mi * n_q + qi]
+            let tf_q: u64 = matched_tf[mi * n_q + qi]
             if tf_q == 0 { continue }
             let df_q: f64 = df_arr[qi].to_f64()
             let idf: f64 = std.f64.ln(1.0 + (n_f - df_q + 0.5) / (df_q + 0.5))
@@ -977,7 +1090,7 @@ pub fn retrieve_witnesses_mind(
         let overlap: f64 = rh.to_f64() / q_denom
         if overlap < min_score_ratio && bm25 < 2.2 { continue }
 
-        let g: Genre = parse_genre(cell_str(rs, r, 4))
+        let g: Genre = parse_genre_bytes(cell_bytes(rs, r, 4))
         let g_mult: f64 = match g {
             .Essay => 1.0
             .VoiceNote => 1.0
@@ -985,47 +1098,69 @@ pub fn retrieve_witnesses_mind(
             .Poetry => 0.95
             .Fiction => 0.45
         }
-        let created_at: str = cell_str(rs, r, 5)
         let rec_mult: f64 = 1.0
-        if g is .VoiceNote && created_at.len() >= 4 {
-            let yr_opt: Option<u64> = (try { std.num.parse_u64(created_at[0..4])? }).ok()
-            if yr_opt is .Some(yr) {
+        if g is .VoiceNote {
+            if cell_year(rs, r, 5) is .Some(yr) {
                 let age: f64 = if yr < 2026 { (2026 - yr).to_f64() } else { 0.0 }
                 rec_mult = 1.0 + 0.25 / (1.0 + 0.5 * age)
             }
         }
         let score: f64 = bm25 * (0.5 + overlap) * g_mult * rec_mult
+        ranked.push((score, mi))
+    }
+
+    ranked.sort_by { a, b =>
+        if a.0 > b.0 { .Less }
+        else if a.0 < b.0 { .Greater }
+        else { .Equal }
+    }
+    let take: u64 = if ranked.len() > limit { limit } else { ranked.len() }
+    let hits: Vec<WitnessHit> = Vec.with_capacity(take)
+    for k in 0..take {
+        let mi: u64 = ranked[k].1
+        let r: u64 = matched_rows[mi]
         hits.push(WitnessHit {
             urn: cell_str(rs, r, 0)
             work_title: cell_str(rs, r, 1)
             section: cell_str(rs, r, 2)
             para_idx: cell_i64(rs, r, 3).to_u64()
-            genre: g
-            created_at
+            genre: parse_genre_bytes(cell_bytes(rs, r, 4))
+            created_at: cell_str(rs, r, 5)
             text: cell_str(rs, r, 7)
-            score
-            term_hits: rh
+            score: ranked[k].0
+            term_hits: matched_hits[mi]
         })
     }
-
-    hits.sort_by { a, b =>
-        if a.score > b.score { .Less }
-        else if a.score < b.score { .Greater }
-        else { .Equal }
-    }
-    if hits.len() > limit {
-        hits.truncate(limit)
-    }
     hits
+}
+
+pub fn retrieve_witnesses_mind(
+    cartridge_path: str
+    query_text: str
+    limit: u64
+    allow_fiction: bool
+    min_score_ratio: f64
+) -> Vec<WitnessHit> needs { std.sys.Fs } fails { MindError } {
+    let q_terms: Vec<str> = query_terms_from_text(query_text)
+    if q_terms.is_empty() { return [] }
+    let db: bsqlite.Database = bsqlite.Database.open(cartridge_path) catch {
+        e => fail map_sql_err(e)
+    }
+    let res: Result<Vec<WitnessHit>, bsqlite.Error> = try {
+        retrieve_witnesses_db(mut db, q_terms.view_of(), limit, allow_fiction, min_score_ratio)?
+    }
+    db.close()
+    match move res {
+        .Ok(v) => move v
+        .Err(e) => fail map_sql_err(e)
+    }
 }
 
 priv fn is_ascii_alpha(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
-// =============================================================================
-// 6. Zero-RAM O(M) Semantic Centroid Router (0 MB LoRAs Loaded!)
-// =============================================================================
+// --- Zero-RAM O(M) Semantic Centroid Router (0 MB LoRAs Loaded!) ---
 
 /// Route an incoming voice note across any number of `.mind` cartridges in pure Blood
 /// using each cartridge's ~16 KB `routing_centroid` + non-fiction witness BM25 + voice profile!
@@ -1035,75 +1170,83 @@ pub fn route_across_cartridges(
     temperature: f64
 ) -> Vec<RouteResult> needs { std.sys.Fs } fails { MindError } {
     if cartridge_paths.len == 0 { return [] }
-    let q_terms: Vec<str> = tokenize_terms(voice_note)
+    let q_all: Vec<str> = tokenize_terms(voice_note)
     let q_counts: Map<str, f64> = Map.new()
-    for t in move q_terms {
-        let prev: f64 = q_counts.lookup(t) ?? 0.0
-        q_counts.insert(move t, prev + 1.0)
+    for t in move q_all {
+        let idx: u64 = q_counts.ensure_str(t, 0.0)
+        q_counts.with_value_mut(idx, |mut v| { v += 1.0 })
     }
+    // Map preserves insertion order, so its first 12 keys are the distinct query terms in order.
+    let q_keys: [str] = q_counts.keys_view()
+    let q_n: u64 = if q_counts.len() < 12 { q_counts.len() } else { 12 }
+    let q_terms: [str] = q_keys[0..q_n]
+    let centroid_sql: str = "SELECT term, weight FROM routing_centroid WHERE term IN (${sql_term_list(q_keys)})"
     let q_sq: f64 = 0.0
-    for k in q_counts.keys_view() {
-        let v: f64 = q_counts.lookup(k) ?? 0.0
-        q_sq += v * v
-    }
+    for v in q_counts.values_view() { q_sq += v * v }
     let q_norm: f64 = if q_sq > 1e-12 { std.f64.sqrt(q_sq) } else { 1.0 }
     let q_denom: f64 = (if q_counts.len() < 5 { if q_counts.len() > 0 { q_counts.len() } else { 1 } } else { 5 }).to_f64()
 
     let results: Vec<RouteResult> = Vec.with_capacity(cartridge_paths.len)
+    let prof_terms: Vec<str> = []
+    let p_set: Set<str> = Set.new()
     for ci in 0..cartridge_paths.len {
         let cp: str = cartridge_paths[ci]
         let db: bsqlite.Database = bsqlite.Database.open(cp) catch {
             e => fail map_sql_err(e)
         }
-        let load_res = try {
+        let res: Result<RouteResult, bsqlite.Error> = try {
             let mrs: bsqlite.RowSet = db.query("SELECT key, value FROM meta WHERE key IN ('mind_id', 'tradition', 'voice_notes')")?
-            let mind_id: str = cp.clone()
+            let mind_id: str = ""
+            let have_id: bool = false
             let prof_txt: str = ""
             for i in 0..mrs.len() {
                 let k: str = cell_str(mrs, i, 0)
                 let v: str = cell_str(mrs, i, 1)
-                if k == "mind_id" { mind_id = move v }
+                if k == "mind_id" {
+                    mind_id = move v
+                    have_id = true
+                }
                 else { prof_txt.push(" "); prof_txt.push(v) }
             }
-            let crs: bsqlite.RowSet = db.query("SELECT term, weight FROM routing_centroid")?
+            if !have_id { mind_id = cp.clone() }
             let c_sim: f64 = 0.0
-            for i in 0..crs.len() {
-                let term: str = cell_str(crs, i, 0)
-                if q_counts.lookup(term) is .Some(qc) {
-                    c_sim += (qc / q_norm) * cell_f64(crs, i, 1)
+            if q_counts.len() > 0 {
+                let crs: bsqlite.RowSet = db.query(centroid_sql)?
+                for i in 0..crs.len() {
+                    let term_b: [u8] = cell_bytes(crs, i, 0)
+                    if q_counts.lookup_bytes(term_b) is .Some(qc) {
+                        c_sim += (qc / q_norm) * cell_f64(crs, i, 1)
+                    }
                 }
             }
-            (mind_id, prof_txt, c_sim)
+            let hits: Vec<WitnessHit> = retrieve_witnesses_db(mut db, q_terms, 3, false, 0.10)?
+            let bm25_sum: f64 = 0.0
+            for h in hits { bm25_sum += h.score }
+            let bm25_sig: f64 = std.f64.tanh((bm25_sum / 3.0) / 6.0)
+
+            p_set.clear()
+            tokenize_terms_into(prof_txt, mut prof_terms)
+            for pt in prof_terms.view_of() { let _ = p_set.insert_str_view(pt) }
+            let p_hits: u64 = 0
+            for qk in q_counts.keys_view() {
+                if p_set.contains_str(qk) { p_hits += 1 }
+            }
+            let prof_sig: f64 = p_hits.to_f64() / q_denom
+            RouteResult {
+                mind_id
+                prob: 0.0
+                centroid_sim: c_sim
+                witness_sig: bm25_sig
+                profile_sig: prof_sig
+                combined: 0.55 * c_sim + 0.35 * bm25_sig + 0.10 * prof_sig
+            }
         }
         db.close()
-        let (mind_id, prof_txt, c_sim) = match move load_res {
+        let rr: RouteResult = match move res {
             .Ok(v) => move v
             .Err(e) => fail map_sql_err(e)
         }
-
-        let hits: Vec<WitnessHit> = retrieve_witnesses_mind(cp, voice_note, 3, false, 0.10)?
-        let bm25_sum: f64 = 0.0
-        for h in hits { bm25_sum += h.score }
-        let bm25_sig: f64 = std.f64.tanh((bm25_sum / 3.0) / 6.0)
-
-        let p_terms: Vec<str> = tokenize_terms(prof_txt)
-        let p_set: Set<str> = Set.new()
-        for pt in move p_terms { let _ = p_set.insert(move pt) }
-        let p_hits: u64 = 0
-        for qk in q_counts.keys_view() {
-            if p_set.contains(qk) { p_hits += 1 }
-        }
-        let prof_sig: f64 = p_hits.to_f64() / q_denom
-        let combined: f64 = 0.55 * c_sim + 0.35 * bm25_sig + 0.10 * prof_sig
-
-        results.push(RouteResult {
-            mind_id
-            prob: 0.0
-            centroid_sim: c_sim
-            witness_sig: bm25_sig
-            profile_sig: prof_sig
-            combined
-        })
+        results.push(move rr)
     }
 
     // Z-score + crisp softmax
@@ -1123,21 +1266,18 @@ pub fn route_across_cartridges(
     } else {
         let tau: f64 = if temperature > 0.10 { temperature } else { 0.10 }
         let max_l: f64 = -1.0e9
-        let logits: Vec<f64> = Vec.with_capacity(results.len())
-        for r in results {
+        for r in mut results {
             let l: f64 = ((r.combined - mean) / sd) / tau
-            logits.push(l)
+            r.prob = l
             if l > max_l { max_l = l }
         }
         let sum_e: f64 = 0.0
-        for e in mut logits {
-            let ev: f64 = std.f64.exp(e - max_l)
-            e = ev
+        for r in mut results {
+            let ev: f64 = std.f64.exp(r.prob - max_l)
+            r.prob = ev
             sum_e += ev
         }
-        for i in 0..results.len() {
-            results[i].prob = logits[i] / sum_e
-        }
+        for r in mut results { r.prob = r.prob / sum_e }
     }
 
     results.sort_by { a, b =>
@@ -1148,15 +1288,14 @@ pub fn route_across_cartridges(
     results
 }
 
-// =============================================================================
-// 7. Philology Witness vs. Scholion Transclusion Gate + Dark Cockpit Annunciators
-// =============================================================================
+// --- Philology Witness vs. Scholion Transclusion Gate + Dark Cockpit Annunciators ---
 
 priv fn norm_quote_str(s: str) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let src: [u8] = s
     let prev_sp: bool = true
-    for i in 0..s.len() {
-        let b: u8 = s.byte(i)
+    for i in 0..src.len() {
+        let b: u8 = src[i]
         let lo: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
         if (lo >= 'a' && lo <= 'z') || (lo >= '0' && lo <= '9') {
             out.push_byte(lo)
@@ -1166,8 +1305,8 @@ priv fn norm_quote_str(s: str) -> str {
             prev_sp = true
         }
     }
-    let raw: str = bytes_to_str_lossy(out)
-    raw.trim()
+    if prev_sp && out.len() > 0 { out.truncate(out.len() - 1) }
+    out.into_str_lossy()
 }
 
 /// Extract quoted spans (`"..."`) from `reply_text` and verify each against immutable SQLite witnesses.
@@ -1176,12 +1315,13 @@ pub fn verify_reply_citations(reply_text: str, witnesses: [WitnessHit]) -> Citat
     // Extract double-quoted spans (18..320 bytes)
     let quotes: Vec<str> = []
     let i: u64 = 0
-    let n: u64 = reply_text.len()
+    let rb: [u8] = reply_text
+    let n: u64 = rb.len()
     while i < n {
-        if reply_text.byte(i) == '"' {
+        if rb[i] == '"' {
             let start: u64 = i + 1
             let j: u64 = start
-            while j < n && reply_text.byte(j) != '"' { j += 1 }
+            while j < n && rb[j] != '"' { j += 1 }
             if j < n {
                 let qlen: u64 = j - start
                 if qlen >= 18 && qlen <= 320 {
@@ -1195,8 +1335,12 @@ pub fn verify_reply_citations(reply_text: str, witnesses: [WitnessHit]) -> Citat
     }
 
     let norm_w: Vec<str> = Vec.with_capacity(witnesses.len)
+    let w_sets: Vec<Set<str>> = Vec.with_capacity(witnesses.len)
     for wi in 0..witnesses.len {
         norm_w.push(norm_quote_str(witnesses[wi].text))
+        let ws: Set<str> = Set.new()
+        for ww in norm_w[wi].split_views(" ") { let _ = ws.insert_str_view(ww) }
+        w_sets.push(move ws)
     }
 
     let verified: Vec<VerifiedQuote> = []
@@ -1204,25 +1348,23 @@ pub fn verify_reply_citations(reply_text: str, witnesses: [WitnessHit]) -> Citat
 
     for q in move quotes {
         let nq: str = norm_quote_str(q)
-        let q_words: Vec<str> = nq.split(" ")
+        let q_words: Vec<view str> = nq.split_views(" ")
         if q_words.len() < 4 { continue }
 
         let matched: Option<u64> = .None
         let best_ov: f64 = 0.0
         let best_wi: Option<u64> = .None
         let q_set: Set<str> = Set.new()
-        for qw in move q_words { let _ = q_set.insert(move qw) }
+        for qw in q_words { let _ = q_set.insert_str_view(qw) }
 
         for wi in 0..witnesses.len {
             if norm_w[wi].contains(nq) {
                 matched = .Some(wi)
                 break
             }
-            let w_set: Set<str> = Set.new()
-            for ww in norm_w[wi].split(" ") { let _ = w_set.insert(ww.clone()) }
             let shared: u64 = 0
             for qw in q_set.items_view() {
-                if w_set.contains(qw) { shared += 1 }
+                if w_sets[wi].contains_str(qw) { shared += 1 }
             }
             let ov: f64 = shared.to_f64() / q_set.len().to_f64()
             if ov > best_ov {
@@ -1256,9 +1398,7 @@ pub fn verify_reply_citations(reply_text: str, witnesses: [WitnessHit]) -> Citat
     CitationAudit { cockpit_state: state, verified, unverified, annunciators }
 }
 
-// =============================================================================
-// 8. 16 GB Apple Silicon RAM Budget Governor & RFC 8493 BagIt Archival Export
-// =============================================================================
+// --- 16 GB Apple Silicon RAM Budget Governor & RFC 8493 BagIt Archival Export ---
 
 pub fn estimate_macbook_ram_budget(
     adapter_sizes_mb: [f64]
