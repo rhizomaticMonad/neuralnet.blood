@@ -69,7 +69,8 @@ class PlaygroundState:
 
         self.drive_dir = drive_dir
         self.base_model_id = base_model_id
-        self.cartridges_dir = drive_dir / "track_b" / "cartridges"
+        v2_dir = drive_dir / "track_b_v2" / "cartridges"
+        self.cartridges_dir = v2_dir if v2_dir.exists() else (drive_dir / "track_b" / "cartridges")
         self.lock = threading.Lock()
         # Proper device selection: CUDA A100 -> Apple Silicon MPS -> CPU fp32 (never CPU fp16!)
         if torch.cuda.is_available():

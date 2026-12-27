@@ -46,6 +46,10 @@ def copy_lightweight_results(drive_dir: Path, dest_dir: Path) -> tuple[int, int,
     for src in sorted(drive_dir.rglob("*")):
         if not src.is_file():
             continue
+        rel = src.relative_to(drive_dir)
+        # Never sync Hugging Face model cache or old track_b archive bloat
+        if rel.parts and rel.parts[0] == "hf_cache":
+            continue
         if src.suffix.lower() not in ALLOWED_EXTS:
             continue
         if src.stat().st_size > MAX_FILE_BYTES:
@@ -59,7 +63,6 @@ def copy_lightweight_results(drive_dir: Path, dest_dir: Path) -> tuple[int, int,
             blocked_private += 1
             continue
 
-        rel = src.relative_to(drive_dir)
         dst = dest_dir / rel
         if dst.exists() and file_sha256(src) == file_sha256(dst):
             unchanged += 1
