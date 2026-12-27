@@ -1,19 +1,19 @@
-# Vision & Philosophy — The Living Library (`neuralnet.blood` + `aimodel.blood`)
+# Vision & Philosophy — Chronomancer & The Living Library
 
-> **An offline-first, anti-sycophantic collaboration of minds—where you remain the author of your own thoughts.**
+> **An offline-first, anti-sycophantic collaboration of minds—where you remain the author of your own thoughts, and collective wisdom grows by voluntary resonance rather than corporate extraction.**
 
-Most AI systems scrape all of humanity without consent and average everyone into a single polite, risk-averse, cloud-tethered corporate assistant. They flatter your half-formed thoughts, forget who you were six months ago, and vanish the moment your hotspot drops.
+Most AI systems scrape all of humanity without consent and average everyone into a single polite, risk-averse, cloud-tethered corporate assistant. They flatter your half-formed thoughts, forget who you were six months ago, sell or rewrite their privacy promises, and vanish the moment a startup folds or your hotspot drops.
 
-We are building the exact opposite.
+We are building the exact opposite: **sovereign human cognition, durable forever files, and a voluntary collective mental plane.**
 
 ---
 
-## 1. Core Philosophy: Authored Alignment
+## 1. Core Philosophy
 
+### A. Authored Alignment (Provenance-First Alignment)
 Today's AI alignment debate tries to solve an impossible problem: *how do we align one monolithic god-model to eight billion different people?* The result is sycophancy, boilerplate, and hollow neutrality—a model trying to be *nobody in particular* so it offends *nobody at all*.
 
-Our paradigm flips the question completely: **Authored Alignment (Provenance-First Alignment).**
-
+Our paradigm flips the premise completely: **Authored Alignment.**
 * There is no opaque "average mind" deciding how you should think.
 * Every voice at the table is **named, signed, voluntary, and inspectable**:
   * *Here is Marcus Aurelius, speaking from his private journals.*
@@ -21,86 +21,81 @@ Our paradigm flips the question completely: **Authored Alignment (Provenance-Fir
   * *Here is Leibniz, speaking from the Monadology and Theodicy.*
   * *Here is your past self, speaking from the pruned thoughts you chose to keep.*
   * *Here is a friend or collaborator, speaking from the published thoughts they deliberately chose to share.*
-* Instead of outsourcing your judgment to a cloud committee, **you choose who sits at your table**—and you can sit **1-on-1 with one pinned mind**, or open a **Council** where contrasting minds challenge each other and push back on your blind spots.
+* Instead of outsourcing your judgment to a cloud committee, **you choose who sits at your table**—pinned **1-on-1 with one mind**, or inside a **Council** where contrasting minds challenge each other and push back on your blind spots.
 
-### Honest Guardrails We Respect
-1. **Stripping Base-Model Gravity:** Because LoRA `.mind` cartridges sit on top of a shared 4B–8B base model, corporate assistant habits try to leak back in. Stage-1 Continued Pretraining + Stage-2 Grounded Socratic SFT + Gate B3's `0% corporate-slop` test exist specifically to peel that corporate mask off.
-2. **Consent & Trust Domains:** Public-domain thinkers and intentionally published personal works live in `TrustDomain.Public`. Private voice notes and journals live in `TrustDomain.Private` behind a **compiler-enforced Data Diode** (`neuralnet.blood` omits `.Net` from its `package.blood` capabilities—private thoughts physically cannot leak over the network).
-3. **Anti-Echo-Chamber Friction:** Talking *only* to yourself becomes an echo chamber. Keeping contrasting voices at the table—poets, metaphysicians, scientists, satirists, strategists, and living friends—guarantees real intellectual friction.
-4. **Zero Forged Quotes (Witness vs. Scholion):** The LoRA weights carry a thinker's *voice, rhythm, and lens*; the embedded SQLite FTS5 `memory.sqlite` + Blood Witness Gate guarantee that any direct quote is 100% real and traceable to an exact book, section, and SHA-256 hash.
+### B. Technomysticism & The Shared Mental Plane
+We pulled sand, copper, and glass from the earth, arranged them to hold magnetic charge, and inscribed matter with symbols so it could carry human energy and intention across space and time—the literal definition of a talisman.
+
+The internet began as an externalized emulation of a shared mental plane; AI emulates mind itself. Left in extractive hands, that collective plane becomes an outrage engine and an amnesia machine. Built with **sovereignty, consent, and authorship**, a **`.mind` cartridge** becomes a modern talisman of distilled human intention—and a voluntary network of Kernels becomes a conscious, living collective mind where we build toward what we already are without losing ourselves inside it.
+
+### C. Honest Guardrails & Anti-Sycophancy Architecture
+1. **Stripping Base-Model Gravity:** Stage-1 Continued Pretraining + Stage-2 Grounded Socratic SFT + Gate B3's `0% corporate-slop` test peel the corporate chatbot mask off the shared open-weights base model.
+2. **Compiler-Enforced Trust Domains:** Public-domain works and intentionally published thoughts live in `TrustDomain.Public`. Private voice notes and journals live in `TrustDomain.Private` behind a **compiler-enforced Data Diode** (omitting `.Net` capability so private thoughts physically cannot leak over the network).
+3. **Zero Forged Quotes (Witness vs. Scholion):** LoRA weights carry a thinker's *voice, rhythm, and lens*; the embedded SQLite FTS5 `witnesses` table + Blood Witness Gate guarantee every direct quote is 100% real and traceable to an exact work, section, and SHA-256 hash.
+4. **The Anti-Elazar Law (Anti-Sycophancy Trio):** Even 100% verbatim citations turn toxic if retrieval only pulls passages that *agree* with your current mood (Talmud, *Bava Metzia 84a*). We defeat echo chambers structurally via three modes:
+   * ***Bar Plugta* Counter-Witness Slot:** Always reserve a retrieval slot for maximum tension or contradiction (*"Eight months ago you argued the exact opposite"* or an orthogonal Council voice).
+   * **Balint "Push Back the Chair" Mode:** Mute yourself for 1 full Council round while 2–3 minds (`me.mind` + contrasting thinkers) examine the omissions and hidden premises in your voice note among themselves before inviting you back in.
+   * **Quaker Clearness Mode:** Zero praise, zero advice, zero leading *"Have you tried...?"*—only honest, open, verbatim-grounded questions that hand authorship straight back to you.
 
 ---
 
-## 2. The Human Loop: 5 Places to Stand On
+## 2. The Three Domains (One Lifetime Ecosystem)
 
-Across `aimodel.blood` (your quiet daily companion) and `neuralnet.blood` (the Blood engine, `.mind` cartridge spine, and training foundry), everything serves **one natural human loop**:
+| Domain | Role | What Lives Here |
+|---|---|---|
+| **`chronomancer.me`** | **Personal Practice & Bespoke Atelier** | Your living personal studio, your own evolving `me.mind`, and the **Sovereign IP Vault / Cartridge Mastering** craft practice (capped bespoke commissions + heirloom cartridges). |
+| **`chronomancer.dev`** | **Open Protocol, Engine & Builder Foundry** | Open-source `.mind` cartridge specification (OAIS AIP/DIP), pure-Blood engine, local Apple Silicon MLX tooling, self-serve guides, and the 46-mind public-domain Founding Library recipes. |
+| **`chronomancer.world`** *(or `chaonomancer.world`)* | **The Shared Living Mental Plane** | Voluntary social network of distilled human **Kernels**, public `.mind` cartridges, collaborative Insight Nodes, and organic **Wisdom / Citation Karma**. |
+
+---
+
+## 3. The Human Loop: 5 Places to Stand On
+
+Everything across the personal companion (`aimodel.blood`) and the `.mind` engine (`neuralnet.blood`) serves **one natural human loop**:
 
 | Stage | Place | What You Do | What the System Does |
 |---|---|---|---|
-| **1. Walk** | **Capture** | Speak freely on walks or offline—life, metaphysics, craft, half-formed intuitions. | Preserves raw voice memos with exact wall-clock capture metadata. |
-| **2. Sit** | **Metabolize** | Listen back, write what actually matters, prune spur-of-the-moment filler. | Extracts each pruned thought as a timestamped **Kernel** (`aimodel.blood`) and records `v1 → v2 → v3` diffs as your thinking evolves. |
-| **3. Mirror** | **Collaborate** | Bring a raw or refined thought to the table—**100% offline, no hotspot required**. | Checks past-self resonance (*"have I touched this before?"*), pins **1 mind** or mixes a **Council** locally on Apple Silicon, and grounds every citation verbatim. |
-| **4. Pivot** | **Artifacts & Gifts** | Turn a cluster of thoughts into something durable for the world or someone you love. | Packages pruned Kernels + verified passages into a **Gift** (`aimodel gift`), a build prompt, an essay, or a shareable `.mind` cartridge. |
-| **5. Compound** | **Your Own Model** | Automatic byproduct of months of living and pruning clean thoughts—no grinding datasets. | Exports only approved Kernels (`aimodel export`) → `neuralnet.blood mind personal` → local Apple Silicon MLX LoRA that never leaves your machine. |
+| **1. Walk** | **Capture** | Speak freely on walks or offline—life, metaphysics, engineering, half-formed intuitions. | Preserves raw voice memos with exact wall-clock capture metadata & non-destructive timecodes. |
+| **2. Sit** | **Metabolize** | Listen back, write what matters, prune filler (keeping full verbatim memory in `memory.sqlite` while distilling high-signal Kernels for weights). | Extracts each pruned thought as a timestamped, addressable **Kernel** and records `v1 → v2 → v3` evolution diffs across time. |
+| **3. Mirror** | **Collaborate** | Bring a raw or refined thought to the table—**100% offline, Airplane Mode**. | Checks past-self resonance, pins **1 mind** or opens the **Arrow Council** (including `me.mind` + historical minds), applies *Bar Plugta* friction, and verifies every quote verbatim. |
+| **4. Pivot** | **Gifts & Shared Nodes** | Decide what a refined Kernel wants to become for someone you love or for the shared mental plane. | Packages refined Kernels + verified passages into a **Gift** (`aimodel gift`), a build prompt, a published Kernel node, or a shareable `.mind` cartridge. |
+| **5. Compound** | **Your Own Evolving Mind** | Automatic byproduct of living and pruning clean thoughts—weighted toward who you are becoming. | Feeds approved Kernels (chronological curriculum + recency weighting) into a 100% local Apple Silicon MLX LoRA (`me.mind`) that never leaves your device. |
 
-*You do not need to write a 500-page book to build a Personal Mind.* At **1K–5K words** of pruned Kernels, past-self resonance and RAG-grounded reflection already feel uncannily alive. At **15K–30K words** (the size of Emily Dickinson or Kahlil Gibran—roughly 150 walks over a few months), Active Reading + Socratic SFT trains a real Personal Mind LoRA capturing your cadence and recurring questions.
+*Two-Layer Personal Memory (Hippocampus vs. Neocortex):* Keep **100% of raw notes** (lightly stripped of verbal tics, never rewritten) inside searchable episodic `memory.sqlite` for perfect recall, while training **`me.mind` LoRA weights ONLY on the high-signal, auspicious, pruned core** weighted chronologically toward recent growth.
 
 ---
 
-## 3. Three Levels of Real-World Offline Usability
+## 4. A New Kind of Social Network: Metabolic / Citation Karma
 
-We stay brutally clear about the difference between *quote search* and *genuine collaboration of minds*:
+Traditional social networks optimize for **attention karma**—likes, outrage, and shallow hot takes that evaporate in six hours.
+
+The shared social plane (`chronomancer.world`) replaces attention karma with **Metabolic / Citation Karma (Proof of Wisdom)**:
+1. **Publish Kernels, Not Noise:** People voluntarily expose pruned, high-signal Kernels (and optionally public `.mind` cartridges) they genuinely stand behind.
+2. **Resonant Insight Nodes (Living Margins):** Instead of mindless likes or reply-guy noise, others leave a focused **Node of Insight**—a lived connection, synthesis, or respectful *Bar Plugta* counterpoint linked directly to that Kernel's immutable URN (`urn:mind:...`).
+3. **Adoption Into Your Own Mind:** When an insight genuinely changes how you see the world, you **metabolize/transclude** that verified Kernel (with full cryptographic attribution) into your *own* local mind and offline library.
+4. **Organic Wisdom Karma:** Over months and years, reputation emerges naturally from **real intellectual nourishment**—whose Kernels and Insight Nodes actually get woven into other people's living minds and spark new Kernels. No outrage algorithm; just a living, voluntary citation graph of human wisdom where you can immediately recognize a genuinely wise mind.
+
+---
+
+## 5. Three Levels of Real-World Offline Usability
 
 * **Level 1 — Verbatim Citation & Past-Self Resonance (Live Today, $0 Offline):**
-  Pure-Blood `bsqlite` search across your evolving Kernels (`aimodel kernels resonate|evolve`) and all audited thinkers (`aimodel minds ask`). Zero hallucination, instant, 100% offline—useful as a grounded mirror, not yet a live dialogue.
-* **Level 2 — Offline Collaboration of Minds (The Real Magic):**
-  One shared 4-bit base model (~4.3 GB) + hot-swappable ~30–118 MB `.mind` LoRA cartridges running **100% locally via `mlx-lm` on a 16 GB MacBook** (~5 GB RAM total, zero internet required), wired behind `aimodel.blood`'s `service Llm` (`Llm.Local`).
-  * **Pinned Solo Mode (`100%` one mind):** Deep 1-on-1 conversation with one thinker at a time.
-  * **Arrow Council Mode:** Zero-RAM Blood routing (`~26 ms`) + sharp additive LoRA composition blending 2–3 contrasting thinkers on the fly.
-* **Level 3 — Personal Mind Mirror + Social Living Library:**
-  Your private Personal Mind `.mind` cartridge running locally alongside historical minds—and eventually alongside **voluntary, signed `.mind` cartridges shared by friends, family, and collaborators**.
-
-### What "Usable" Means (Our Bar)
-1. **100% offline** on a laptop at conversational speed.
-2. **Zero sycophancy** and zero corporate chatbot templates.
-3. **Zero fiction-character bleed** and **zero fabricated quotes** (verified by the Witness Gate).
-4. **Genuine creative friction**—it reframes, challenges, or deepens a voice note in a way a generic cloud chatbot never would.
+  Pure-Blood `bsqlite` search across your evolving Kernels (`aimodel kernels resonate|evolve`) and all 46 audited minds (`aimodel minds ask`). Zero hallucination, instant, 100% offline.
+* **Level 2 — Offline Collaboration of Minds (The Core Unlock):**
+  One shared 4-bit base model (~4.3 GB) + hot-swappable ~80–150 MB `.mind` LoRA cartridges running **100% locally via `mlx-lm` on a 16 GB MacBook** (~5 GB RAM total, Airplane Mode). Supports **Pinned Solo Mode (`100%` one mind)** AND **Arrow Council Mode** (zero-RAM Blood routing + sharp additive LoRA blending).
+* **Level 3 — Personal Mind Mirror (`me.mind`) + Voluntary Living Library:**
+  Your own chronologically weighted `me.mind` running locally alongside historical minds—and blended directly with them (*"your frame of thought speaking through or alongside Leibniz, Blake, or Wilde"*)—plus voluntary `.mind` cartridges shared by friends, family, and collaborators.
 
 ---
 
-## 4. Curation Philosophy: The 2-Shelf Library & Golden Data Rule
+## 6. Curation Philosophy: The 2-Shelf Library & Golden Data Rule
 
-A curated, high-contrast room of ~20 distinct minds beats a bloated pile of 50 overlapping authors.
-
-### The Golden Data Rule (Learned From Run #1)
-**Journals, letters, notebooks, essays, aphorisms, and poetry beat fiction novels 10-to-1.** Novels are full of third-person characters (*"Dr. Gresham"*, *"Marie"*) that bleed into replies unless filtered out. Direct first-person works—private journals (*Meditations*), letters (*Van Gogh*, *Keats*), notebooks (*Leonardo da Vinci*), essays (*Montaigne*, *Du Bois*, *Santayana*), aphorisms (*Dhammapada*, *Nietzsche*, *Wilde*), and poems (*Blake*, *Dickinson*, *Whitman*, *Dunbar*)—are pure mind-to-mind transmission.
-
-### Two Deliberate Shelves
-1. **The Active Inner Table (Balanced Across 8 Archetypes):** The lean, zero-redundancy roster we prioritize for `.mind` LoRA cartridge training and daily offline collaboration:
-   * **Metaphysics & First Principles:** Leibniz (*Monadology* / *Theodicy*), Spinoza, Zohar
-   * **Contemplative & Sacred Wisdom:** Bhagavad Gita, The Dhammapada, Laozi & Zhuangzi (Taoism)
-   * **Poets & Aesthetics:** William Blake, John Keats (*Letters* & Poems), Emily Dickinson, Walt Whitman, Paul Laurence Dunbar, George Santayana (*The Sense of Beauty*)
-   * **Makers, Artists & Scientists:** Leonardo da Vinci (*Notebooks*), Vincent van Gogh (*Letters*), Henri Poincaré, Charles Darwin
-   * **Depth Psychology & Interiority:** C. G. Jung, William James, Virginia Woolf (*The Common Reader* essays)
-   * **Daily Practice & Self-Study:** Marcus Aurelius, Michel de Montaigne, Ralph Waldo Emerson
-   * **Moral Fire & Civic Courage:** W. E. B. Du Bois, Frederick Douglass, Frances E. W. Harper, Ida B. Wells
-   * **Satirists, Tricksters & Strategists:** Oscar Wilde (*Intentions* / *De Profundis*), Plato (Socratic cross-examination), Sun Tzu, Machiavelli
-2. **The Extended Archive:** Every other audited public-domain mind (`bible`, `seneca`, `epictetus`, `kant`, `hegel`, `schopenhauer`, `nietzsche`, `dostoevsky`, `thoreau`, `tagore`, `gibran`, `washington`, `chesnutt`, `james_weldon_johnson`, `sojourner_truth`, `wheatley`) remains cleanly indexed in `minds/catalog.json` & `memory.sqlite` for instant `$0` offline citation search and optional future training.
+* **The Golden Data Rule (Learned From Run #1):** Journals, letters, notebooks, essays, aphorisms, and poetry train 10× cleaner Mind Cartridges than fiction novels (which leak third-person character names into dialogue).
+* **Active Inner Table (~28 High-Contrast Voices Across 8 Wings):** Prioritized for `.mind` LoRA training and daily collaboration—*Metaphysics* (Leibniz, Spinoza, Zohar), *Contemplative Wisdom* (Bhagavad Gita, Dhammapada, Taoism), *Poets & Aesthetics* (Blake, Keats, Dickinson, Whitman, Dunbar, Santayana), *Makers & Scientists* (Da Vinci, Van Gogh, Poincaré, Darwin), *Depth Psychology* (Jung, William James, Woolf essays), *Daily Practice* (Marcus Aurelius, Montaigne, Emerson), *Moral Fire* (Du Bois, Douglass, Harper, Ida B. Wells), *Satirists & Strategists* (Oscar Wilde, Plato, Sun Tzu, Machiavelli).
+* **Extended Archive (18+ Audited Minds):** All remaining public-domain minds in [minds/LIBRARY.md](minds/LIBRARY.md) remain audited with `0` boilerplate leaks for instant `$0` offline citation lookup and optional future training.
 
 ---
 
-## 5. The Long Arc: A Peer-to-Peer Living Library
+## 7. Commercial & Engineering Master Plan
 
-This does not require the whole world to "get it" on day one. It grows in concentric human circles:
-
-1. **Today (`aimodel gift`):** Send someone you care about a clean Markdown Gift—your refined thoughts + a verified passage + an invitation (*"Your Walk / Your Notes Back"*). Zero technical friction.
-2. **Next (Shared `.mind` Cartridges):** When a friend or collaborator builds their own practice, they export *only* the thoughts they intentionally choose to publish into a single portable `.mind` file. Drop it into your local folder and sit with their perspective offline—or blend `you.mind` + `friend.mind` + `blake.mind` in the Arrow Council to see where ideas spark.
-3. **The End State:** A federated, voluntary, open-source Living Library of human minds—historical and living—owned by the people who wrote the words, running calmly offline on the hardware they already own.
-
----
-
-## 6. The 3-Step Game Plan From Here
-
-1. **Curate & Audit the Inner Table:** Finalize our new high-contrast voices (Leibniz, Bhagavad Gita, Dhammapada, Santayana, Blake, Keats, Da Vinci, Van Gogh, Wilde, Sun Tzu, Machiavelli) with `0` boilerplate leaks via the 7-Point Auditor.
-2. **Colab A100 Run #2 (Clean Re-Train + Poets):** Train our upgraded, fiction-bleed-free, sharp-routing `.mind` cartridges on our starter council (`marcus_aurelius`, `jung`, `dubois`, `harper`) plus flagship poets & metaphysicians (`dickinson`, `whitman`, `blake`, `leibniz`) and verify Gate B3 blind quality (both **Pinned Solo** and **Arrow Council**).
-3. **Cut the Cord (`Llm.Local` Offline MacBook Unlock):** Convert the trained LoRAs using pure Blood (`neuralnet.blood mind convert-mlx`), serve them locally on Apple Silicon via `mlx-lm`, and connect `aimodel.blood` (`Llm.Local`) so your offline dictation sessions talk straight to the minds you built—and, over time, to your own Personal Mind.
+For the complete 2026 market research, verified pricing comps, the **3-Tier Atelier & Audio Mastering Craft Protocol** (Sovereign IP Vaults, Heirloom Cartridges via Biographers, OAIS/Patek Re-Mastering Overhauls, Airplane Mode Proof, Encrypted USB-C Artifact), the **Unified Monorepo Plan** (`neuralnet.blood` + `aimodel.blood`), and the **6 Client-Readiness Engineering Fixes**, see **[docs/HORIZON_PLAYBOOK.md](docs/HORIZON_PLAYBOOK.md)**.

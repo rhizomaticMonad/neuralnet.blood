@@ -63,7 +63,7 @@ and the `aimodel.blood` voice-note studio never tangle together.
 
 ## Immediate Next Actions
 
-See [VISION.md](file:///home/jordan-unix/code/neuralnet.blood/VISION.md) for the complete North Star philosophy (Authored Alignment, the 3 Levels of Offline Usability, and the 2-Shelf Inner Table curation).
+See [VISION.md](file:///home/jordan-unix/code/neuralnet.blood/VISION.md) for the North Star philosophy and [docs/HORIZON_PLAYBOOK.md](file:///home/jordan-unix/code/neuralnet.blood/docs/HORIZON_PLAYBOOK.md) for the complete commercial Atelier strategy, Unified Monorepo plan, and 6 Client-Readiness fixes.
 
 1. **Expand & Audit the Active Inner Table (`minds/`):** Add the missing high-contrast voices (Leibniz, Bhagavad Gita, Dhammapada, Santayana, Blake, Keats, Leonardo da Vinci, Van Gogh, Oscar Wilde, Sun Tzu, Machiavelli) and pass the 7-Point Auditor with `0` leaks.
 2. **Colab A100 Run #2 (Clean Re-Train + Poets & Track A Chunkwise `GDN2`):**

@@ -77,7 +77,8 @@ See [RESEARCH_LOG.md](RESEARCH_LOG.md) for the complete, unspun multi-seed table
 
 ## Documentation & Architecture
 
-* **[VISION.md](VISION.md)**: The North Star & Philosophy — Authored Alignment, the 3 Levels of Offline Usability, the 2-Shelf Inner Table curation, and the peer-to-peer Living Library connecting `neuralnet.blood` + `aimodel.blood`.
+* **[VISION.md](VISION.md)**: The North Star & Philosophy — Authored Alignment, Technomysticism & the Shared Mental Plane, the Three Domains (`chronomancer.me` / `.dev` / `.world`), Metabolic Citation Karma, and the Anti-Sycophancy Trio.
+* **[docs/HORIZON_PLAYBOOK.md](docs/HORIZON_PLAYBOOK.md)**: Complete Commercial Strategy, 2026 Market Analysis, 3-Tier Atelier & Mastering Craft Protocol, Unified Monorepo Architecture, and the 6 Client-Readiness Engineering Fixes.
 * **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**: Architecture Decision Records (`ADR-01`–`ADR-09`) covering our Blood engine, Mind Cartridges, local privacy boundary, and clean seam into `../aimodel.blood`.
 * **[docs/ROADMAP.md](docs/ROADMAP.md)**: Verified project history (`v0.1` → `v0.8`) and falsifiable milestone gates across Track A (A100 architecture scaling), Track B (Mind Cartridge Factory), and Track C (`aimodel.blood` voice-note studio).
 * **[RESEARCH_LOG.md](RESEARCH_LOG.md)**: Append-only chronological lab notebook with exact multi-seed tables, causal ablations, and negative results.

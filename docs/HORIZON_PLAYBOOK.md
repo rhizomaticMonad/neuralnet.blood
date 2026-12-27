@@ -1,0 +1,144 @@
+# Horizon Playbook — Commercial Strategy, Craft Model & Unified Engineering Roadmap
+
+> Synthesized from a 4-scout Horizon discovery pass (Codebase Geology, 2026 User-Pain Mining, Live Market & Pricing Comps, and Cross-Domain Craft Precedents) on 2026-12-26.
+>
+> Companion to [VISION.md](../VISION.md) (philosophy & domains) and [ARCHITECTURE.md](ARCHITECTURE.md) (ADRs).
+
+---
+
+## 1. Why 2026 Handed Us a Wide-Open Market Vacuum
+
+The entire cloud "personal AI / digital twin / voice PKM / legacy" sector suffered a simultaneous **five-way trust collapse** in 2026:
+
+1. **Platform Mortality & Privacy Betrayal:**
+   * **Limitless (formerly Rewind AI)** was acquired by **Meta**, stripped its explicit *"local-first / never sell your data"* promise, began a 1-year hardware wind-down on Pendants, and abruptly cut off EU/UK users.
+   * **Mem.ai** announced permanent shutdown (Jan 15, 2027) despite heavy VC backing.
+   * **HereAfter AI** shut down completely (`404`) with **no self-service bulk export**, forcing grieving families to email a support address hoping someone rescues their dead relatives' audio.
+   * **Eternos** ($10.3M raised for digital legacy) abandoned legacy completely to pivot into B2B coaching clones.
+   * **Personal.ai** ($16M+) abandoned consumer self-serve to pivot into sales-led B2B enterprise.
+2. **The "Data-in-Use" E2EE Illusion:** Privacy-aware journalers and executives realized even E2EE cloud journals (like Day One) must decrypt plaintext in third-party server RAM to run cloud AI inference.
+3. **Subscription Hostage Cliffs:** **Delphi.ai** ($18.7M, Sequoia) phased out $99/$399 builder plans into a **$5,000/yr annual-only cliff** ($10,000/yr with API). **Coachvox** charges **$996/yr + a 10% perpetuity revenue tax** on creators' own IP.
+4. **Forged-Quote Reputation Liability:** Creators on Delphi and users on NotebookLM report fluent fabricated direct quotes—turning users into *"forensic investigators of their own software"* and creating legal/reputation risk.
+5. **Sycophancy Backlash:** After OpenAI's GPT-4o *"glazing"* rollback, thoughtful writers, executives, and journalers actively distrust flattering echo-chamber chatbots.
+
+**Our Unfair Architectural Match:** A single-file offline `.mind` SQLite cartridge running on the **16 GB MacBook clients already own** (~5 GB RAM, zero `$3k–$10k` Mac Studio CapEx), protected by a **compiler-enforced Data Diode** (zero `.Net` capability), verified by a **Verbatim Witness Citation Gate** (zero forged quotes), and owned forever at **`$0/mo`**.
+
+---
+
+## 2. Brutal Framing Check: `$0` Traps vs. Real-Money Wedges
+
+### Traps to Refuse
+* **Pitching *"a Blood Lang neural net lab + 46 philosophers"*** → Polite GitHub applause, **`$0`** revenue. Never lead a client pitch with Blood, LoRA math, or Seneca.
+* **Consumer `$9–$29/mo` personal journal or griefbot SaaS** → Proven graveyard (HereAfter died at ~$72.5k trailing revenue; Personal.ai fled consumer after $16M; Mem.ai is shutting down).
+* **Untargeted *"done-for-you personal AI for anyone"*** → Founder burnout trap (low budgets, 200 hours of messy audio, unbounded revisions).
+
+### Verified Adjacent Market Comps (Who Already Holds the Credit Card)
+| Adjacent Market | Buyer | Real 2026 Pricing |
+|---|---|---|
+| Creator Digital Twin SaaS (Delphi / Coachvox) | Authors, newsletter writers, coaches | **$5,000–$10,000/yr** (Delphi); **$996/yr + 10% rev-share** (Coachvox) |
+| Private Local AI / Air-Gapped Mac Setup | Law partners, therapists, wealth/PE execs | **$1,500–$3,500** single office; **$5,000–$15,000+** firm RAG |
+| Custom Writing-Style LoRA Fine-Tuning | Prolific authors, ghostwriting agencies, thought leaders | **$3,000–$7,000** basic; **$12,000–$30,000** full corpus + private UI *(raw GPU compute is `<$50`!)* |
+| Retiring Founder / Key-Person Knowledge Capture | Managing partners, family offices, PE firms | **$15,000–$35,000** single-source brain; **$35,000–$75,000** family office |
+| Voice-to-Book & Boutique Memoirists | Founders, coaches, affluent families | **$3,250–$24,000** (StoryTerrace); **$56k–$135k** (Scribe Media) |
+| Obsidian / PKM VIP Concierge | Overwhelmed executives & researchers | **$1,500–$3,000** DFY vault build |
+
+### The 2 Highest-Leverage Solo Wedges (30–60 Day Cash Path)
+
+#### Wedge A — "The Sovereign IP Vault & Voice Engine" (Fastest Cash, ~95% Gross Margin)
+* **Target Buyer:** Nonfiction authors / Substack writers (100k–2M word archives), executive coaches, boutique advisory/PE partners, and **retiring founders** facing tribal-knowledge loss.
+* **Core Promise:** *"Hand me your 5–15 years of books, essays, memos, and transcripts. In 10 days I hand you a single ~100 MB `.mind` file running 100% offline on your MacBook—trained in your exact cadence, grounded by verbatim Witness Citations (zero forged quotes), paired with a quiet daily voice companion. Zero cloud upload. Zero $5,000/yr rent. You own the file forever."*
+* **Pricing Ladder:**
+  1. **Mind Taster ($350–$500, 100% credited):** 48-hour v0.1 cartridge built from their *public* essays/podcasts to prove voice authenticity before asking for `$3k+`.
+  2. **Solo Sovereign Mind ($2,500–$5,000 one-time):** Full archive mastering + offline MacBook install + `aimodel` daily voice companion.
+  3. **Executive / Partner Council ($7,500–$15,000 one-time):** Leverages our **Arrow Multi-Mind Council** to compose 3–5 senior partners (or a retiring founder + key principals) offline so junior staff can pressure-test memos against real partner precedents.
+  4. **VIP Book Launch Collector's Bundle (Author Upsell):** Pitch Wedge A authors on selling 500 Collector's Edition bundles at `$79` including their offline `.mind` companion (`$39,500` gross, **`$0` per-user cloud inference cost** because it runs on the reader's Mac!).
+
+#### Wedge B — "The Forever Heirloom Cartridge" (B2B2C Wholesale via Independent Biographers)
+* **Why B2B2C, not cold D2C:** Independent oral-history biographers & personal historians *already* have affluent families paying `$3,250–$15,000` for memoir books and *already* hold clean interview audio + transcripts.
+* **The Wholesale Offer:** Sell biographers a turnkey offline **`.mind` Heirloom Cartridge** for **$750–$1,200** that they upsell to families for **$2,000–$3,000** alongside the printed book.
+* **Why It Closes:** Eliminates both family deal-breakers: *AI putting fake words in Grandpa's mouth* (solved by the **Verbatim Witness Citation Gate**) and *the startup shutting down like HereAfter AI* (solved by a **single offline `.mind` file on an archival USB**).
+
+### The 60-Second "Bam, Pow" Proof & Physical Delivery Ceremony
+1. **The "Airplane Mode" Cold Outreach Demo:** Pick 5–10 dream authors/founders with public essays. Spend `$5` on Colab to kiln a mini v0.1 `.mind`. Record a 60-second Loom: **visibly toggle macOS Wi-Fi OFF** → Left side: ChatGPT/NotebookLM giving generic bullet mush + paraphrased claims; Right side: their offline `.mind` answering in their unmistakable cadence with clickable verbatim Witness citations, then refusing to hallucinate on a trick question.
+2. **The Physical Sovereign Artifact (~$25 cost, turns a zip file into a $3,500–$10,000 asset):** Deliver bespoke commissions on a **laser-engraved anodized aluminum encrypted USB-C drive** inside a minimalist box containing `ClientName.mind`, the offline Mac runner + daily voice companion, and a printed **Witness & Air-Gap Verification Card** (word count, witness count, SHA-256 cartridge hash, 0-byte network-egress proof).
+
+---
+
+## 3. The Craft Operating System (How to Scale Bespoke Quality Without Burnout)
+
+Borrowed directly from four centuries-old high-trust craft industries:
+
+1. **The 3-Tier Atelier + Hard Mastering Intake Firewall (Audio Mastering & Savile Row):**
+   * **Ready-to-Wear (Free / Open — `chronomancer.dev`):** 46-mind public Founding Library + open `.mind` format.
+   * **Made-to-Measure (Self-Serve — `chronomancer.dev`):** Local companion + automated `mind personal` for builders and writers who want to run their own practice.
+   * **Bespoke Cartridge Mastering (Strictly Capped at 2–4 Slots/Quarter — `chronomancer.me`):**
+     * *Pre-Master Intake Gate:* Fixed-fee Mastering requires clean text / pruned exports passing automated hygiene checks. Unattended craft pass → **7-day offline "walk test"** → **strict cap of 2 calibration revisions** → checksummed master + human-readable **Mastering Sheet**.
+     * *Archival Restoration / "Stem Rescue" (Separate High-Ticket Upcharge):* Messy dumps of 2,000 raw `.m4a` voice memos or unstructured journals are explicitly scoped and billed *before* mastering begins—never absorbed silently into a flat fee.
+2. **The "Basted Cartridge" Before GPU + Mind Pattern Custody (Savile Row):**
+   * Never jump straight to LoRA training. First deliver a **Basted `.mind`** (`$0` GPU: Level-1 SQLite witnesses + pruned Kernels + Socratic prompt harness) and slash/chalk voice, tone, and boundaries live in 1–2 sessions. Only stitch permanent LoRA weights after **Basted Sign-Off**.
+   * Save the client's reusable **Mind Pattern** (cadence invariants, anti-slop banlist, preferred Council friction pairings, Kernel pruning rules, golden eval prompts) so future refreshes re-chalk the pattern in a fraction of the time.
+3. **3-Tier Oral-History Consent & Non-Destructive Timecodes (OHA / OHMS):**
+   * Extend `.mind` `witnesses` with:
+     * `disposition`: `TRAIN_AND_CITE` | `CITE_ONLY_PRIVATE` | `SEALED_VAULT` | `EMBARGO_UNTIL:<ISO-8601>` (unlocking time-embargoed family heirlooms!).
+     * `source_timecode`: `(raw_audio_sha256, start_ms, end_ms)` linking every pruned Kernel back to the verbatim spoken recording (zero silent "Frankenbiting").
+   * Require a client-signed **Disposition & Seal Manifest** hashed into `lineage` before training starts.
+4. **Calm Recurring Revenue Without Cloud SaaS Tax (ISO 14721 OAIS + Patek Philippe Overhaul):**
+   * Formalize `.mind` as **Eternal AIP** (`witnesses`, Kernels with `v1→v2→v3` diffs, SFT recipe, Mind Pattern, `eval_replays`, `lineage`) + **Consumable DIP** (`adapter_blobs` keyed by `(base_model_sha256, format)`).
+   * Offer a **$500–$1,000 Quarterly or 18-Month "Re-Mastering CLA Overhaul"**: fold in new voice notes/essays, re-compile the LoRA onto the newest open local base model, verify behavioral continuity against `eval_replays`, log an `OAIS_MIGRATION` lineage event, and issue a signed **Archive Extract**. Recurring high-margin stewardship with **$0 cloud hosting liability**.
+
+---
+
+## 4. Unified Monorepo Architecture (`neuralnet.blood` + `aimodel.blood` → One Workspace)
+
+Keeping `neuralnet.blood` and `aimodel.blood` as separate repos already caused painful duplication and silent schema drift (`aimodel.blood/pkg/store/minds.blood` had to re-implement degraded `LIKE ... LIMIT 80` search over `memory.sqlite` instead of calling `mind.blood` directly).
+
+**Decision for Active Development:** Consolidate both into **one unified Blood workspace monorepo** (`workspace.blood`) with strict compile-time capability walls (`caps`)—keeping clean package seams so any public protocol or library (`chronomancer.dev`) can be published cleanly to an open-source repo later:
+
+```text
+workspace.blood
+├── pkg/mind        caps: [.Fs, .Clock]            # Canonical .mind SQLite spine, Data Diode, FTS5 Witness Retriever, Zero-RAM Router, Witness Gate, BagIt, Disposition/Embargo
+├── pkg/neural      caps: [.Fs, .Scheduler]        # Pure-Blood SIMD autograd, MiniGpt, GDN2/InfiLoop/JEPA, KvCache, Q4_0, Grammar FSM, peft_mlx converter
+├── pkg/store       caps: [.Fs, .Clock]            # Timestamped Kernels, cross-file v1->v2->v3 evolution, resonance, Flight Recorder, Proposals
+├── pkg/harness     caps: []                       # Formally verified Taint Firewall, Heartbeat loop, Anti-Sycophancy Trio (Bar Plugta / Balint / Clearness)
+├── pkg/llm         caps: []                       # Pure service Llm protocol
+├── pkg/llm/local   caps: [.Fs, .Net(localhost)]   # Offline Apple Silicon MLX / llama.cpp runner + on-demand .mind adapter_blobs extraction + LRU RAM governor
+├── pkg/llm/http    caps: [.Net, .Env]             # Optional cloud LLM adapter (blocked from PRIVATE TrustDomain by Data Diode!)
+├── app/chronomancer                               # Unified native binary (CLI + interactive TUI + daemon + mind mastering tools)
+├── minds/                                         # 46-mind Founding Library recipes (catalog.json, LIBRARY.md, build_mind_corpus.py)
+└── kiln/                                          # Thin GPU trainers: colab/ (public A100 kiln) + mlx_local/ (100% private Apple Silicon MLX LoRA kiln)
+```
+
+---
+
+## 5. The 6 Verified Client-Readiness Fixes (Engineering Execution Checklist)
+
+Every gap below was verified directly in our current codebase and must be resolved as we unify the workspace and build **Client #0 (Your Own 2,741 Voice Notes + Obsidian Vault)**:
+
+1. **Fix `.mind` Schema Parity, WAL Checkpointing & Adapter Extraction:**
+   * Checkpoint SQLite WAL and switch to `PRAGMA journal_mode = DELETE` before closing/hashing any `.mind` file (fixes live `-wal`/`-shm` sidecar hazard verified on `minds/data/dubois/dubois.mind`).
+   * Add `witnesses_fts` FTS5, `PRAGMA application_id = 0x4D494E44`, `tokenizer_sha256`, `chat_template`, and `disposition` + `source_timecode` to Blood's `mind.blood` so Blood and Python `.mind` files are 100% interchangeable.
+   * Key `adapter_blobs` by `(base_model_sha256, format)` (OAIS multi-generation support) and add native extraction + LRU unmount governor so `adapter_blobs` are actually loaded at runtime instead of write-only.
+   * Fix destructive overwrite in `corpus.blood` (`build_personal_mind_blood`) so incremental refreshes **preserve** existing `adapter_blobs`, `eval_replays`, and `lineage`.
+2. **Close the Offline MacBook Inference Loop (`pkg/llm/local`):**
+   * Wire `Llm.Local` into the companion harness pointing at local `mlx-lm` on `127.0.0.1`, loading `.mind` MLX adapters on demand for **Pinned Solo Mode** and **Arrow Council Mode**—verifiable in Airplane Mode.
+   * Teach `aimodel` (`pkg/store/minds.blood`) to open `.mind` files directly via `pkg/mind` (retiring `memory.sqlite`-only `LIKE ... LIMIT 80` search).
+3. **Build the 100% Local Private Apple Silicon MLX Kiln (`kiln/mlx_local/`):**
+   * Resolve the private-training deadlock (`colab/train_mind.py` rightly forbids `PRIVATE` minds on CUDA, so private clients and your own `me.mind` need a local `mlx-lm` QLoRA/LoRA trainer supporting **chronological curriculum + exponential recency weighting**).
+4. **Build Batch Audio & Vault Ingestion + Local Disfluency Cleaner:**
+   * Add local batch `.m4a`/`.wav` transcription (`mlx-whisper` / `whisper.cpp`, preserving exact recording timestamps + non-destructive timecodes) and clean Obsidian/Markdown ingestion (skipping `.obsidian/`, `.trash/`, YAML frontmatter, templates, code blocks, and removing `MAX_OBSERVED_FILE_BYTES = 65536` silent skipping in `FolderSource.poll`).
+   * Implement strict two-layer personal ingestion: **100% lightly cleaned notes → `memory.sqlite`**, **high-signal curated Kernels → `me.mind` LoRA weights**.
+5. **Fix Time Constants, Search Caps & Cross-File Kernel Evolution:**
+   * Replace hardcoded `"2026-12-26"` (`corpus.blood:83`, `mind.blood:538,926`) and hardcoded year `2026` (`mind.blood:1109`) with live `std.sys.Clock` timestamps.
+   * Lift silent `LIMIT 500` / `LIMIT 2000` ceilings in `aimodel.blood`'s kernel resonance/export and allow `v1 → v2 → v3` Kernel evolution to match **across dated voice-memo files**, not only inside one filename.
+6. **Harden the Data Diode & Ship the Anti-Sycophancy Trio:**
+   * Make `sync_results` default-deny arbitrary `.md`/`.txt` outside an explicit public allowlist, and enforce the Data Diode in `aimodel` before any `pkg/llm/http` call can ever touch a `PRIVATE` folder.
+   * Ship ***Bar Plugta* Counter-Witness retrieval**, **Balint "Push Back the Chair" Council round**, and **Quaker Clearness Mode** right inside the unified workspace.
+
+---
+
+## 6. Clean Execution Sequence (Client #0 → Client #1)
+
+1. **Finish Colab A100 Run #2:** Collect 8 clean, bleed-free public `.mind` cartridges (`marcus_aurelius`, `jung`, `dubois`, `harper`, `leibniz`, `keats`, `wilde`, `dhammapada`).
+2. **Unify the Workspace + Fix the 6 Structural Gaps:** Bring `aimodel.blood` and `neuralnet.blood` into one clean Blood monorepo and close the offline MacBook `Llm.Local` loop.
+3. **Become Client #0 (Your Own 2,741 Voice Notes + Obsidian):** Run the local audio/Obsidian cleaner, build your own chronologically weighted `me.mind` 100% locally, live in Airplane Mode with Pinned Minds + Arrow Council + *Bar Plugta* friction for 2 weeks, and prove the entire craft loop end-to-end.
+4. **Launch the 60-Second "Airplane Mode" Proof (`chronomancer.me`):** Record the split-screen Wi-Fi-OFF proof on 5 real prospects → close first 3 paid **Mind Tasters ($350–$500)** → convert into **Sovereign IP Vaults ($2,500–$5,000)** and test 3 independent biographers on the **Forever Heirloom Cartridge** wholesale bridge.
