@@ -1,0 +1,158 @@
+/// Core domain-agnostic types for the persistent heartbeat agent harness (`caps: [.Clock, .Fs, .Stdio]`).
+namespace harness
+
+/// Nanoseconds per second for schedule math against `std.sys.Clock.now()`.
+pub const NS_PER_SEC: u64 = 1_000_000_000
+
+/// Seconds per day for daily token-budget bucketing.
+pub const SECS_PER_DAY: u64 = 86_400
+
+/// Permission & taint classification for a callable tool (ADR-03).
+@derive(Copy, Eq, Show)
+pub enum ToolTier {
+    ReadOnly,
+    UntrustedRead,
+    ScopedWrite,
+    ProposalOnly,
+    Mutation,
+}
+
+/// A single change observed in the watched domain (changed file, activity event, DB row, etc.).
+@derive(Eq, Show)
+pub struct Observation {
+    pub id: str
+    pub observed_at_ns: u64
+    pub origin: str
+    pub content: str
+}
+
+/// Output of `Source.poll`: newly observed items plus an opaque cursor for the next beat.
+@derive(Eq, Show)
+pub struct PollBatch {
+    pub observations: Vec<Observation>
+    pub next_cursor: str
+}
+
+/// Algebraic outcome returned by a tool call — eliminates `is_error: bool` flag bags.
+@derive(Eq, Show)
+pub enum ToolResult {
+    Ok(str),
+    Err(str),
+}
+
+/// One incremental research note collected during a Gather heartbeat.
+@derive(Eq, Show)
+pub struct Finding {
+    pub gathered_at_ns: u64
+    pub source_origins: Vec<str>
+    pub summary: str
+    pub tokens_used: u64
+    pub status: store.FindingStatus = .Fresh
+}
+
+/// Consolidated synthesis delivered when the Consolidation alarm fires.
+@derive(Eq, Show)
+pub struct Brief {
+    pub window_start_ns: u64
+    pub consolidated_at_ns: u64
+    pub beat_count: u64
+    pub finding_count: u64
+    pub title: str
+    pub markdown: str
+    pub tokens_used: u64
+}
+
+/// What kind of activity the agent performed on a tick.
+@derive(Copy, Eq, Show, std.Json)
+pub enum PulseKind {
+    Idle,
+    Gather,
+    Consolidate,
+}
+
+/// Observable heartbeat snapshot suitable for a TUI, Neovim statusline, or host widget.
+@derive(Eq, Show, std.Json)
+pub struct PulseStatus {
+    pub agent_name: str
+    pub last_beat_kind: PulseKind
+    pub beat_number: u64
+    pub now_ns: u64
+    pub next_gather_ns: u64
+    pub next_consolidate_ns: u64
+    pub pending_findings: u64
+    pub window_tokens_used: u64
+    pub daily_tokens_used: u64
+    pub total_tokens_used: u64
+    pub remaining_window_budget: Option<u64>
+    pub note: str
+}
+
+/// Serializes `status` to compact JSON (derived via `@derive(std.Json)`).
+pub fn PulseStatus.to_json(status: PulseStatus) -> str {
+    std.json.encode(status)
+}
+
+/// Cadence controlling Gather heartbeats and predictable (or hybrid) Consolidation alarms.
+@derive(Copy, Eq, Show)
+pub struct Schedule {
+    pub gather_interval_secs: u64 = 900
+    pub consolidate_interval_secs: u64 = 14400
+    pub consolidate_finding_threshold: Option<u64> = .None
+}
+
+/// Hard FinOps and semantic loop guardrails (ADR-05).
+@derive(Eq, Show)
+pub struct Budget {
+    pub max_tool_steps_per_beat: u64 = 4
+    pub max_tokens_per_window: Option<u64> = .Some(24000)
+    pub max_tokens_per_day: Option<u64> = .Some(100000)
+    pub max_observations_per_beat: u64 = 8
+    pub max_repeat_tool_calls: Option<u64> = .Some(2)
+    pub max_consecutive_tool_errors: Option<u64> = .Some(3)
+}
+
+/// Configuration for an embedded persistent agent instance.
+@derive(Eq, Show)
+pub struct AgentConfig {
+    pub name: str = "research-agent"
+    pub model: str
+    pub domain_prompt: str
+    pub schedule: Schedule = Schedule {}
+    pub budget: Budget = Budget {}
+    pub allow_live_mutations: bool = false
+}
+
+/// Result of running a single ReAct tool-calling conversation turn.
+@derive(Eq, Show)
+pub struct TurnOutcome {
+    pub reply: str
+    pub tool_steps: u64
+    pub tokens_used: u64
+    pub messages: Vec<llm.Message>
+    pub guard_state: GuardState = .Clean
+}
+
+/// Returns the circuit breaker reason if the turn halted early.
+pub fn TurnOutcome.circuit_tripped(t: TurnOutcome) -> Option<str> {
+    match t.guard_state {
+        .Tripped(reason) => .Some(reason.clone()),
+        _ => .None,
+    }
+}
+
+/// Outcome returned by one call to `tick(...)`, `run_gather_now(...)`, or `run_consolidate_now(...)`.
+@derive(Eq, Show)
+pub enum TickOutcome {
+    Idle { status: PulseStatus },
+    Gathered { status: PulseStatus, observations_seen: u64, finding: Option<Finding> },
+    Consolidated { status: PulseStatus, brief: Brief },
+}
+
+/// Domain failures raised by the harness or its adapters (store/LLM errors propagate directly via `fails`).
+@derive(Eq, Show)
+pub enum Error {
+    Source { message: str },
+    Sink { message: str },
+    Io { message: str },
+    InvalidConfig { message: str },
+}

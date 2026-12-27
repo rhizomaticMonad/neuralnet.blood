@@ -256,7 +256,7 @@ test "Blood .mind bsqlite cartridge, Data Diode, Personal aphorisms, BagIt, Witn
     let fake_repo: str = std.path.join(root, "fake_repo")
     std.sys.Fs.make_dir_all(fake_drive)?
     std.sys.Fs.make_dir_all(fake_repo)?
-    std.sys.Fs.write_atomic(std.path.join(fake_drive, "eval.md"), std.bytes.of_str("# Eval OK\n").view_of())?
+    std.sys.Fs.write_atomic(std.path.join(fake_drive, "eval_blind_comparison.md"), std.bytes.of_str("# Eval OK\n").view_of())?
     std.sys.Fs.write_atomic(
         std.path.join(fake_drive, "secret.json"),
         std.bytes.of_str("{\"trust_domain\":\"PRIVATE\",\"note\":\"my diary\"}").view_of()
@@ -324,6 +324,97 @@ test "pack_mind_dir batches >2k witnesses, escapes apostrophes, dedups URNs, rej
         }
         assert bad_rejected
         ()
+        }
+        td.close()?
+        assert run_ok.is_some()
+    }
+}
+
+test "non-destructive personal append preserves replays, strips Obsidian YAML/code, and extracts embedded MLX adapter" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("nn_horiz_")?
+        let root: str = td.path().clone()
+        let run_ok: Option<()> = try {
+            // 1. Personal mind strips YAML frontmatter, code blocks, .obsidian/, and aimodel export metadata
+            let vault: str = std.path.join(root, "vault")
+            let obs_hidden: str = std.path.join(vault, ".obsidian")
+            std.sys.Fs.make_dir_all(obs_hidden)?
+            std.sys.Fs.write_atomic(std.path.join(obs_hidden, "workspace.md"), std.bytes.of_str("secret obsidian config noise").view_of())?
+            let md_note: str = "---\ntags: [walk, metaphysics]\n---\n# Pruned Kernels\n\n- Awareness is a mirror of perspective _(origin: walk.md, v2, t=123s)_\n\n```python\nprint('ignored code')\n```\n\nQuietly walking clarifies the mind.\n"
+            std.sys.Fs.write_atomic(std.path.join(vault, "2026-12-20_walk.md"), std.bytes.of_str(md_note).view_of())?
+
+            let out_v: str = std.path.join(root, "priv_out")
+            let s1: MindSummary = build_personal_mind_blood(PersonalBuildSpec {
+                mind_id: "me"
+                input_dir: vault.clone()
+                out_dir: out_v.clone()
+                display_name: "Me"
+                append: true
+            })?
+            assert s1.witnesses == 2
+            let cart: str = s1.path.clone()
+
+            // Record an eval replay into the personal cartridge, then incrementally append a new note!
+            record_eval_replay(cart, ReplayRecord {
+                replay_id: "rep-1"
+                base_hash: "qwen7b"
+                cartridge_hashes_json: "{}"
+                weights_json: "{}"
+                prompt: "What is perspective?"
+                witness_urns_json: "[]"
+                seed: 42
+                top_k_checksum: "abc"
+                output_text: "A mirror."
+            })?
+            std.sys.Fs.write_atomic(std.path.join(vault, "2026-12-26_walk.md"), std.bytes.of_str("Stillness precedes clarity.\n").view_of())?
+            let s2: MindSummary = build_personal_mind_blood(PersonalBuildSpec {
+                mind_id: "me"
+                input_dir: vault.clone()
+                out_dir: out_v.clone()
+                display_name: "Me"
+                append: true
+            })?
+            assert s2.witnesses == 3
+            assert s2.eval_replays == 1
+
+            // 2. Pack a cartridge with an embedded PEFT->MLX adapter, then extract & SHA-256 verify it!
+            let adir: str = std.path.join(root, "peft_ad")
+            std.sys.Fs.make_dir_all(adir)?
+            let raw_list: Vec<RawStTensor> = [
+                RawStTensor { name: "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight", dtype: "F32", shape: [2, 4], data: Vec.filled(32, 0) }
+                RawStTensor { name: "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight", dtype: "F32", shape: [4, 2], data: Vec.filled(32, 0) }
+            ]
+            std.sys.Fs.write_atomic(std.path.join(adir, "adapter_model.safetensors"), encode_raw_safetensors(raw_list.view_of(), []).view_of())?
+            std.sys.Fs.write_atomic(std.path.join(adir, "adapter_config.json"), std.bytes.of_str("{\"r\":2,\"lora_alpha\":8.0,\"lora_dropout\":0.0}").view_of())?
+
+            let w_test: Vec<Witness> = [Witness {
+                urn: "urn:mind:pub:essays:1", work_title: "Essays", section: "I", para_idx: 1, genre: .Essay,
+                created_at: "", word_count: 5, sha256: "s1", source_url: "", license: "PD",
+                text: "Monads mirror the living universe."
+            }]
+            let pub_cart: str = std.path.join(root, "pub.mind")
+            let psum: MindSummary = write_mind_cartridge(pub_cart, MindMeta {
+                mind_id: "pub", display_name: "Pub", tradition: "Metaphysics", voice_notes: "",
+                trust_domain: .Public, corpus_sha256: "abc", base_model: "Qwen/Qwen2.5-7B-Instruct"
+            }, w_test.view_of(), .Some(adir))?
+            assert psum.adapter_count == 2
+
+            let ext_dir: str = std.path.join(root, "mlx_extracted")
+            let ex: ExtractedAdapter = extract_adapter_from_mind(pub_cart, "mlx", ext_dir)?
+            assert ex.name == "mlx" && ex.rank == 2 && ex.scale == 4.0
+            assert std.sys.Fs.exists(ex.weights_path)?
+            assert std.sys.Fs.exists(ex.config_path)?
+
+            // 3. Hardened sync Data Diode blocks arbitrary personal `.md` even outside `private_vault`
+            let fake_drive: str = std.path.join(root, "drive_sync")
+            std.sys.Fs.make_dir_all(fake_drive)?
+            std.sys.Fs.write_atomic(std.path.join(fake_drive, "my_secret_diary.md"), std.bytes.of_str("deep private journal").view_of())?
+            std.sys.Fs.write_atomic(std.path.join(fake_drive, "eval_blind_comparison.md"), std.bytes.of_str("# Public Eval\n").view_of())?
+            let sync_repo: str = std.path.join(root, "repo_out")
+            std.sys.Fs.make_dir_all(sync_repo)?
+            let sr: SyncReport = sync_results_blood(fake_drive, sync_repo, "test", true)?
+            assert sr.private_blocked == 1 && sr.updated == 1
+            ()
         }
         td.close()?
         assert run_ok.is_some()

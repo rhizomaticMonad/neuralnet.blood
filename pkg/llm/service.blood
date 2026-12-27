@@ -1,0 +1,68 @@
+/// Pure `Llm` service plus deterministic `Llm.Mock` for offline tests (`caps: []`).
+/// Live HTTPS providers live in `pkg/llm/http`; Flight Recorder lives in `pkg/harness`.
+namespace llm
+
+/// Capability for sending chat completion requests to a language model.
+pub shareable service Llm {
+    fn complete(req: ChatRequest) -> ChatResponse fails { Error }
+}
+
+/// Inspection control surface paired with `Llm.Mock` for offline tests.
+pub shareable service MockCtrl {
+    fn recorded_requests() -> Vec<ChatRequest>
+    fn remaining_replies() -> u64
+}
+
+priv struct MockState {
+    replies: Vec<ChatResponse>
+    cursor: u64
+    recorded: Vec<ChatRequest>
+}
+
+priv fn mock_state_new(move replies: Vec<ChatResponse>) -> Shared<Mutex<MockState>> {
+    Shared.new_mutex(MockState { replies, cursor: 0, recorded: [] })
+}
+
+/// Deterministic scripted `Llm` provider for fast offline tests.
+pub layer Llm.Mock(move replies: Vec<ChatResponse>): Llm, MockCtrl {
+    let store: Shared<Mutex<MockState>> = mock_state_new(move replies)
+
+    fn complete(req: ChatRequest) -> ChatResponse fails { Error } {
+        let outcome: Option<ChatResponse> = Shared.with_mutex(store) { mut st =>
+            st.recorded.push(req.clone())
+            if st.cursor < st.replies.len() {
+                let idx = st.cursor
+                st.cursor += 1
+                Option.Some(st.replies[idx].clone())
+            } else {
+                Option.None
+            }
+        }
+        match outcome {
+            .Some(resp) => resp,
+            .None => fail .MockExhausted,
+        }
+    }
+
+    fn recorded_requests() -> Vec<ChatRequest> {
+        Shared.with_mutex(store) { st => st.recorded.clone() }
+    }
+
+    fn remaining_replies() -> u64 {
+        Shared.with_mutex(store) { st =>
+            if st.cursor >= st.replies.len() { 0 } else { st.replies.len() - st.cursor }
+        }
+    }
+}
+
+/// Sends a system + user prompt pair to `model` and returns the full response.
+pub fn ask_with_system(
+    move model: str,
+    move system: str,
+    move prompt: str,
+) -> ChatResponse needs { Llm } fails { Error } {
+    Llm.complete(ChatRequest {
+        model,
+        messages: [.System(system), .User(prompt)],
+    })?
+}

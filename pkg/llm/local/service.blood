@@ -1,0 +1,124 @@
+/// Offline Airplane-Mode `llm.Llm` layer for local Apple Silicon `mlx-lm` / `llama-server` / `ollama`
+/// OpenAI-compatible servers. Enforces a hard loopback Data Diode (`127.0.0.1` / `localhost` / `[::1]` ONLY)
+/// so private voice notes and personal Kernels can NEVER leak to external networks!
+namespace llm.local
+
+/// Default local Apple Silicon `mlx_lm.server` OpenAI-compatible base URL.
+pub const DEFAULT_LOCAL_BASE_URL: str = "http://127.0.0.1:8080/v1"
+
+/// Default 4-bit MacBook-friendly reasoning core matching our `.mind` LoRA cartridges.
+pub const DEFAULT_LOCAL_MODEL: str = "mlx-community/Qwen2.5-7B-Instruct-4bit"
+
+priv const ENV_KEYS: [str; 2] = [
+    "AIMODEL_LOCAL_URL",
+    "AIMODEL_LOCAL_MODEL",
+]
+
+/// Connection settings for a strictly local loopback LLM server.
+pub struct Config {
+    pub base_url: str = DEFAULT_LOCAL_BASE_URL
+    pub default_model: str = DEFAULT_LOCAL_MODEL
+    pub timeout: http.ClientTimeout = http.ClientTimeout.default()
+}
+
+/// Hard Loopback Data Diode: refuses any URL whose host is not `127.0.0.1`, `localhost`, or `[::1]`.
+pub fn validate_loopback_url(url: str) fails { llm.Error } {
+    let trimmed = url.trim()
+    let rest: view str = if trimmed.starts_with("http://") {
+        trimmed[7..]
+    } else if trimmed.starts_with("https://") {
+        trimmed[8..]
+    } else {
+        fail .Config { message: "local URL must start with http:// or https:// (got '$trimmed')" }
+    }
+    let host_end = for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' { break i }
+    } else { rest.len() }
+    let authority: view str = rest[..host_end]
+    if authority.contains("@") {
+        fail .Config { message: "DATA DIODE DENY: userinfo not allowed in local loopback URL '$trimmed'" }
+    }
+    let host: view str = if authority.starts_with("[") {
+        let close = for i in 0..authority.len() {
+            if authority.byte(i) == ']' { break i + 1 }
+        } else { authority.len() }
+        authority[..close]
+    } else {
+        let colon = for i in 0..authority.len() {
+            if authority.byte(i) == ':' { break i }
+        } else { authority.len() }
+        authority[..colon]
+    }
+    let is_loopback = host == "127.0.0.1" || host == "localhost" || host == "[::1]"
+    if !is_loopback {
+        fail .Config { message: "DATA DIODE DENY: llm.local refuses non-loopback host '$host' in '$trimmed'" }
+    }
+}
+
+/// Resolves the full `/chat/completions` URL after verifying the loopback Data Diode invariant.
+pub fn Config.chat_completions_url(config: Config) -> str fails { llm.Error } {
+    validate_loopback_url(config.base_url)?
+    let bytes: [u8] = config.base_url
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] == '/' { end -= 1 }
+    let base: view str = config.base_url[..end]
+    if base.ends_with("/chat/completions") { return base.to_owned() }
+    "$base/chat/completions"
+}
+
+/// Loads `Config` from `.env` + environment variables (`AIMODEL_LOCAL_URL`, `AIMODEL_LOCAL_MODEL`),
+/// defaulting to `http://127.0.0.1:8080/v1` so Airplane Mode works with zero configuration!
+pub fn Config.from_env_and_dotenv(
+    dotenv_path: str = ".env",
+) -> Config needs { std.sys.Env, std.sys.Fs } fails { llm.Error } {
+    let snap = try {
+        config.Loader.new()
+            .with_defaults([
+                ("AIMODEL_LOCAL_URL", DEFAULT_LOCAL_BASE_URL),
+                ("AIMODEL_LOCAL_MODEL", DEFAULT_LOCAL_MODEL),
+            ])
+            .with_dotenv_file(dotenv_path, true)
+            .with_env_keys(ENV_KEYS)
+            .finish()?
+    } catch {
+        err => fail .Config { message: "failed to load local config: $err" },
+    }
+    let base_url = read_non_empty(snap, "AIMODEL_LOCAL_URL")? ?? DEFAULT_LOCAL_BASE_URL
+    let default_model = read_non_empty(snap, "AIMODEL_LOCAL_MODEL")? ?? DEFAULT_LOCAL_MODEL
+    validate_loopback_url(base_url)?
+    Config { base_url, default_model }
+}
+
+priv fn read_non_empty(snap: config.Snapshot, key: str) -> Option<str> fails { llm.Error } {
+    let opt = try {
+        snap.get<str>(key)?
+    } catch {
+        err => fail .Config { message: "$key: $err" },
+    }
+    match opt {
+        .Some(v) if !v.trim().is_empty() => .Some(v.trim()),
+        _ => .None,
+    }
+}
+
+/// Strictly local loopback `llm.Llm` layer for offline Apple Silicon `mlx_lm.server` / `llama-server`.
+pub layer Local(move config: Config): llm.Llm needs { http.Client } {
+    fn complete(req: llm.ChatRequest) -> llm.ChatResponse fails { llm.Error } {
+        let url = config.chat_completions_url()?
+        let payload = llm.encode_chat_request(req)?
+        let http_req = http.ClientRequest.post(url)
+            .with_json_body(payload)
+            .with_timeout(config.timeout)
+        let (ok, status, body) = try {
+            let resp = http.Client.execute(http_req)?
+            (resp.is_ok(), resp.status, resp.text()?)
+        } catch {
+            err => fail .Transport {
+                message: "local offline server unreachable at $url (${err.describe()}) — start with: mlx_lm.server --model ${config.default_model} --port 8080",
+            },
+        }
+        if !ok { fail .HttpStatus { status, body } }
+        llm.decode_chat_response(body)?
+    }
+}

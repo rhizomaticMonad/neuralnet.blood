@@ -121,6 +121,30 @@ pub struct ReplayRecord {
     pub output_text: str
 }
 
+pub struct ExtractedAdapter {
+    pub name: str
+    pub format: str
+    pub rank: u64
+    pub alpha: f64
+    pub scale: f64
+    pub sha256: str
+    pub config_path: str
+    pub weights_path: str
+}
+
+pub fn now_utc_iso() -> str needs { std.sys.Clock } {
+    std.time.format_datetime_utc(std.time.utc(std.sys.Clock.wall()))
+}
+
+pub fn now_utc_date() -> str needs { std.sys.Clock } {
+    std.text.show(std.time.utc(std.sys.Clock.wall()).date)
+}
+
+pub fn now_utc_year() -> u64 needs { std.sys.Clock } {
+    let y: i32 = std.time.utc(std.sys.Clock.wall()).date.year
+    if y > 0 { y.to_u64() } else { 2026 }
+}
+
 pub struct MindSummary {
     pub path: str
     pub mind_id: str
@@ -450,6 +474,15 @@ priv fn cell_f64(rs: bsqlite.RowSet, row: u64, col: u64) -> f64 {
     }
 }
 
+priv fn cell_blob(rs: bsqlite.RowSet, row: u64, col: u64) -> Vec<u8> {
+    let .Some(v) = rs.cell(row, col) else { return [] }
+    match v {
+        .Blob(bs) => bs.clone()
+        .Text(bs) => bs.clone()
+        _ => []
+    }
+}
+
 priv fn cell_year(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<u64> {
     let b: [u8] = cell_bytes(rs, row, col)
     if b.len() < 4 { return .None }
@@ -622,42 +655,136 @@ priv fn sql_values_placeholders(rows: u64, cols: u64) -> str {
     out
 }
 
+priv struct PreservedAdapter {
+    name: str
+    format: str
+    rank: i64
+    alpha: f64
+    scale: f64
+    sha256: str
+    config_json: str
+    payload: Vec<u8>
+}
+
+priv struct PreservedReplay {
+    replay_id: str
+    created_utc: str
+    base_hash: str
+    cartridge_hashes_json: str
+    weights_json: str
+    prompt: str
+    witness_urns_json: str
+    seed: i64
+    top_k_checksum: str
+    output_text: str
+}
+
+priv struct PreservedLineage {
+    created_utc: str
+    kind: str
+    materials_json: str
+    products_json: str
+    payload_json: str
+}
+
+priv fn load_preserved_from_existing(
+    out_path: str
+    preserve_adapters: bool
+) -> (Vec<PreservedAdapter>, Vec<PreservedReplay>, Vec<PreservedLineage>) needs { std.sys.Fs } {
+    let adapters: Vec<PreservedAdapter> = []
+    let replays: Vec<PreservedReplay> = []
+    let lineage: Vec<PreservedLineage> = []
+    let exists_old: bool = (try { std.sys.Fs.exists(out_path)? }).ok() ?? false
+    if !exists_old { return (move adapters, move replays, move lineage) }
+    let .Ok(db) = try bsqlite.Database.open(out_path) else {
+        return (move adapters, move replays, move lineage)
+    }
+    if preserve_adapters {
+        if (try db.query("SELECT name, format, rank, alpha, scale, sha256, config_json, payload FROM adapter_blobs")) is .Ok(ars) {
+            for i in 0..ars.len() {
+                adapters.push(PreservedAdapter {
+                    name: cell_str(ars, i, 0)
+                    format: cell_str(ars, i, 1)
+                    rank: cell_i64(ars, i, 2)
+                    alpha: cell_f64(ars, i, 3)
+                    scale: cell_f64(ars, i, 4)
+                    sha256: cell_str(ars, i, 5)
+                    config_json: cell_str(ars, i, 6)
+                    payload: cell_blob(ars, i, 7)
+                })
+            }
+        }
+    }
+    if (try db.query("SELECT replay_id, created_utc, base_hash, cartridge_hashes_json, weights_json, prompt, witness_urns_json, seed, top_k_checksum, output_text FROM eval_replays")) is .Ok(rrs) {
+        for i in 0..rrs.len() {
+            replays.push(PreservedReplay {
+                replay_id: cell_str(rrs, i, 0)
+                created_utc: cell_str(rrs, i, 1)
+                base_hash: cell_str(rrs, i, 2)
+                cartridge_hashes_json: cell_str(rrs, i, 3)
+                weights_json: cell_str(rrs, i, 4)
+                prompt: cell_str(rrs, i, 5)
+                witness_urns_json: cell_str(rrs, i, 6)
+                seed: cell_i64(rrs, i, 7)
+                top_k_checksum: cell_str(rrs, i, 8)
+                output_text: cell_str(rrs, i, 9)
+            })
+        }
+    }
+    if (try db.query("SELECT created_utc, kind, materials_json, products_json, payload_json FROM lineage")) is .Ok(lrs) {
+        for i in 0..lrs.len() {
+            lineage.push(PreservedLineage {
+                created_utc: cell_str(lrs, i, 0)
+                kind: cell_str(lrs, i, 1)
+                materials_json: cell_str(lrs, i, 2)
+                products_json: cell_str(lrs, i, 3)
+                payload_json: cell_str(lrs, i, 4)
+            })
+        }
+    }
+    db.close()
+    (move adapters, move replays, move lineage)
+}
+
 pub fn write_mind_cartridge(
     out_path: str
     meta: MindMeta
     witnesses: [Witness]
     adapter_dir: Option<str>
-) -> MindSummary needs { std.sys.Fs } fails { MindError } {
+) -> MindSummary needs { std.sys.Fs, std.sys.Clock } fails { MindError } {
     let centroid: Vec<(str, f64)> = compute_centroid_from_witnesses(witnesses, 1200)
-    let exists_old: bool = (try { std.sys.Fs.exists(out_path)? }).ok() ?? false
-    if exists_old {
-        let _ = (try { std.sys.Fs.remove(out_path)? }).ok()
+    let (prev_adapters, prev_replays, prev_lineage) = load_preserved_from_existing(out_path, adapter_dir.is_none())
+    let tmp_path: str = "${out_path}.tmp"
+    if (try { std.sys.Fs.exists(tmp_path)? }).ok() ?? false {
+        let _ = (try { std.sys.Fs.remove(tmp_path)? }).ok()
     }
-    let db: bsqlite.Database = bsqlite.Database.open_rw(out_path) catch {
+    let db: bsqlite.Database = bsqlite.Database.open_rw(tmp_path) catch {
         e => fail map_sql_err(e)
     }
     let adapter_count: u64 = 0
+    let eval_replay_count: u64 = prev_replays.len()
     let td_str: str = trust_domain_str(meta.trust_domain)
+    let created_utc: str = now_utc_iso()
 
     let write_res = try {
         init_mind_tables(mut db)?
         let _ = db.exec("BEGIN TRANSACTION")?
 
-        let meta_keys: [str; 8] = [
+        let meta_keys: [str; 9] = [
             "schema_version", "mind_id", "display_name", "tradition",
-            "voice_notes", "trust_domain", "corpus_sha256", "base_model"
+            "voice_notes", "trust_domain", "corpus_sha256", "base_model", "created_utc"
         ]
-        let meta_vals: [str; 8] = [
+        let meta_vals: [str; 9] = [
             "${MIND_SCHEMA_VERSION}", meta.mind_id.clone(), meta.display_name.clone(), meta.tradition.clone(),
-            meta.voice_notes.clone(), td_str.clone(), meta.corpus_sha256.clone(), meta.base_model.clone()
+            meta.voice_notes.clone(), td_str.clone(), meta.corpus_sha256.clone(), meta.base_model.clone(), created_utc.clone()
         ]
-        let meta_p: Vec<bsqlite.OwnedVal> = Vec.with_capacity(16)
-        for mi in 0..8 {
+        let meta_p: Vec<bsqlite.OwnedVal> = Vec.with_capacity(18)
+        for mi in 0..9 {
             meta_p.push(ov_text(meta_keys[mi]))
             meta_p.push(ov_text(meta_vals[mi]))
         }
         let _ = db.exec_params(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?,?),(?,?),(?,?),(?,?),(?,?),(?,?),(?,?),(?,?)",
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?,?),(?,?),(?,?),(?,?),(?,?),(?,?),(?,?),(?,?),(?,?)",
             meta_p
         )?
 
@@ -760,9 +887,47 @@ pub fn write_mind_cartridge(
             }
         }
 
-        // Record in-toto-style lineage attestation
+        // Preserve prior adapters, eval_replays, and lineage across non-destructive rebuilds!
+        if adapter_count == 0 {
+            for pa in move prev_adapters {
+                let ap: [bsqlite.OwnedVal; 8] = [
+                    ov_text(pa.name), ov_text(pa.format), bsqlite.OwnedVal.Int(pa.rank),
+                    bsqlite.OwnedVal.Real(pa.alpha), bsqlite.OwnedVal.Real(pa.scale),
+                    ov_text(pa.sha256), ov_text(pa.config_json), bsqlite.OwnedVal.Blob(move pa.payload)
+                ]
+                let _ = db.exec_params(
+                    "INSERT OR REPLACE INTO adapter_blobs (name, format, rank, alpha, scale, sha256, config_json, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    ap
+                )?
+                adapter_count += 1
+            }
+        }
+        for pr in move prev_replays {
+            let rp: [bsqlite.OwnedVal; 10] = [
+                ov_text(pr.replay_id), ov_text(pr.created_utc), ov_text(pr.base_hash),
+                ov_text(pr.cartridge_hashes_json), ov_text(pr.weights_json), ov_text(pr.prompt),
+                ov_text(pr.witness_urns_json), bsqlite.OwnedVal.Int(pr.seed),
+                ov_text(pr.top_k_checksum), ov_text(pr.output_text)
+            ]
+            let _ = db.exec_params(
+                "INSERT OR REPLACE INTO eval_replays (replay_id, created_utc, base_hash, cartridge_hashes_json, weights_json, prompt, witness_urns_json, seed, top_k_checksum, output_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                rp
+            )?
+        }
+        for pl in move prev_lineage {
+            let lp: [bsqlite.OwnedVal; 5] = [
+                ov_text(pl.created_utc), ov_text(pl.kind), ov_text(pl.materials_json),
+                ov_text(pl.products_json), ov_text(pl.payload_json)
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO lineage (created_utc, kind, materials_json, products_json, payload_json) VALUES (?, ?, ?, ?, ?)",
+                lp
+            )?
+        }
+
+        // Record in-toto-style lineage attestation with live wall-clock UTC timestamp
         let lin_p: [bsqlite.OwnedVal; 5] = [
-            ov_text("2026-12-26T00:00:00Z"),
+            ov_text(created_utc),
             ov_text("pack_mind_cartridge_blood"),
             ov_text("{\"corpus_sha256\":\"${meta.corpus_sha256}\",\"base_model\":\"${meta.base_model}\"}"),
             ov_text("{\"witnesses\":${witnesses.len},\"centroid_terms\":${centroid.len()},\"adapters\":${adapter_count}}"),
@@ -777,7 +942,16 @@ pub fn write_mind_cartridge(
     db.close()
     match move write_res {
         .Ok(_) => ()
-        .Err(e) => fail map_sql_err(e)
+        .Err(e) => {
+            let _ = (try { std.sys.Fs.remove(tmp_path)? }).ok()
+            fail map_sql_err(e)
+        }
+    }
+    std.sys.Fs.rename(tmp_path, out_path) catch {
+        std.sys.IoError { .. } => {
+            let _ = (try { std.sys.Fs.remove(tmp_path)? }).ok()
+            fail MindError.Io { msg: "atomic rename failed for $out_path" }
+        }
     }
 
     MindSummary {
@@ -790,7 +964,74 @@ pub fn write_mind_cartridge(
         witnesses: witnesses.len
         centroid_terms: centroid.len()
         adapter_count
-        eval_replays: 0
+        eval_replays: eval_replay_count
+    }
+}
+
+/// Extract an embedded LoRA adapter (`"mlx"` or `"peft"`) from a `.mind` cartridge to `out_dir`,
+/// verifying its SHA-256 digest before writing atomically for offline Apple Silicon inference!
+pub fn extract_adapter_from_mind(
+    cartridge_path: str
+    adapter_name: str
+    out_dir: str
+) -> ExtractedAdapter needs { std.sys.Fs } fails { MindError } {
+    let db: bsqlite.Database = bsqlite.Database.open(cartridge_path) catch {
+        e => fail map_sql_err(e)
+    }
+    let query_res: Result<Option<PreservedAdapter>, bsqlite.Error> = try {
+        let p: [bsqlite.OwnedVal; 1] = [ov_text(adapter_name)]
+        let rs: bsqlite.RowSet = db.query_params(
+            "SELECT name, format, rank, alpha, scale, sha256, config_json, payload FROM adapter_blobs WHERE name = ?",
+            p
+        )?
+        if rs.len() == 0 {
+            .None
+        } else {
+            .Some(PreservedAdapter {
+                name: cell_str(rs, 0, 0)
+                format: cell_str(rs, 0, 1)
+                rank: cell_i64(rs, 0, 2)
+                alpha: cell_f64(rs, 0, 3)
+                scale: cell_f64(rs, 0, 4)
+                sha256: cell_str(rs, 0, 5)
+                config_json: cell_str(rs, 0, 6)
+                payload: cell_blob(rs, 0, 7)
+            })
+        }
+    }
+    db.close()
+    let found_opt: Option<PreservedAdapter> = match move query_res {
+        .Ok(v) => move v
+        .Err(e) => fail map_sql_err(e)
+    }
+    let .Some(ad) = found_opt else {
+        fail MindError.BadCartridge { msg: "no embedded adapter `$adapter_name` in $cartridge_path" }
+    }
+    let actual_sha: str = sha256_hex(ad.payload.view_of())
+    if !ad.sha256.is_empty() && actual_sha != ad.sha256 {
+        fail MindError.BadCartridge { msg: "adapter `$adapter_name` SHA-256 mismatch in $cartridge_path" }
+    }
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "failed to create adapter dir $out_dir" }
+    }
+    let weights_file: str = if ad.name == "mlx" || ad.format.contains("mlx") { "adapters.safetensors" } else { "adapter_model.safetensors" }
+    let weights_path: str = std.path.join(out_dir, weights_file)
+    let config_path: str = std.path.join(out_dir, "adapter_config.json")
+    std.sys.Fs.write_atomic(weights_path, ad.payload.view_of()) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "failed writing $weights_path" }
+    }
+    std.sys.Fs.write_atomic(config_path, std.bytes.of_str(ad.config_json).view_of()) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "failed writing $config_path" }
+    }
+    ExtractedAdapter {
+        name: ad.name
+        format: ad.format
+        rank: if ad.rank > 0 { ad.rank.to_u64() } else { 0 }
+        alpha: ad.alpha
+        scale: ad.scale
+        sha256: actual_sha
+        config_path
+        weights_path
     }
 }
 
@@ -853,7 +1094,7 @@ pub fn pack_mind_dir_to_cartridge(
     out_path: str
     adapter_dir: Option<str>
     base_model: str
-) -> MindSummary needs { std.sys.Fs } fails { MindError } {
+) -> MindSummary needs { std.sys.Fs, std.sys.Clock } fails { MindError } {
     let man_txt: str = std.sys.Fs.read_text(std.path.join(mind_dir, "manifest.json")) catch {
         std.sys.IoError { .. } => fail MindError.Io { msg: "missing manifest.json in $mind_dir" }
         std.Malformed { .. } => fail MindError.BadJson { msg: "invalid utf8 in manifest.json" }
@@ -943,7 +1184,8 @@ pub fn inspect_mind_cartridge(path: str) -> MindSummary needs { std.sys.Fs } fai
 pub fn record_eval_replay(
     cartridge_path: str
     rec: ReplayRecord
-) needs { std.sys.Fs } fails { MindError } {
+) needs { std.sys.Fs, std.sys.Clock } fails { MindError } {
+    let created_utc: str = now_utc_iso()
     let db: bsqlite.Database = bsqlite.Database.open_rw(cartridge_path) catch {
         e => fail map_sql_err(e)
     }
@@ -951,7 +1193,7 @@ pub fn record_eval_replay(
         init_mind_tables(mut db)?
         let p: [bsqlite.OwnedVal; 10] = [
             ov_text(rec.replay_id),
-            ov_text("2026-12-26T00:00:00Z"),
+            ov_text(created_utc),
             ov_text(rec.base_hash),
             ov_text(rec.cartridge_hashes_json),
             ov_text(rec.weights_json),
@@ -1020,7 +1262,7 @@ priv fn retrieve_witnesses_db(
     limit: u64
     allow_fiction: bool
     min_score_ratio: f64
-) -> Vec<WitnessHit> needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> Vec<WitnessHit> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if q_terms.len == 0 || limit == 0 { return [] }
     let n_q: u64 = q_terms.len
     let genre_filter: str = if allow_fiction { "" } else { "genre != 'fiction' AND " }
@@ -1100,8 +1342,9 @@ priv fn retrieve_witnesses_db(
         }
         let rec_mult: f64 = 1.0
         if g is .VoiceNote {
+            let cur_yr: u64 = now_utc_year()
             if cell_year(rs, r, 5) is .Some(yr) {
-                let age: f64 = if yr < 2026 { (2026 - yr).to_f64() } else { 0.0 }
+                let age: f64 = if yr < cur_yr { (cur_yr - yr).to_f64() } else { 0.0 }
                 rec_mult = 1.0 + 0.25 / (1.0 + 0.5 * age)
             }
         }
@@ -1140,7 +1383,7 @@ pub fn retrieve_witnesses_mind(
     limit: u64
     allow_fiction: bool
     min_score_ratio: f64
-) -> Vec<WitnessHit> needs { std.sys.Fs } fails { MindError } {
+) -> Vec<WitnessHit> needs { std.sys.Fs, std.sys.Clock } fails { MindError } {
     let q_terms: Vec<str> = query_terms_from_text(query_text)
     if q_terms.is_empty() { return [] }
     let db: bsqlite.Database = bsqlite.Database.open(cartridge_path) catch {
@@ -1168,7 +1411,7 @@ pub fn route_across_cartridges(
     voice_note: str
     cartridge_paths: [str]
     temperature: f64
-) -> Vec<RouteResult> needs { std.sys.Fs } fails { MindError } {
+) -> Vec<RouteResult> needs { std.sys.Fs, std.sys.Clock } fails { MindError } {
     if cartridge_paths.len == 0 { return [] }
     let q_all: Vec<str> = tokenize_terms(voice_note)
     let q_counts: Map<str, f64> = Map.new()

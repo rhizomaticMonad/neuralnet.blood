@@ -1,0 +1,229 @@
+/// Interactive Blood TUI dashboard for the persistent heartbeat agent.
+/// Uses O(1) SQL `count_fresh_findings()`, zero-alloc line-view rendering, and `.rodata` keybindings.
+namespace aimodel
+
+@derive(Copy, Eq)
+priv enum DashTab { Brief, Kernels, Proposals, Traces }
+
+@derive(Copy, Eq)
+priv enum DashMsg { NextTab, SelectNext, SelectPrev, ApproveSelected, RejectSelected, Reload, Quit }
+
+@derive(Copy)
+priv struct KeyBind { key: u32, msg: DashMsg }
+
+priv const KEY_BINDINGS: [KeyBind; 7] = [
+    KeyBind { key: 'q', msg: .Quit },
+    KeyBind { key: terminal.KEY_TAB, msg: .NextTab },
+    KeyBind { key: 'n', msg: .SelectNext },
+    KeyBind { key: 'p', msg: .SelectPrev },
+    KeyBind { key: 'a', msg: .ApproveSelected },
+    KeyBind { key: 'r', msg: .RejectSelected },
+    KeyBind { key: 'R', msg: .Reload },
+]
+
+priv struct DashState {
+    agent_name: str
+    root_dir: str
+    window_budget: Option<u64>
+    tab: DashTab = .Brief
+    selected_idx: u64 = 0
+    beat_number: u64 = 0
+    pending_findings: u64 = 0
+    window_tokens: u64 = 0
+    daily_tokens: u64 = 0
+    total_tokens: u64 = 0
+    brief_title: str = "No consolidated brief yet"
+    brief_markdown: str = "Run `.blood/aimodel beat --consolidate` or `.blood/aimodel daemon` to generate your first brief."
+    kernels: Vec<store.Kernel> = []
+    proposals: Vec<store.Proposal> = []
+    traces: Vec<store.TraceRecord> = []
+    banner: str = "Tab: switch pane | n/p: select | a: approve | r: reject | R: reload | q: quit"
+}
+
+priv fn dash_load_snapshot(move agent_name: str, move root_dir: str, window_budget: Option<u64>) -> DashState needs { store.Store } {
+    let state = DashState { agent_name, root_dir, window_budget }
+    dash_refresh(mut state)
+    state
+}
+
+priv fn dash_refresh(mut s: DashState) needs { store.Store } {
+    try {
+        if store.Store.load_state(s.agent_name)? is .Some(st) {
+            s.beat_number = st.beat_number
+            s.window_tokens = st.window_tokens_used
+            s.daily_tokens = st.daily_tokens_used
+            s.total_tokens = st.total_tokens_used
+        }
+        s.pending_findings = store.Store.count_fresh_findings()?
+        let briefs = store.Store.list_recent_briefs(1)?
+        if briefs.try_remove(0) is .Some(latest) { s.brief_title = latest.title; s.brief_markdown = latest.markdown }
+        s.kernels = store.Store.list_kernels(20)?
+        s.proposals = store.Store.list_proposals(true)?
+        if s.selected_idx >= s.proposals.len() && !s.proposals.is_empty() { s.selected_idx = s.proposals.len() - 1 }
+        s.traces = store.Store.list_traces(12)?
+    } catch {
+        err => s.banner = "store refresh error: $err",
+    }
+}
+
+priv fn tab_label(active: bool, label: str) -> str { if active { "[$label]" } else { " $label " } }
+
+/// Renders up to `max_lines` of `text` using zero-copy slices (zero `Vec<str>` per TUI frame).
+priv fn draw_first_lines(text: str, max_lines: u64, mut v: tui.View<DashMsg>) {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let start: u64 = 0
+    let drawn: u64 = 0
+    let i: u64 = 0
+    while i < n && drawn < max_lines {
+        if bytes[i] == '\n' {
+            v.text(text[start..(if i > start && bytes[i - 1] == '\r' { i - 1 } else { i })])
+            drawn += 1
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < n && drawn < max_lines {
+        v.text(text[start..(if bytes[n - 1] == '\r' { n - 1 } else { n })])
+    }
+}
+
+priv fn dash_draw(s: DashState, mut v: tui.View<DashMsg>) {
+    let budget_str = match s.window_budget { .Some(b) => "$b", .None => "∞" }
+    let tabs = "${tab_label(s.tab == .Brief, "Brief")}   ${tab_label(s.tab == .Kernels, "Kernels (${s.kernels.len()})")}   ${tab_label(s.tab == .Proposals, "Proposals (${s.proposals.len()})")}   ${tab_label(s.tab == .Traces, "Flight Recorder (${s.traces.len()})")}"
+
+    v.col(tui.Box { padding: .all(1) }) { mut v =>
+        v.text("● ${s.agent_name}  |  beat #${s.beat_number}  |  pending findings: ${s.pending_findings}  |  tokens: ${s.window_tokens}/$budget_str (day ${s.daily_tokens}, total ${s.total_tokens})", .{ bold: true })
+        v.text(tabs, .{ dim: true })
+        v.divider()
+
+        match s.tab {
+            .Brief => { v.text(s.brief_title, .{ bold: true }); draw_first_lines(s.brief_markdown, 16, mut v) },
+            .Kernels => if s.kernels.is_empty() {
+                v.text("No kernels captured yet. Run `.blood/aimodel kernels sync <file.md>` to extract timestamped thoughts.")
+            } else {
+                v.text("Timestamped Informational Kernels (newest / most recently evolved first):", .{ bold: true })
+                for i in 0..std.num.min(s.kernels.len(), 14) {
+                    let k = s.kernels[i]
+                    v.text("#${k.id} [v${k.revision_count} ${k.status.as_str()}] (${k.origin}) — ${k.text}")
+                }
+            },
+            .Proposals => if s.proposals.is_empty() {
+                v.text("No pending proposals. Agent edits stay safely in this inbox until you approve.")
+            } else {
+                let idx = if s.selected_idx < s.proposals.len() { s.selected_idx } else { 0 }
+                let p = s.proposals[idx]
+                v.text("Proposal #${p.id} (${p.kind.as_str()}) -> ${p.target}   [${idx + 1}/${s.proposals.len()}]", .{ bold: true })
+                v.text("Rationale: ${p.rationale}", .{ dim: true })
+                draw_first_lines(p.diff_text, 12, mut v)
+                v.row(tui.Box.row(2)) { mut v =>
+                    v.button("approve", "Approve [a]", .ApproveSelected)
+                    v.button("reject", "Reject [r]", .RejectSelected)
+                }
+            },
+            .Traces => if s.traces.is_empty() {
+                v.text("No Flight Recorder traces captured yet.")
+            } else {
+                v.text("Recent Flight Recorder LLM Exchanges:", .{ bold: true })
+                for i in 0..std.num.min(s.traces.len(), 14) {
+                    let t = s.traces[i]
+                    v.text("#${t.id}  beat=${t.beat_number}  phase=${t.phase}  model=${t.model}  tokens=${t.tokens_used}")
+                }
+            },
+        }
+        v.divider()
+        v.text(s.banner, .{ dim: true })
+    }
+}
+
+priv fn dash_update(mut s: DashState, msg: DashMsg) -> tui.Action needs { store.Store, std.sys.Fs } {
+    match msg {
+        .NextTab => { s.tab = match s.tab { .Brief => .Kernels, .Kernels => .Proposals, .Proposals => .Traces, .Traces => .Brief }; .Redraw },
+        .SelectNext => { if !s.proposals.is_empty() && s.selected_idx + 1 < s.proposals.len() { s.selected_idx += 1 }; .Redraw },
+        .SelectPrev => { if s.selected_idx > 0 { s.selected_idx -= 1 }; .Redraw },
+        .ApproveSelected => {
+            if !s.proposals.is_empty() {
+                let prop = s.proposals[if s.selected_idx < s.proposals.len() { s.selected_idx } else { 0 }].clone()
+                try {
+                    harness.adapters.apply_proposal(s.root_dir, prop)?
+                    store.Store.set_proposal_status(prop.id, .Approved)?
+                    s.banner = "Approved and applied proposal #${prop.id} -> ${prop.target}"
+                    dash_refresh(mut s)
+                } catch {
+                    harness.Error.InvalidConfig { message } | harness.Error.Source { message } | harness.Error.Sink { message } | harness.Error.Io { message } => s.banner = "apply failed: $message",
+                    std.sys.IoError { path, kind } => s.banner = "io error ($path): $kind",
+                    store.Error.Sql { message } | store.Error.Codec { message } => s.banner = "store error: $message",
+                    store.Error.NotFound { entity, id } => s.banner = "$entity #$id not found",
+                }
+            }
+            .Redraw
+        },
+        .RejectSelected => {
+            if !s.proposals.is_empty() {
+                let pid = s.proposals[if s.selected_idx < s.proposals.len() { s.selected_idx } else { 0 }].id
+                try {
+                    store.Store.set_proposal_status(pid, .Rejected)?
+                    s.banner = "Rejected proposal #$pid"
+                    dash_refresh(mut s)
+                } catch { err => s.banner = "status update failed: $err" }
+            }
+            .Redraw
+        },
+        .Reload => { dash_refresh(mut s); s.banner = "Reloaded snapshot from store"; .Redraw },
+        .Quit => .Quit,
+    }
+}
+
+priv fn dash_on_key(mut s: DashState, ev: terminal.Event) -> tui.Action needs { store.Store, std.sys.Fs } {
+    for kb in KEY_BINDINGS { if tui.matches_chord(tui.chord(kb.key, 0), ev) { return dash_update(mut s, kb.msg) } }
+    .None
+}
+
+priv fn run_tui_dashboard(move ws_cfg: harness.adapters.WorkspaceAgentConfig) -> u8 needs {
+    store.Store, std.sys.Fs, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys,
+} {
+    let config = tui.RunConfig { title: "aimodel.blood" }
+    let rt = tui.Runtime.new<DashMsg>(100, 30, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<DashMsg>(16)
+    defer std.sync.Channel.release(inbox)
+
+    let harness.adapters.WorkspaceAgentConfig { agent, .. } = move ws_cfg
+    let state = dash_load_snapshot(move agent.name, ".", agent.budget.max_tokens_per_window)
+    let status = tui.run(
+        mut rt, mut state, config, wake, inbox,
+        { mut s, mut v => dash_draw(s, mut v) },
+        { mut s, move msg => dash_update(mut s, msg) },
+        { mut s, ev, _ => dash_on_key(mut s, ev) },
+    )
+    if status == 0 { 0 } else { 1 }
+}
+
+test "tui dashboard renders brief and approves pending proposal via Store.Open" {
+    provide { std.sys.MemFs(), store.Store.Open(.Memory) } {
+        std.sys.Fs.make_dir_all("/ws")?
+        std.sys.write_text("/ws/agent.toml", "[agent]\ninterval = 900\n")?
+        let _ = store.Store.insert_brief(0, 1000, 2, 1, "Evening Synthesis", "Calm brief body.", 42)?
+        let _ = store.Store.insert_proposal(store.NewProposal {
+            created_at_ns: 1000, beat_number: 2, kind: .EditToml, target: "agent.toml",
+            rationale: "Tune cadence", before_text: "[agent]\ninterval = 900\n", after_text: "[agent]\ninterval = 1800\n",
+        })?
+
+        let state = dash_load_snapshot("research-agent", "/ws", .Some(24000))
+        let app = tui.TestApp.new<DashMsg>(100, 28)
+        app.draw { mut v => dash_draw(state, mut v) }
+        assert app.contains("Evening Synthesis")
+        assert app.contains("Proposals (1)")
+
+        let _ = dash_update(mut state, .NextTab)
+        let _ = dash_update(mut state, .NextTab)
+        app.draw { mut v => dash_draw(state, mut v) }
+        assert app.contains("Proposal #1")
+        assert app.contains("+interval = 1800")
+
+        let _ = dash_update(mut state, .ApproveSelected)
+        assert std.sys.Fs.read_text("/ws/agent.toml")?.contains("interval = 1800")
+        assert state.proposals.is_empty()
+    }
+}

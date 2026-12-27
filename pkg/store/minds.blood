@@ -1,0 +1,212 @@
+/// Pure-Blood read-only search over `neuralnet.blood/minds/data/<mind>/memory.sqlite`.
+/// Zero Python, zero FFI, strictly read-only (`bsqlite.Database.open`), sorted `.rodata` stop-words.
+namespace store
+
+/// Alphabetically sorted `.rodata` stop-word table for O(log N) zero-alloc binary search.
+priv const STOP_WORDS: [str; 54] = [
+    "about", "also", "and", "are", "been", "being", "but", "can", "could",
+    "for", "from", "had", "has", "have", "here", "how", "into", "just",
+    "know", "like", "more", "much", "not", "only", "our", "really", "should",
+    "some", "than", "that", "the", "their", "them", "then", "there", "they",
+    "thing", "things", "think", "this", "very", "was", "were", "what", "when",
+    "where", "which", "who", "why", "will", "with", "would", "you", "your",
+]
+
+/// Resolves the best cartridge or verbatim DB path for `mind_id` inside `minds_dir`:
+/// prefers single-file `<id>.mind` (or `<id>.private.mind`), falling back to `memory.sqlite`.
+pub fn resolve_mind_db_path(minds_dir: str, mind_id: str) -> Option<(str, bool)> needs { std.sys.Fs } {
+    let dir = std.path.join(minds_dir, mind_id)
+    let cart_pub = std.path.join(dir, "${mind_id}.mind")
+    if std.sys.Fs.exists(cart_pub) ?? false { return .Some((move cart_pub, true)) }
+    let cart_priv = std.path.join(dir, "${mind_id}.private.mind")
+    if std.sys.Fs.exists(cart_priv) ?? false { return .Some((move cart_priv, true)) }
+    let top_cart = std.path.join(minds_dir, "${mind_id}.mind")
+    if std.sys.Fs.exists(top_cart) ?? false { return .Some((move top_cart, true)) }
+    let mem_db = std.path.join(dir, "memory.sqlite")
+    if std.sys.Fs.exists(mem_db) ?? false { return .Some((move mem_db, false)) }
+    .None
+}
+
+/// Lists all available mind IDs inside `minds_dir` that have either a `.mind` cartridge or `memory.sqlite`.
+pub fn list_available_minds(minds_dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let exists = try { std.sys.Fs.exists(minds_dir)? } catch { err => fail .Sql { message: "failed to stat minds_dir '$minds_dir': $err" } }
+    if !exists { return [] }
+    let entries = try { std.sys.Fs.list(minds_dir)? } catch { err => fail .Sql { message: "failed to list minds_dir '$minds_dir': $err" } }
+    let minds: Vec<str> = []
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        if e.kind == .Dir {
+            if resolve_mind_db_path(minds_dir, e.name).is_some() && !minds.contains(e.name) {
+                minds.push(e.name.clone())
+            }
+        } else if e.kind == .File && e.name.ends_with(".mind") {
+            let id = if e.name.ends_with(".private.mind") {
+                e.name[..e.name.len() - 13].clone()
+            } else {
+                e.name[..e.name.len() - 5].clone()
+            }
+            if !id.is_empty() && !minds.contains(id) { minds.push(move id) }
+        }
+    }
+    minds.sort()
+    minds
+}
+
+/// Searches verbatim passages across one mind or all available minds in `minds_dir`
+/// (preferring `.mind` cartridges with non-fiction filtering over legacy `memory.sqlite`).
+pub fn search_mind_library(minds_dir: str, query: str, mind_filter: Option<str>, limit: u64) -> Vec<MindPassage> needs { std.sys.Fs } fails { Error } {
+    let terms = meaningful_terms(query)
+    if terms.is_empty() || limit == 0 { return [] }
+    let targets: Vec<str> = match mind_filter {
+        .Some(name) if !name.trim().is_empty() => [name.trim()],
+        _ => list_available_minds(minds_dir)?,
+    }
+    let hits: Vec<MindPassage> = []
+    for mind_id in targets {
+        let .Some((db_path, is_cartridge)) = resolve_mind_db_path(minds_dir, mind_id) else { continue }
+        if is_cartridge {
+            hits.append_move(move search_single_mind_cartridge(db_path, mind_id, terms, 3)?)
+        } else {
+            hits.append_move(move search_single_mind_db(db_path, mind_id, terms, 3)?)
+        }
+    }
+    hits.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.mind_id.cmp(b.mind_id) } }
+    if hits.len() > limit { hits.truncate(limit) }
+    hits
+}
+
+priv fn search_single_mind_cartridge(db_path: str, mind_id: str, terms: [str], per_mind_cap: u64) -> Vec<MindPassage> needs { std.sys.Fs } fails { Error } {
+    let db = try { bsqlite.Database.open(db_path)? } catch { err => fail .Sql { message: "failed to open mind cartridge '$db_path': ${bsqlite.error_text(err)}" } }
+    defer db.close()
+    let anchors = pick_distinctive_terms(terms, 4)
+    if anchors.is_empty() { return [] }
+
+    let author_name: str = mind_id.clone()
+    if (try query_sql(mut db, "SELECT value FROM meta WHERE key = 'display_name'")) is .Ok(mrs) {
+        if mrs.len() > 0 {
+            if (try cell_str(mrs, 0, 0)) is .Ok(dn) && !dn.is_empty() { author_name = dn }
+        }
+    }
+
+    let clauses = ["lower(text) LIKE ?" for _ in anchors]
+    let params = [val_text("%$term%") for term in anchors]
+    let rows = query_params(
+        mut db,
+        "SELECT work_title, section, para_idx, text FROM witnesses WHERE genre != 'fiction' AND (${std.text.join(clauses, " OR ")}) LIMIT 400",
+        params,
+    )?
+
+    let out: Vec<MindPassage> = []
+    for i in 0..rows.len() {
+        let work_title = cell_str(rows, i, 0)?
+        let section = cell_str(rows, i, 1)?
+        let para_idx = cell_i64(rows, i, 2)
+        let text = cell_str(rows, i, 3)?
+        let score = score_mind_passage(work_title, section, text, terms)
+        if score > 0 {
+            out.push(MindPassage { mind_id: mind_id.clone(), author: author_name.clone(), work_title, section, para_idx, snippet: make_snippet(text, 320), text, score })
+        }
+    }
+    out.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal } }
+    if out.len() > per_mind_cap { out.truncate(per_mind_cap) }
+    out
+}
+
+priv fn search_single_mind_db(db_path: str, mind_id: str, terms: [str], per_mind_cap: u64) -> Vec<MindPassage> needs { std.sys.Fs } fails { Error } {
+    let db = try { bsqlite.Database.open(db_path)? } catch { err => fail .Sql { message: "failed to open mind db '$db_path': ${bsqlite.error_text(err)}" } }
+    defer db.close()
+    let anchors = pick_distinctive_terms(terms, 4)
+    if anchors.is_empty() { return [] }
+
+    let clauses = ["lower(text) LIKE ?" for _ in anchors]
+    let params = [val_text("%$term%") for term in anchors]
+    let rows = query_params(mut db, "SELECT author, work_title, section, para_idx, text FROM passages WHERE ${std.text.join(clauses, " OR ")} LIMIT 400", params)?
+
+    let out: Vec<MindPassage> = []
+    for i in 0..rows.len() {
+        let author = cell_str(rows, i, 0)?
+        let work_title = cell_str(rows, i, 1)?
+        let section = cell_str(rows, i, 2)?
+        let para_idx = cell_i64(rows, i, 3)
+        let text = cell_str(rows, i, 4)?
+        let score = score_mind_passage(work_title, section, text, terms)
+        if score > 0 {
+            out.push(MindPassage { mind_id: mind_id.clone(), author, work_title, section, para_idx, snippet: make_snippet(text, 320), text, score })
+        }
+    }
+    out.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal } }
+    if out.len() > per_mind_cap { out.truncate(per_mind_cap) }
+    out
+}
+
+/// Extracts lowercase alphanumeric meaningful terms (len >= 3, `.rodata` stop-words filtered)
+/// without allocating for skipped short words, stop-words, or duplicates.
+pub fn meaningful_terms(text: str) -> Vec<str> {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < n {
+        while i < n && !is_ascii_alnum(bytes[i]) { i += 1 }
+        let start = i
+        while i < n && is_ascii_alnum(bytes[i]) { i += 1 }
+        if i - start < 3 || is_stop_word_ci(bytes, start, i) { continue }
+        if for existing in out { if eq_ascii_lower_span(existing, bytes, start, i) { break true } } else { false } { continue }
+        cur.clear()
+        for k in start..i { cur.push_byte(lower_ascii_byte(bytes[k])) }
+        if (try cur.to_str()) is .Ok(tok) { out.push(move tok) }
+    }
+    out
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') }
+
+priv fn eq_ascii_lower_span(lower_str: str, bytes: [u8], start: u64, end: u64) -> bool {
+    let s: [u8] = lower_str
+    if s.len() != end - start { return false }
+    for i in 0..s.len() { if s[i] != lower_ascii_byte(bytes[start + i]) { return false } }
+    true
+}
+
+/// Zero-allocation O(log N) binary search over `.rodata` `STOP_WORDS`.
+priv fn is_stop_word_ci(bytes: [u8], start: u64, end: u64) -> bool {
+    let span_len = end - start
+    let lo: u64 = 0
+    let hi: u64 = 54
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let t: [u8] = STOP_WORDS[mid]
+        let min_len = std.num.min(span_len, t.len())
+        let ord: Ordering = for i in 0..min_len {
+            let a = lower_ascii_byte(bytes[start + i])
+            if a < t[i] { break .Less }
+            if a > t[i] { break .Greater }
+        } else {
+            if span_len < t.len() { .Less } else if span_len > t.len() { .Greater } else { .Equal }
+        }
+        match ord { .Equal => return true, .Less => hi = mid, .Greater => lo = mid + 1 }
+    }
+    false
+}
+
+priv fn pick_distinctive_terms(terms: [str], cap: u64) -> Vec<str> {
+    let ranked = [t.clone() for t in terms]
+    ranked.sort_by { a, b => if a.len() > b.len() { .Less } else if a.len() < b.len() { .Greater } else { a.cmp(b) } }
+    if ranked.len() > cap { ranked.truncate(cap) }
+    ranked
+}
+
+priv fn score_mind_passage(work_title: str, section: str, text: str, terms: [str]) -> u64 {
+    let score: u64 = 0
+    let matched_distinct: u64 = 0
+    for term in terms {
+        let hit = false
+        if contains_ascii_ci(work_title, term) { score += 3; hit = true }
+        if contains_ascii_ci(section, term) { score += 2; hit = true }
+        if contains_ascii_ci(text, term) { score += 2; hit = true }
+        if hit { matched_distinct += 1 }
+    }
+    if matched_distinct >= 2 { score += matched_distinct * 3 }
+    score
+}

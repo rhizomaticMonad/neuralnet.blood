@@ -1,0 +1,83 @@
+/// Bounded ReAct (Reason + Act) tool-calling loop powered directly by `Tools.Guarded(policy)`.
+/// Uses `std.mem.take` to move `history` and `specs` into `ChatRequest` and back with zero clones.
+namespace harness
+
+/// Runs a ReAct turn starting from `system_prompt` and `user_prompt`.
+pub fn run_turn(
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    max_steps: u64,
+    policy: SafetyPolicy = SafetyPolicy {},
+) -> TurnOutcome needs { llm.Llm, Tools } fails { llm.Error } {
+    let messages: Vec<llm.Message> = [.System(system_prompt.clone()), .User(user_prompt.clone())]
+    run_messages(model, move messages, max_steps, policy)?
+}
+
+/// Runs a ReAct tool-calling loop over `messages`, wrapping `Tools` with `Tools.Guarded(policy)`.
+pub fn run_messages(
+    model: str,
+    move messages: Vec<llm.Message>,
+    max_steps: u64,
+    policy: SafetyPolicy = SafetyPolicy {},
+) -> TurnOutcome needs { llm.Llm, Tools } fails { llm.Error } {
+    provide { Tools.Guarded(policy) } {
+        let history = messages
+        let specs = Tools.specs()
+        let total_tokens: u64 = 0
+        let steps: u64 = 0
+
+        loop {
+            let allow_tools = steps < max_steps && !specs.is_empty() && !(SafetyCtrl.state() is .Tripped(_))
+            let req = llm.ChatRequest {
+                model: model.clone(),
+                messages: std.mem.take(mut history),
+                tools: if allow_tools { std.mem.take(mut specs) } else { [] },
+            }
+
+            let resp = llm.Llm.complete(req)?
+            let llm.ChatRequest { messages: back_msgs, tools: back_tools, .. } = move req
+            history = back_msgs
+            if allow_tools { specs = back_tools }
+
+            if resp.usage is .Some(u) { total_tokens += u.total_tokens }
+
+            if !resp.has_tool_calls() || !allow_tools {
+                let reply = resp.message.content().to_owned()
+                history.push(resp.message)
+                return TurnOutcome {
+                    reply,
+                    tool_steps: steps,
+                    tokens_used: total_tokens,
+                    messages: history,
+                    guard_state: SafetyCtrl.state(),
+                }
+            }
+
+            let tool_results: Vec<llm.Message> = []
+            if resp.message.tool_calls_view() is .Some(calls) {
+                for tc in calls {
+                    let content = match Tools.invoke(tc.name, tc.arguments_json) {
+                        .Ok(out) => out,
+                        .Err(msg) => if msg.starts_with("BLOCKED: ") || msg.starts_with("HALTED: ") { msg } else { "ERROR: $msg" },
+                    }
+                    tool_results.push(.Tool { call_id: tc.id.clone(), content })
+                    if SafetyCtrl.state() is .Tripped(_) { break }
+                }
+            }
+            history.push(resp.message)
+            history.append_move(move tool_results)
+
+            steps += 1
+            if SafetyCtrl.state() is .Tripped(reason) {
+                return TurnOutcome {
+                    reply: "Beat halted early: $reason",
+                    tool_steps: steps,
+                    tokens_used: total_tokens,
+                    messages: history,
+                    guard_state: .Tripped(reason),
+                }
+            }
+        }
+    }
+}

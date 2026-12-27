@@ -1,0 +1,406 @@
+/// Offline unit tests for `pkg/store` (service Store, multi-origin staleness, multi-hunk diff, replay).
+namespace store
+
+test "state persists and reloads across Store.Memory roundtrip" {
+    provide { std.sys.MemFs(), Store.Open(.Memory) } {
+        assert Store.load_state("alpha")?.is_none()
+
+        let st = PersistedState {
+            agent_name: "alpha",
+            cursor: "notes.md=12345",
+            window_start_ns: 100,
+            next_gather_ns: 200,
+            next_consolidate_ns: 500,
+            beat_number: 3,
+            window_beat_count: 2,
+            window_tokens_used: 420,
+            daily_tokens_used: 900,
+            daily_bucket_day: 20400,
+            total_tokens_used: 1500,
+        }
+        Store.save_state(st)?
+
+        let .Some(loaded) = Store.load_state("alpha")? else { assert false }
+        assert loaded == st
+    }
+}
+
+test "multi-origin findings track all sources and invalidate when any secondary source changes" {
+    provide { std.sys.MemFs(), Store.Open(.Memory) } {
+        let id1 = Store.insert_finding(
+            1,
+            1000,
+            [
+                ObservationProvenance { origin: "journal.md", content_hash: 111 },
+                ObservationProvenance { origin: "notes.md", content_hash: 222 },
+            ],
+            "Combined finding from journal + notes",
+            50,
+        )?
+        let id2 = Store.insert_finding(
+            2,
+            2000,
+            [ObservationProvenance { origin: "ideas.md", content_hash: 333 }],
+            "Heartbeat TUI countdown",
+            60,
+        )?
+        assert id1 > 0
+        assert id2 > id1
+
+        // Edit secondary origin `notes.md` -> must invalidate finding #1 while keeping #2 Fresh!
+        let staled = Store.mark_stale_for_origin("notes.md", 999)?
+        assert staled == 1
+
+        let pending = Store.list_pending_findings()?
+        assert pending.len() == 2
+        assert pending[0].status == .Stale
+        assert pending[0].origin_names().len() == 2
+        assert pending[1].status == .Fresh
+
+        let _ = Store.insert_brief(0, 3000, 2, 1, "TUI Architecture", "Live countdown for heartbeats", 90)?
+        assert Store.search_memory("combined journal", 5)?.is_empty()
+
+        let fresh_hits = Store.search_memory("heartbeat countdown", 5)?
+        assert fresh_hits.len() == 2
+        assert fresh_hits[0].source_kind == "brief"
+    }
+}
+
+test "unified_diff produces separate multi-hunk patches for distant edits" {
+    let before = "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n"
+    let after = "line1-edited\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10-edited\n"
+    let diff = unified_diff("doc.txt", before, after)
+    assert diff.contains("-line1")
+    assert diff.contains("+line1-edited")
+    assert diff.contains("-line10")
+    assert diff.contains("+line10-edited")
+    // Middle unchanged lines must NOT appear as deleted/inserted!
+    assert !diff.contains("-line5")
+    assert !diff.contains("+line5")
+}
+
+test "proposals compute unified diff and transition approval status" {
+    provide { std.sys.MemFs(), Store.Open(.Memory) } {
+        let before = "# keep comment\n[agent]\ninterval = 900\n"
+        let after = "# keep comment\n[agent]\ninterval = 1800\n"
+        let pid = Store.insert_proposal(NewProposal {
+            created_at_ns: 1000,
+            beat_number: 4,
+            kind: .EditToml,
+            target: "agent.toml",
+            rationale: "Slow down beats during quiet evenings",
+            before_text: before,
+            after_text: after,
+        })?
+
+        let pending = Store.list_proposals(true)?
+        assert pending.len() == 1
+        assert pending[0].id == pid
+        assert pending[0].diff_text.contains("-interval = 900")
+        assert pending[0].diff_text.contains("+interval = 1800")
+
+        Store.set_proposal_status(pid, .Approved)?
+        assert Store.list_proposals(true)?.is_empty()
+        assert Store.get_proposal(pid)?.status == .Approved
+    }
+}
+
+test "flight recorder saves traces via Store and replays offline via mock llm" {
+    provide { std.sys.MemFs(), Store.Open(.Memory) } {
+        let req = llm.ChatRequest { model: "glm-5.3-flash", messages: [.User("Summarize")] }
+        let resp = llm.ChatResponse {
+            id: "tr-1",
+            model: "glm-5.3-flash",
+            message: .Assistant { content: "Synthesized finding." },
+            finish_reason: .Some("stop"),
+            usage: .Some(llm.Usage { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }),
+        }
+        let tid = record_exchange(5000, 7, "gather", req, resp)?
+        assert tid > 0
+
+        let beat_traces = Store.list_traces_for_beat(7)?
+        assert beat_traces.len() == 1
+        let replayed = responses_from_traces(beat_traces)?
+        assert replayed.len() == 1
+
+        provide { llm.Llm.Mock(move replayed) } {
+            let resp = llm.ask_with_system("glm-5.3-flash", "sys", "Summarize")?
+            assert resp.message.content() == "Synthesized finding."
+        }
+    }
+}
+
+test "kernels extract bullets track evolution over time and find past-self resonance" {
+    provide { std.sys.MemFs(), Store.Open(.Memory) } {
+        let day1 = """
+meditative endgame
+- fighting against instincts that were not birthed of my own free will
+- compounding interest on cognitive investments, trust to fill in the gap
+
+raw transcript paragraph that is NOT a pruned bullet so it stays out of kernels.
+"""
+        let s1 = Store.sync_kernels("meditative-endgame.md", day1, 1000)?
+        assert s1.inserted == 2
+        assert s1.evolved == 0
+
+        // Day 2: user refines bullet #1 in Neovim -> automatically evolves v1 -> v2 with diff!
+        let day2 = """
+meditative endgame
+- undoing conditioning: fighting against instincts that were not birthed of my own free will and reclaiming agency
+- compounding interest on cognitive investments, trust to fill in the gap
+- bodies should be treated as spiritual instruments
+"""
+        let s2 = Store.sync_kernels("meditative-endgame.md", day2, 5000)?
+        assert s2.unchanged == 1
+        assert s2.evolved == 1
+        assert s2.inserted == 1
+
+        let revs = Store.list_kernel_revisions(1)?
+        assert revs.len() == 2
+        assert revs[0].rev_number == 1
+        assert revs[0].recorded_at_ns == 1000
+        assert revs[1].rev_number == 2
+        assert revs[1].recorded_at_ns == 5000
+        assert revs[1].diff_from_prev.contains("reclaiming agency")
+
+        let k1 = Store.get_kernel(1)?
+        assert k1.status == .Refined
+        assert k1.revision_count == 2
+
+        // Past-self resonance: "have I mentioned something like this before?"
+        let res = Store.find_resonant_kernels("instincts conditioning agency", .None, 5)?
+        assert !res.is_empty()
+        assert res[0].kernel_id == 1
+        assert res[0].shared_terms.contains("instincts")
+    }
+}
+
+test "search_mind_library reads neuralnet memory.sqlite schema read-only and ranks passages" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/minds/spinoza")?
+        {
+            let db = bsqlite.Database.open_rw("/minds/spinoza/memory.sqlite")?
+            defer db.close()
+            let _ = db.exec("""
+CREATE TABLE passages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mind_id TEXT NOT NULL,
+    author TEXT NOT NULL,
+    work_title TEXT NOT NULL,
+    section TEXT NOT NULL,
+    para_idx INTEGER NOT NULL,
+    word_count INTEGER NOT NULL,
+    sha256 TEXT NOT NULL UNIQUE,
+    source_url TEXT NOT NULL,
+    license TEXT NOT NULL,
+    text TEXT NOT NULL
+);
+INSERT INTO passages (mind_id, author, work_title, section, para_idx, word_count, sha256, source_url, license, text)
+VALUES ('spinoza', 'Baruch Spinoza', 'Ethics', 'Part IV', 12, 24, 'abc', 'https://example', 'PD',
+        'A free man thinks of freedom and natural agency, guided by reason rather than blind instinct or conditioning.');
+""")?
+        }
+
+        let minds = list_available_minds("/minds")?
+        assert minds == ["spinoza"]
+
+        let hits = search_mind_library("/minds", "natural agency instinct freedom", .Some("spinoza"), 3)?
+        assert hits.len() == 1
+        assert hits[0].author == "Baruch Spinoza"
+        assert hits[0].work_title == "Ethics"
+        assert hits[0].text.contains("natural agency")
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_kernel_match_probe(a: [str], b: [str], s1: str, s2: str) -> bool {
+    let b2: [u8] = s2
+    overlap_percent(a, b) == 50 && shares_prefix_span(s1, b2, 0, 5)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_ci_and_resonance_probe(hay: str, needle: str, ktext: str, q_terms: [str], mut flags: Vec<u8>) -> bool {
+    let sb: [u8] = "Should"
+    contains_ascii_ci(hay, needle)
+        && !contains_ascii_ci(hay, "zzz_absent")
+        && is_stop_word_ci(sb, 0, sb.len())
+        && score_kernel_resonance(ktext, q_terms, mut flags) > 0
+}
+
+priv fn ref_ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? text.clone()
+}
+
+priv fn ref_shares_prefix(a: str, b: str, min_len: u64) -> bool {
+    if a.len() < min_len || b.len() < min_len { return false }
+    for i in 0..min_len {
+        if a.byte(i) != b.byte(i) { return false }
+    }
+    true
+}
+
+priv fn ref_score_resonance(text: str, q_terms: [str]) -> (u64, Vec<str>) {
+    let k_terms = meaningful_terms(text)
+    let shared: Vec<str> = []
+    let score: u64 = 0
+    for qt in q_terms {
+        if k_terms.contains(qt) {
+            shared.push(qt.clone())
+            score += 4
+        } else {
+            let pref_hit = for kt in k_terms {
+                if qt.len() >= 4 && kt.len() >= 4 && ref_shares_prefix(qt, kt, 4) { break true }
+            } else {
+                false
+            }
+            if pref_hit {
+                shared.push(qt.clone())
+                score += 2
+            }
+        }
+    }
+    if shared.len() >= 2 { score += shared.len() * 2 }
+    (score, shared)
+}
+
+test "kernel overlap prefix ci-search and resonance scorer allocate zero heap memory" {
+    let a = ["agency", "freedom", "wisdom", "truth"]
+    let b = ["agency", "freedom", "sleep", "dream"]
+    assert zero_alloc_kernel_match_probe(a, b, "compounding interest on cognitive", "compounding interest builds")
+
+    let q_terms = ["compounding", "agency", "freedom"]
+    let flags: Vec<u8> = [0, 0, 0]
+    assert zero_alloc_ci_and_resonance_probe(
+        "Calm HEARTBEAT Cadence",
+        "heartbeat",
+        "Compounding Agency and Freedom",
+        q_terms,
+        mut flags,
+    )
+}
+
+test "differential fuzz proves contains_ascii_ci matches ascii_lower across 200 inputs" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let vocab: [str; 8] = ["Alpha", "beta", "GAMMA", "123", " ", "-", "Think", "THINKING"]
+    let n_parts = t.uint_span(0, 6)
+    let hay = std.bytes.Bytes.new()
+    for _ in 0..n_parts {
+        hay.push_str(vocab[t.pick(8)])
+    }
+    let hay_s = hay.to_str() ?? ""
+    let n_needle = t.uint_span(0, 3)
+    let ned = std.bytes.Bytes.new()
+    for _ in 0..n_needle {
+        ned.push_str(vocab[t.pick(8)])
+    }
+    let ned_lower = ref_ascii_lower(ned.to_str() ?? "")
+    assert contains_ascii_ci(hay_s, ned_lower) == ref_ascii_lower(hay_s).contains(ned_lower)
+}
+
+test "differential fuzz proves zero-alloc score_kernel_resonance matches reference" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let words: [str; 12] = [
+        "Think", "thinking", "thought", "Agency", "agent", "Freedom",
+        "free", "the", "with", "Should", "shoulder", "compounding",
+    ]
+    let k_buf = std.bytes.Bytes.new()
+    let k_n = t.uint_span(1, 8)
+    for i in 0..k_n {
+        if i > 0 { k_buf.push_byte(if t.bool() { ' ' } else { '-' }) }
+        k_buf.push_str(words[t.pick(12)])
+    }
+    let q_buf = std.bytes.Bytes.new()
+    let q_n = t.uint_span(1, 5)
+    for i in 0..q_n {
+        if i > 0 { q_buf.push_byte(' ') }
+        q_buf.push_str(words[t.pick(12)])
+    }
+    let k_text = k_buf.to_str() ?? ""
+    let q_terms = meaningful_terms(q_buf.to_str() ?? "")
+    let flags: Vec<u8> = Vec.with_capacity(q_terms.len())
+    for _ in 0..q_terms.len() { flags.push(0) }
+
+    let got_score = score_kernel_resonance(k_text, q_terms, mut flags)
+    let got_shared: Vec<str> = []
+    for i in 0..q_terms.len() {
+        if flags[i] > 0 { got_shared.push(q_terms[i].clone()) }
+    }
+    let (exp_score, exp_shared) = ref_score_resonance(k_text, q_terms)
+    assert got_score == exp_score
+    assert got_shared == exp_shared
+}
+
+test "authoritative SQL status transitions count_fresh_findings and atomic save_state" {
+    provide { std.sys.MemFs(), Store.Open(.Memory) } {
+        let s1 = PersistedState {
+            agent_name: "a",
+            cursor: "c1",
+            window_start_ns: 1,
+            next_gather_ns: 2,
+            next_consolidate_ns: 3,
+            beat_number: 1,
+            window_beat_count: 1,
+            window_tokens_used: 10,
+            daily_tokens_used: 10,
+            daily_bucket_day: 1,
+            total_tokens_used: 10,
+        }
+        Store.save_state(s1)?
+        s1.beat_number = 2
+        s1.cursor = "c2"
+        Store.save_state(s1)?
+        assert Store.load_state("a")? == .Some(s1)
+
+        let _ = Store.insert_finding(1, 100, [ObservationProvenance { origin: "a.md", content_hash: 1 }], "one", 5)?
+        let _ = Store.insert_finding(2, 200, [ObservationProvenance { origin: "b.md", content_hash: 2 }], "two", 5)?
+        assert Store.count_fresh_findings()? == 2
+        assert Store.mark_stale_for_origin("a.md", 99)? == 1
+        assert Store.count_fresh_findings()? == 1
+        Store.mark_findings_consolidated()?
+        assert Store.count_fresh_findings()? == 0
+        assert Store.list_pending_findings()?.is_empty()
+
+        let _ = Store.sync_kernels("k.md", "- durable agency thought\n", 500)?
+        Store.set_kernel_status(1, .Pivoted)?
+        assert Store.get_kernel(1)?.status == .Pivoted
+        assert (try Store.set_kernel_status(999, .Archived)).is_err()
+        assert (try Store.set_proposal_status(999, .Rejected)).is_err()
+    }
+}
+
+test "cross-file kernel evolution links thoughts across dated voice memos and store reads .mind cartridges directly" {
+    provide { std.sys.MemFs() } {
+        // 1. Cross-file kernel evolution across two dated voice memos
+        provide { Store.Open(.Memory) } {
+            let s1 = Store.sync_kernels("2026-12-01_walk.md", "- sovereign offline minds mirror genuine human thought\n", 1000)?
+            assert s1.inserted == 1 && s1.evolved == 0
+            let s2 = Store.sync_kernels("2026-12-26_walk.md", "- sovereign offline minds mirror genuine human thought with verified citations\n", 2000)?
+            assert s2.inserted == 0 && s2.evolved == 1
+            let revs = Store.list_kernel_revisions(1)?
+            assert revs.len() == 2
+        }
+
+        // 2. Direct `.mind` cartridge discovery & non-fiction witness filtering (excludes fiction!)
+        let mdir = "/minds_test"
+        let ldir = std.path.join(mdir, "leibniz")
+        std.sys.Fs.make_dir_all(ldir)?
+        let cart = std.path.join(ldir, "leibniz.mind")
+        let db = bsqlite.Database.open_rw(cart) catch { err => fail Error.Sql { message: bsqlite.error_text(err) } }
+        let _ = db.exec(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE witnesses (id INTEGER PRIMARY KEY, urn TEXT, work_title TEXT, section TEXT, para_idx INTEGER, genre TEXT, created_at TEXT, word_count INTEGER, sha256 TEXT, source_url TEXT, license TEXT, text TEXT); INSERT INTO meta VALUES ('display_name', 'Gottfried Wilhelm Leibniz'); INSERT INTO witnesses VALUES (1, 'urn:mind:leibniz:monad:1', 'The Monadology', 'Section 1', 1, 'essay', '', 8, 'h1', '', 'PD', 'The Monad is a simple substance mirroring perspective.'); INSERT INTO witnesses VALUES (2, 'urn:mind:leibniz:novel:1', 'Fictional Tale', 'Ch 1', 1, 'fiction', '', 8, 'h2', '', 'PD', 'Dr Gresham spoke about simple substance mirroring perspective.');"
+        ) catch { err => { db.close(); fail Error.Sql { message: bsqlite.error_text(err) } } }
+        db.close()
+
+        let avail = list_available_minds(mdir)?
+        assert avail.len() == 1 && avail[0] == "leibniz"
+        let hits = search_mind_library(mdir, "monad simple substance perspective", .Some("leibniz"), 5)?
+        assert hits.len() == 1
+        assert hits[0].author == "Gottfried Wilhelm Leibniz"
+        assert hits[0].work_title == "The Monadology"
+    }
+}

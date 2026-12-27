@@ -1,0 +1,144 @@
+/// Pure unit tests for `pkg/llm` wire encoding/decoding, algebraic `Message`, `@budget` ratchet, and `Llm.Mock`.
+namespace llm
+
+@budget(max_heap_allocs: 0)
+priv fn check_role_parse_zero_alloc() -> bool {
+    Role.from_str("system") == .Some(.System)
+        && Role.from_str("user") == .Some(.User)
+        && Role.from_str("assistant") == .Some(.Assistant)
+        && Role.from_str("tool") == .Some(.Tool)
+        && Role.from_str("unknown").is_none()
+}
+
+test "Role.from_str allocates zero heap memory" {
+    assert check_role_parse_zero_alloc()
+}
+
+test "encode_chat_request serializes messages tools and options" {
+    let req = ChatRequest {
+        model: "kimi-k3",
+        messages: [.System("You are a researcher."), .User("Summarize Blood effects.")],
+        tools: [
+            ToolSpec {
+                name: "fetch_url",
+                description: "Fetch a web page",
+                parameters_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}}}",
+            },
+        ],
+        temperature: .Some(0.2),
+        max_tokens: .Some(512),
+    }
+
+    let encoded = encode_chat_request(req)?
+    let cur = std.json.Cursor.new(encoded)
+    assert cur.field("model")?.as_str()? == "kimi-k3"
+    assert cur.field("max_tokens")?.as_u64()? == 512
+    assert cur.field("messages")?.index(0)?.field("role")?.as_str()? == "system"
+    assert cur.field("messages")?.index(1)?.field("role")?.as_str()? == "user"
+    assert cur.field("tools")?.index(0)?.field("function")?.field("name")?.as_str()? == "fetch_url"
+}
+
+test "encode_chat_request handles assistant tool calls and tool results" {
+    let req = ChatRequest {
+        model: "kimi-k3",
+        messages: [
+            .User("Read config.toml"),
+            .Assistant {
+                content: "",
+                tool_calls: [ToolCall { id: "call_1", name: "read_file", arguments_json: "{\"path\":\"config.toml\"}" }],
+            },
+            .Tool { call_id: "call_1", content: "mode = 'fast'" },
+        ],
+    }
+
+    let encoded = encode_chat_request(req)?
+    let msgs = std.json.Cursor.new(encoded).field("messages")?
+    assert msgs.index(1)?.field("content")?.kind()? is .Null
+    assert msgs.index(1)?.field("tool_calls")?.index(0)?.field("id")?.as_str()? == "call_1"
+    assert msgs.index(2)?.field("tool_call_id")?.as_str()? == "call_1"
+}
+
+test "decode_chat_response and encode_chat_response roundtrip text reply and usage" {
+    let raw = """
+{
+  "id": "chatcmpl-123",
+  "model": "kimi-k3",
+  "choices": [
+    {
+      "index": 0,
+      "message": { "role": "assistant", "content": "Blood effects are composable." },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 14,
+    "completion_tokens": 6,
+    "total_tokens": 20
+  }
+}
+"""
+    let resp = decode_chat_response(raw)?
+    assert resp.id == "chatcmpl-123"
+    assert resp.model == "kimi-k3"
+    assert resp.message is .Assistant { .. }
+    assert resp.message.content() == "Blood effects are composable."
+    assert !resp.has_tool_calls()
+    assert resp.finish_reason == .Some("stop")
+    assert resp.usage == .Some(Usage { prompt_tokens: 14, completion_tokens: 6, total_tokens: 20 })
+    assert decode_chat_response(encode_chat_response(resp))? == resp
+}
+
+test "decode_chat_response parses tool calls with null content" {
+    let raw = """
+{
+  "id": "chatcmpl-tools",
+  "model": "kimi-k3",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "call_abc",
+            "type": "function",
+            "function": {
+              "name": "web_fetch",
+              "arguments": "{\\\"url\\\":\\\"https://example.com\\\"}"
+            }
+          }
+        ]
+      },
+      "finish_reason": "tool_calls"
+    }
+  ]
+}
+"""
+    let resp = decode_chat_response(raw)?
+    assert resp.has_tool_calls()
+    assert resp.message.content() == ""
+    let .Some(tcs) = resp.message.tool_calls_view() else { assert false }
+    assert tcs.len() == 1
+    assert tcs[0].id == "call_abc"
+    assert tcs[0].name == "web_fetch"
+    assert tcs[0].arguments_json == "{\"url\":\"https://example.com\"}"
+}
+
+test "mock layer records requests and surfaces exhaustion" {
+    let r1 = ChatResponse {
+        id: "m1",
+        model: "kimi-k3",
+        message: .Assistant { content: "hello back" },
+        finish_reason: .Some("stop"),
+    }
+    provide { Llm.Mock([move r1]) } {
+        let resp = ask_with_system("kimi-k3", "sys", "hello")?
+        assert resp.message.content() == "hello back"
+        assert MockCtrl.remaining_replies() == 0
+        assert MockCtrl.recorded_requests().len() == 1
+
+        let exhausted = try ask_with_system("kimi-k3", "sys", "again")
+        assert exhausted == .Err(.MockExhausted)
+    }
+}

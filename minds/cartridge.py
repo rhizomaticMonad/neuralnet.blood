@@ -208,7 +208,9 @@ def assert_public_export_allowed(source: Path | Dict[str, Any], context: str = "
 def init_mind_schema(conn: sqlite3.Connection) -> None:
     conn.execute(f"PRAGMA application_id = {MIND_APP_ID}")
     conn.execute(f"PRAGMA user_version = {MIND_SCHEMA_VERSION}")
-    conn.execute("PRAGMA journal_mode = WAL")
+    # Use DELETE journal mode so every `.mind` file is a true self-contained single file
+    # with zero `-wal`/`-shm` sidecars left on disk (safe for USB delivery & SHA-256 BagIt!).
+    conn.execute("PRAGMA journal_mode = DELETE")
     conn.execute("PRAGMA synchronous = NORMAL")
     conn.executescript(
         """
@@ -852,6 +854,21 @@ def retrieve_witnesses(
                 """,
                 (fts_expr, fetch_k),
             ).fetchall()
+        elif "witnesses" in tables:
+            # Blood-packed `.mind` cartridge (no FTS5 virtual table): prefilter cleanly via LIKE
+            clauses = " OR ".join("lower(text) LIKE ?" for _ in uniq[:6])
+            params = [f"%{t}%" for t in uniq[:6]]
+            g_clause = "" if allow_fiction else "genre != 'fiction' AND "
+            raw_rows = conn.execute(
+                f"""
+                SELECT urn, work_title, section, para_idx, genre, created_at, text
+                FROM witnesses
+                WHERE {g_clause}({clauses})
+                LIMIT ?
+                """,
+                (*params, fetch_k * 2),
+            ).fetchall()
+            rows = [(u, w, s, pi, g, ca, txt, -1.5) for (u, w, s, pi, g, ca, txt) in raw_rows]
         elif "passages" in tables and "passages_fts" in tables:
             raw_rows = conn.execute(
                 """

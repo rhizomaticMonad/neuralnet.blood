@@ -1,0 +1,456 @@
+/// Composable wrapping `harness.Tools` layers + `.rodata const` specs + `@derive(std.Json)` args.
+/// Internal tool helpers propagate open `fails` rows via `?` to one compact catch boundary per layer.
+namespace harness.adapters
+
+priv const MAX_READ_BYTES: u64 = 65_536
+priv const MAX_WEB_BYTES: u64 = 32_768
+
+priv const FILE_BASE_SPECS: [llm.ToolSpec; 2] = [
+    llm.ToolSpec {
+        name: "read_file",
+        description: "Read a UTF-8 text file relative to the workspace root.",
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}",
+    },
+    llm.ToolSpec {
+        name: "list_files",
+        description: "List non-hidden files and directories inside a relative directory.",
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}",
+    },
+]
+
+priv const EDIT_TOML_SPECS: [llm.ToolSpec; 1] = [
+    llm.ToolSpec {
+        name: "edit_toml",
+        description: "Set or delete a key path in a TOML config file preserving comments (requires live mutations enabled and untainted beat).",
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"raw_value\":{\"type\":\"string\"},\"delete\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"key\"]}",
+    },
+]
+
+priv const WEB_SPECS: [llm.ToolSpec; 1] = [
+    llm.ToolSpec {
+        name: "web_fetch",
+        description: "Fetch an HTTPS URL (up to 32 KiB). Marks this beat tainted against live mutations.",
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}},\"required\":[\"url\"]}",
+    },
+]
+
+priv const STORE_SPECS: [llm.ToolSpec; 4] = [
+    llm.ToolSpec {
+        name: "search_memory",
+        description: "Search past consolidated briefs and fresh findings in durable SQLite memory.",
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
+    },
+    llm.ToolSpec {
+        name: "search_kernels",
+        description: "Search your own past timestamped Kernels to answer 'have I mentioned something like this before?'.",
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
+    },
+    llm.ToolSpec {
+        name: "propose_toml_edit",
+        description: "Propose a comment-preserving TOML edit as a diff in the human review inbox.",
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"raw_value\":{\"type\":\"string\"},\"delete\":{\"type\":\"boolean\"},\"rationale\":{\"type\":\"string\"}},\"required\":[\"path\",\"key\",\"rationale\"]}",
+    },
+    llm.ToolSpec {
+        name: "propose_skill",
+        description: "Propose creating or updating a reusable procedural skill in skills/ for human approval.",
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"rationale\":{\"type\":\"string\"}},\"required\":[\"name\",\"content\",\"rationale\"]}",
+    },
+]
+
+priv const MIND_SPECS: [llm.ToolSpec; 1] = [
+    llm.ToolSpec {
+        name: "search_minds",
+        description: "Search real verbatim passages in the local 35-mind Founding Library for grounded citations.",
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"mind\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
+    },
+]
+
+priv struct ToolFail { message: str }
+
+priv struct TomlEditPlan {
+    rel_path: str
+    full_path: str
+    before_text: str
+    after_text: str
+}
+
+// --- Declarative `@derive(std.Json)` tool argument schemas ---
+
+@derive(std.Json)
+priv struct PathArgs { path: str }
+
+@derive(std.Json)
+priv struct OptPathArgs { path: str = "" }
+
+@derive(std.Json)
+priv struct TomlEditArgs {
+    path: str
+    key: str
+    raw_value: Option<str> = .None
+    delete: bool = false
+    rationale: str = "Config refinement"
+}
+
+@derive(std.Json)
+priv struct ProposeSkillArgs {
+    name: str
+    content: str
+    rationale: str = "Procedural skill update"
+}
+
+@derive(std.Json)
+priv struct SearchArgs { query: str, limit: u64 = 5 }
+
+@derive(std.Json)
+priv struct SearchMindsArgs { query: str, mind: str = "", limit: u64 = 4 }
+
+@derive(std.Json)
+priv struct WebFetchArgs { url: str }
+
+/// Configuration for `StoreTools`.
+@derive(Eq, Show)
+pub struct StoreToolsConfig {
+    pub root_dir: str
+    pub agent_name: str = "research-agent"
+    pub skills_rel_dir: str = "skills"
+}
+
+// --- 4 Composable Wrapping Tool Layers (1 catch boundary each) ---
+
+/// Wrapping `Tools` layer adding sandboxed local file tools (`read_file`, `list_files`, optional `edit_toml`).
+pub layer FileTools(move root_dir: str, include_live_toml_edit: bool): harness.Tools needs {
+    harness.Tools,
+    std.sys.Fs,
+} {
+    fn specs() -> Vec<llm.ToolSpec> {
+        let merged = merge_specs(harness.Tools.specs(), FILE_BASE_SPECS)
+        if include_live_toml_edit { merge_specs(move merged, EDIT_TOML_SPECS) } else { merged }
+    }
+
+    fn tier(name: str) -> harness.ToolTier {
+        match name {
+            "read_file" | "list_files" => .ReadOnly,
+            "edit_toml" => .Mutation,
+            _ => harness.Tools.tier(name),
+        }
+    }
+
+    fn invoke(name: str, arguments_json: str) -> harness.ToolResult {
+        try {
+            match name {
+                "read_file" => .Ok(tool_read_file(root_dir, arguments_json)?),
+                "list_files" => .Ok(tool_list_files(root_dir, arguments_json)?),
+                "edit_toml" if include_live_toml_edit => .Ok(tool_edit_toml(root_dir, arguments_json)?),
+                _ => harness.Tools.invoke(name, arguments_json),
+            }
+        } catch {
+            ToolFail { message } => .Err(message),
+            harness.Error.InvalidConfig { message }
+            | harness.Error.Source { message }
+            | harness.Error.Sink { message }
+            | harness.Error.Io { message } => .Err(message),
+            std.json.Bad { .. } => .Err("invalid tool arguments"),
+            std.sys.IoError { path, kind } => .Err("io error ($path): $kind"),
+            std.Malformed { .. } => .Err("file is not valid UTF-8"),
+            err => .Err("toml error: $err"),
+        }
+    }
+}
+
+/// Wrapping `Tools` layer adding untrusted HTTPS fetch (`web_fetch`, explicitly `.UntrustedRead`).
+pub layer WebTools: harness.Tools needs { harness.Tools, http.Client } {
+    fn specs() -> Vec<llm.ToolSpec> { merge_specs(harness.Tools.specs(), WEB_SPECS) }
+
+    fn tier(name: str) -> harness.ToolTier {
+        if name == "web_fetch" { .UntrustedRead } else { harness.Tools.tier(name) }
+    }
+
+    fn invoke(name: str, arguments_json: str) -> harness.ToolResult {
+        if name != "web_fetch" { return harness.Tools.invoke(name, arguments_json) }
+        try {
+            .Ok(tool_web_fetch(arguments_json)?)
+        } catch {
+            ToolFail { message } => .Err(message),
+            std.json.Bad { .. } => .Err("invalid web_fetch arguments"),
+            err => .Err("web_fetch failed: ${err.describe()}"),
+        }
+    }
+}
+
+/// Wrapping `Tools` layer adding SQLite memory, Kernel resonance, and Proposal Inbox tools (`store.Store`).
+pub layer StoreTools(move config: StoreToolsConfig): harness.Tools needs {
+    harness.Tools,
+    store.Store,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    fn specs() -> Vec<llm.ToolSpec> { merge_specs(harness.Tools.specs(), STORE_SPECS) }
+
+    fn tier(name: str) -> harness.ToolTier {
+        match name {
+            "search_memory" | "search_kernels" => .ReadOnly,
+            "propose_toml_edit" | "propose_skill" => .ProposalOnly,
+            _ => harness.Tools.tier(name),
+        }
+    }
+
+    fn invoke(name: str, arguments_json: str) -> harness.ToolResult {
+        try {
+            match name {
+                "search_memory" => .Ok(tool_search_memory(arguments_json)?),
+                "search_kernels" => .Ok(tool_search_kernels(arguments_json)?),
+                "propose_toml_edit" => .Ok(tool_propose_toml_edit(config, arguments_json)?),
+                "propose_skill" => .Ok(tool_propose_skill(config, arguments_json)?),
+                _ => harness.Tools.invoke(name, arguments_json),
+            }
+        } catch {
+            ToolFail { message } => .Err(message),
+            harness.Error.InvalidConfig { message }
+            | harness.Error.Source { message }
+            | harness.Error.Sink { message }
+            | harness.Error.Io { message } => .Err(message),
+            store.Error.Sql { message } | store.Error.Codec { message } => .Err("store error: $message"),
+            store.Error.NotFound { entity, id } => .Err("$entity #$id not found"),
+            std.json.Bad { .. } => .Err("invalid tool arguments"),
+            std.sys.IoError { path, kind } => .Err("io error ($path): $kind"),
+            std.Malformed { .. } => .Err("file is not valid UTF-8"),
+            err => .Err("toml error: $err"),
+        }
+    }
+}
+
+/// Wrapping `ReadOnly` `Tools` layer adding the 35-mind Founding Library (`search_minds`).
+pub layer MindMemoryTools(move minds_dir: str): harness.Tools needs { harness.Tools, std.sys.Fs } {
+    fn specs() -> Vec<llm.ToolSpec> { merge_specs(harness.Tools.specs(), MIND_SPECS) }
+
+    fn tier(name: str) -> harness.ToolTier {
+        if name == "search_minds" { .ReadOnly } else { harness.Tools.tier(name) }
+    }
+
+    fn invoke(name: str, arguments_json: str) -> harness.ToolResult {
+        if name != "search_minds" { return harness.Tools.invoke(name, arguments_json) }
+        try {
+            .Ok(tool_search_minds(minds_dir, arguments_json)?)
+        } catch {
+            std.json.Bad { .. } => .Err("invalid search_minds arguments"),
+            err => .Err("mind library error: $err"),
+        }
+    }
+}
+
+// --- Shared Helpers & Straight-Line `?` Tool Implementations ---
+
+priv fn merge_specs(move base: Vec<llm.ToolSpec>, extras: [llm.ToolSpec]) -> Vec<llm.ToolSpec> {
+    let out = base
+    for candidate in extras {
+        let exists = for existing in out {
+            if existing.name == candidate.name { break true }
+        } else {
+            false
+        }
+        if !exists { out.push(candidate.clone()) }
+    }
+    out
+}
+
+/// Resolves a relative path safely inside `root`, rejecting absolute paths, null bytes, and `..` traversal.
+pub fn resolve_sandboxed_path(root: str, rel: str) -> str fails { harness.Error } {
+    let trimmed = rel.trim()
+    if trimmed.is_empty() || trimmed == "." { return root.clone() }
+    if trimmed.contains("\0") {
+        fail .InvalidConfig { message: "null byte is not allowed in path" }
+    }
+    if trimmed.starts_with("/") || trimmed.starts_with("\\") {
+        fail .InvalidConfig { message: "absolute paths are not allowed: '$rel'" }
+    }
+    for seg in trimmed.split("/") {
+        if seg == ".." { fail .InvalidConfig { message: "path traversal ('..') is not allowed: '$rel'" } }
+        if seg.contains("\\") { fail .InvalidConfig { message: "backslash is not allowed in path: '$rel'" } }
+    }
+    std.path.join(root, trimmed)
+}
+
+priv fn current_beat_number(agent_name: str) -> u64 needs { store.Store } {
+    match store.Store.load_state(agent_name) ?? .None {
+        .Some(st) => st.beat_number + 1,
+        .None => 1,
+    }
+}
+
+priv fn tool_read_file(root: str, raw: str) -> str needs { std.sys.Fs } fails {
+    std.json.Bad,
+    harness.Error,
+    std.sys.IoError,
+    std.Malformed,
+} {
+    let args = std.json.decode<PathArgs>(raw)?
+    let full = resolve_sandboxed_path(root, args.path)?
+    std.sys.Fs.read_regular_bounded(full, MAX_READ_BYTES)?.to_str()?
+}
+
+priv fn tool_list_files(root: str, raw: str) -> str needs { std.sys.Fs } fails {
+    std.json.Bad,
+    harness.Error,
+    std.sys.IoError,
+} {
+    let args = std.json.decode<OptPathArgs>(raw)?
+    let entries = std.sys.Fs.list(resolve_sandboxed_path(root, args.path)?)?
+    let names = [
+        if e.kind == .Dir { "${e.name}/" } else { e.name.clone() }
+        for e in entries if !e.name.starts_with(".")
+    ]
+    names.sort()
+    std.text.join(names, "\n")
+}
+
+priv fn plan_toml_edit(root: str, args: TomlEditArgs) -> TomlEditPlan needs { std.sys.Fs } fails {
+    ToolFail,
+    harness.Error,
+    std.sys.IoError,
+    std.Malformed,
+    toml.EditError,
+} {
+    if !args.path.ends_with(".toml") {
+        fail ToolFail { message: "TOML tool only edits .toml files (got '${args.path}')" }
+    }
+    let full_path = resolve_sandboxed_path(root, args.path)?
+    let before_text = std.sys.Fs.read_text(full_path)?
+    let after_text = if args.delete {
+        toml.delete_path(before_text, args.key)?
+    } else {
+        let .Some(val) = args.raw_value else {
+            fail ToolFail { message: "missing 'raw_value' (or set delete=true)" }
+        }
+        toml.set_value(before_text, args.key, val)?
+    }
+    TomlEditPlan { rel_path: args.path.clone(), full_path, before_text, after_text }
+}
+
+priv fn tool_edit_toml(root: str, raw: str) -> str needs { std.sys.Fs } fails {
+    ToolFail,
+    std.json.Bad,
+    harness.Error,
+    std.sys.IoError,
+    std.Malformed,
+    toml.EditError,
+} {
+    let plan = plan_toml_edit(root, std.json.decode<TomlEditArgs>(raw)?)?
+    std.sys.Fs.write_atomic(plan.full_path, plan.after_text)?
+    "updated '${plan.rel_path}'"
+}
+
+priv fn tool_propose_toml_edit(
+    config: StoreToolsConfig,
+    raw: str,
+) -> str needs { store.Store, std.sys.Fs, std.sys.Clock } fails {
+    ToolFail,
+    std.json.Bad,
+    harness.Error,
+    store.Error,
+    std.sys.IoError,
+    std.Malformed,
+    toml.EditError,
+} {
+    let args = std.json.decode<TomlEditArgs>(raw)?
+    let plan = plan_toml_edit(config.root_dir, args)?
+    let msg_path = plan.rel_path.clone()
+    let pid = store.Store.insert_proposal(store.NewProposal {
+        created_at_ns: std.sys.Clock.now(),
+        beat_number: current_beat_number(config.agent_name),
+        kind: .EditToml,
+        target: plan.rel_path,
+        rationale: args.rationale,
+        before_text: plan.before_text,
+        after_text: plan.after_text,
+    })?
+    "queued proposal #$pid for '$msg_path' (awaiting human approval)"
+}
+
+priv fn tool_propose_skill(
+    config: StoreToolsConfig,
+    raw: str,
+) -> str needs { store.Store, std.sys.Fs, std.sys.Clock } fails {
+    ToolFail,
+    std.json.Bad,
+    harness.Error,
+    store.Error,
+    std.sys.IoError,
+    std.Malformed,
+} {
+    let args = std.json.decode<ProposeSkillArgs>(raw)?
+    let name = args.name.trim()
+    if name.is_empty() || name.contains("/") || name.contains("..") || name.contains("\\") || name.contains("\0") {
+        fail ToolFail { message: "invalid skill name '$name'" }
+    }
+    let file_name = if name.ends_with(".md") { name } else { "$name.md" }
+    let rel_target = std.path.join(config.skills_rel_dir, file_name)
+    let full_path = resolve_sandboxed_path(config.root_dir, rel_target)?
+    let before_text = if std.sys.Fs.exists(full_path)? { std.sys.Fs.read_text(full_path)? } else { "" }
+    let msg_target = rel_target.clone()
+    let pid = store.Store.insert_proposal(store.NewProposal {
+        created_at_ns: std.sys.Clock.now(),
+        beat_number: current_beat_number(config.agent_name),
+        kind: .WriteSkill,
+        target: rel_target,
+        rationale: args.rationale,
+        before_text,
+        after_text: args.content,
+    })?
+    "queued skill proposal #$pid for '$msg_target' (awaiting human approval)"
+}
+
+priv fn tool_search_memory(raw: str) -> str needs { store.Store } fails { std.json.Bad, store.Error } {
+    let args = std.json.decode<SearchArgs>(raw)?
+    let hits = store.Store.search_memory(args.query, args.limit)?
+    if hits.is_empty() { return "no matching memory entries found" }
+    std.text.join(
+        ["[${h.source_kind} #${h.id}] (${h.title_or_origin}, score=${h.score})\n${h.snippet}" for h in hits],
+        "\n\n",
+    )
+}
+
+priv fn tool_search_kernels(raw: str) -> str needs { store.Store } fails { std.json.Bad, store.Error } {
+    let args = std.json.decode<SearchArgs>(raw)?
+    let hits = store.Store.find_resonant_kernels(args.query, .None, args.limit)?
+    if hits.is_empty() { return "no resonant past kernels found" }
+    std.text.join(
+        [
+            "[kernel #${h.kernel_id} v${h.revision_count} | ${h.origin} | lived=${h.lived_at_ns / harness.NS_PER_SEC}s | terms=${std.text.join(h.shared_terms, ", ")}]\n${h.text}"
+            for h in hits
+        ],
+        "\n\n",
+    )
+}
+
+priv fn tool_search_minds(minds_dir: str, raw: str) -> str needs { std.sys.Fs } fails {
+    std.json.Bad,
+    store.Error,
+} {
+    let args = std.json.decode<SearchMindsArgs>(raw)?
+    let filter: Option<str> = if args.mind.trim().is_empty() { .None } else { .Some(args.mind.trim()) }
+    let passages = store.search_mind_library(minds_dir, args.query, filter, args.limit)?
+    if passages.is_empty() { return "no matching verbatim passages found in '$minds_dir'" }
+    std.text.join(
+        [
+            "[${p.mind_id} — ${p.author} | ${p.work_title}, ${p.section} (para #${p.para_idx})]\n\"${p.snippet}\""
+            for p in passages
+        ],
+        "\n\n",
+    )
+}
+
+priv fn tool_web_fetch(raw: str) -> str needs { http.Client } fails {
+    ToolFail,
+    std.json.Bad,
+    http.ClientError,
+} {
+    let args = std.json.decode<WebFetchArgs>(raw)?
+    let url = args.url.trim()
+    if !url.starts_with("https://") { fail ToolFail { message: "web_fetch only allows https:// URLs" } }
+    let req = http.ClientRequest.get(url)
+        .with_max_response_bytes(MAX_WEB_BYTES)
+        .with_timeout(http.ClientTimeout.default())
+    let resp = http.Client.execute(req)?
+    if !resp.is_ok() { fail ToolFail { message: "web_fetch HTTP ${resp.status} for '$url'" } }
+    resp.text()?
+}

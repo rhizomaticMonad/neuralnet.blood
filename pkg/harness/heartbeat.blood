@@ -1,0 +1,374 @@
+/// Unified Heartbeat (Gather) + Hybrid Consolidation Alarm state machine.
+/// Uses O(1) SQL `count_fresh_findings()` on idle ticks and zero-clone finding moves on consolidation.
+namespace harness
+
+/// Runtime state of an embedded persistent agent across ticks.
+@derive(Eq, Show)
+pub struct AgentState {
+    pub config: AgentConfig
+    pub persisted: store.PersistedState
+}
+
+/// Creates a fresh `AgentState` anchored at `now_ns`.
+pub fn AgentState.new(move config: AgentConfig, now_ns: u64) -> AgentState {
+    let gather_ns = config.schedule.gather_interval_secs * NS_PER_SEC
+    let consolidate_ns = config.schedule.consolidate_interval_secs * NS_PER_SEC
+    let day_bucket = (now_ns / NS_PER_SEC) / SECS_PER_DAY
+    let agent_name = config.name.clone()
+    AgentState {
+        config,
+        persisted: store.PersistedState {
+            agent_name,
+            cursor: "",
+            window_start_ns: now_ns,
+            next_gather_ns: now_ns + gather_ns,
+            next_consolidate_ns: now_ns + consolidate_ns,
+            beat_number: 0,
+            window_beat_count: 0,
+            window_tokens_used: 0,
+            daily_tokens_used: 0,
+            daily_bucket_day: day_bucket,
+            total_tokens_used: 0,
+        },
+    }
+}
+
+/// Loads persisted `AgentState` from `store.Store`, or initializes fresh at `now_ns`.
+pub fn load_or_init_state(
+    move config: AgentConfig,
+    now_ns: u64,
+) -> AgentState needs { store.Store } fails { store.Error } {
+    match store.Store.load_state(config.name)? {
+        .Some(persisted) => AgentState { config, persisted },
+        .None => AgentState.new(move config, now_ns),
+    }
+}
+
+/// Builds a live `PulseStatus` snapshot from `state` at `now_ns`.
+pub fn AgentState.status(
+    state: AgentState,
+    now_ns: u64,
+    pending_findings: u64,
+    kind: PulseKind,
+    move note: str,
+) -> PulseStatus {
+    let p = state.persisted
+    let rem_budget: Option<u64> = match state.config.budget.max_tokens_per_window {
+        .None => .None,
+        .Some(lim) => if p.window_tokens_used >= lim { .Some(0) } else { .Some(lim - p.window_tokens_used) },
+    }
+    PulseStatus {
+        agent_name: state.config.name.clone(),
+        last_beat_kind: kind,
+        beat_number: p.beat_number,
+        now_ns,
+        next_gather_ns: p.next_gather_ns,
+        next_consolidate_ns: p.next_consolidate_ns,
+        pending_findings,
+        window_tokens_used: p.window_tokens_used,
+        daily_tokens_used: p.daily_tokens_used,
+        total_tokens_used: p.total_tokens_used,
+        remaining_window_budget: rem_budget,
+        note,
+    }
+}
+
+/// Returns true when either a Gather beat or Consolidation alarm is due at `now_ns`.
+/// Lets long-running daemons skip disk reloads (e.g. `load_skills`) on idle polls.
+pub fn is_tick_due(state: AgentState, now_ns: u64) -> bool needs { store.Store } fails { store.Error } {
+    if now_ns >= state.persisted.next_consolidate_ns || now_ns >= state.persisted.next_gather_ns {
+        return true
+    }
+    match state.config.schedule.consolidate_finding_threshold {
+        .Some(t) if t > 0 => store.Store.count_fresh_findings()? >= t,
+        _ => false,
+    }
+}
+
+/// Evaluates the schedule against `std.sys.Clock.now()` and performs at most one due phase.
+pub fn tick(
+    mut state: AgentState,
+    skills_prompt: str = "",
+) -> TickOutcome needs { std.sys.Clock, llm.Llm, store.Store, Source, Tools, Sink } fails {
+    Error,
+    store.Error,
+    llm.Error,
+} {
+    let now_ns = std.sys.Clock.now()
+    roll_daily_bucket(mut state, now_ns)
+    let pending = store.Store.count_fresh_findings()?
+    let threshold_hit = match state.config.schedule.consolidate_finding_threshold {
+        .Some(t) if t > 0 => pending >= t,
+        _ => false,
+    }
+    if now_ns >= state.persisted.next_consolidate_ns || threshold_hit {
+        return run_consolidate_at(mut state, now_ns, skills_prompt)?
+    }
+    if now_ns >= state.persisted.next_gather_ns {
+        return run_gather_at(mut state, now_ns, skills_prompt)?
+    }
+    .Idle { status: state.status(now_ns, pending, .Idle, "waiting for next beat") }
+}
+
+/// Forces an immediate Gather beat and persists findings, kernels, staleness, and state.
+pub fn run_gather_now(
+    mut state: AgentState,
+    skills_prompt: str = "",
+) -> TickOutcome needs { std.sys.Clock, llm.Llm, store.Store, Source, Tools, Sink } fails {
+    Error,
+    store.Error,
+    llm.Error,
+} {
+    let now_ns = std.sys.Clock.now()
+    roll_daily_bucket(mut state, now_ns)
+    run_gather_at(mut state, now_ns, skills_prompt)?
+}
+
+/// Forces an immediate Consolidation alarm and persists the brief and reset state.
+pub fn run_consolidate_now(
+    mut state: AgentState,
+    skills_prompt: str = "",
+) -> TickOutcome needs { std.sys.Clock, llm.Llm, store.Store, Tools, Sink } fails {
+    Error,
+    store.Error,
+    llm.Error,
+} {
+    let now_ns = std.sys.Clock.now()
+    roll_daily_bucket(mut state, now_ns)
+    run_consolidate_at(mut state, now_ns, skills_prompt)?
+}
+
+priv fn roll_daily_bucket(mut state: AgentState, now_ns: u64) {
+    let today = (now_ns / NS_PER_SEC) / SECS_PER_DAY
+    if today != state.persisted.daily_bucket_day {
+        state.persisted.daily_bucket_day = today
+        state.persisted.daily_tokens_used = 0
+    }
+}
+
+priv fn safety_policy_from(config: AgentConfig) -> SafetyPolicy {
+    SafetyPolicy {
+        allow_live_mutations: config.allow_live_mutations,
+        max_repeat_calls: config.budget.max_repeat_tool_calls,
+        max_consecutive_errors: config.budget.max_consecutive_tool_errors,
+    }
+}
+
+priv fn check_budget_note(state: AgentState, check_window: bool) -> Option<str> {
+    if check_window {
+        if state.config.budget.max_tokens_per_window is .Some(lim)
+            && state.persisted.window_tokens_used >= lim
+        {
+            return .Some("window token budget reached; waiting for consolidation")
+        }
+    }
+    if state.config.budget.max_tokens_per_day is .Some(lim)
+        && state.persisted.daily_tokens_used >= lim
+    {
+        return .Some("daily token budget reached; pausing LLM calls until next day")
+    }
+    .None
+}
+
+priv fn run_gather_at(
+    mut state: AgentState,
+    now_ns: u64,
+    skills_prompt: str,
+) -> TickOutcome needs { llm.Llm, store.Store, Source, Tools, Sink } fails { Error, store.Error, llm.Error } {
+    let gather_ns = state.config.schedule.gather_interval_secs * NS_PER_SEC
+    state.persisted.beat_number += 1
+    state.persisted.window_beat_count += 1
+    state.persisted.next_gather_ns = now_ns + gather_ns
+
+    let batch = Source.poll(state.persisted.cursor, state.config.budget.max_observations_per_beat)?
+    state.persisted.cursor = batch.next_cursor
+
+    let obs_count = batch.observations.len()
+    if obs_count == 0 {
+        let status = state.status(now_ns, store.Store.count_fresh_findings()?, .Gather, "no new observations")
+        Sink.on_pulse(status)?
+        store.Store.save_state(state.persisted)?
+        return .Gathered { status, observations_seen: 0, finding: .None }
+    }
+
+    let provenances: Vec<store.ObservationProvenance> = Vec.with_capacity(obs_count)
+    for obs in batch.observations {
+        let digest = std.hash.xxh64(obs.content, 0)
+        provenances.push(store.ObservationProvenance { origin: obs.origin.clone(), content_hash: digest })
+        let _ = store.Store.mark_stale_for_origin(obs.origin, digest)?
+        let _ = store.Store.sync_kernels(obs.origin, obs.content, now_ns)?
+    }
+
+    if check_budget_note(state, true) is .Some(budget_note) {
+        let status = state.status(now_ns, store.Store.count_fresh_findings()?, .Gather, move budget_note)
+        Sink.on_pulse(status)?
+        store.Store.save_state(state.persisted)?
+        return .Gathered { status, observations_seen: obs_count, finding: .None }
+    }
+
+    let user_prompt = build_gather_user_prompt(batch.observations)
+    let origins: Vec<str> = Vec.with_capacity(obs_count)
+    for obs in move batch.observations { origins.push(move obs.origin) }
+    let turn = run_turn(
+        state.config.model,
+        build_gather_system_prompt(state.config.domain_prompt, skills_prompt),
+        user_prompt,
+        state.config.budget.max_tool_steps_per_beat,
+        safety_policy_from(state.config),
+    )?
+
+    state.persisted.window_tokens_used += turn.tokens_used
+    state.persisted.daily_tokens_used += turn.tokens_used
+    state.persisted.total_tokens_used += turn.tokens_used
+
+    let tripped = turn.circuit_tripped()
+    let finding = Finding {
+        gathered_at_ns: now_ns,
+        source_origins: origins,
+        summary: turn.reply,
+        tokens_used: turn.tokens_used,
+    }
+    let _ = store.Store.insert_finding(
+        state.persisted.beat_number,
+        finding.gathered_at_ns,
+        provenances,
+        finding.summary,
+        finding.tokens_used,
+    )?
+    store.Store.save_state(state.persisted)?
+
+    let pending = store.Store.count_fresh_findings()?
+    let note = match tripped {
+        .Some(reason) => "gathered $obs_count observation(s); circuit tripped: $reason",
+        .None => "gathered $obs_count observation(s); $pending pending finding(s)",
+    }
+    let status = state.status(now_ns, pending, .Gather, move note)
+    Sink.on_pulse(status)?
+
+    .Gathered { status, observations_seen: obs_count, finding: .Some(move finding) }
+}
+
+priv fn run_consolidate_at(
+    mut state: AgentState,
+    now_ns: u64,
+    skills_prompt: str,
+) -> TickOutcome needs { llm.Llm, store.Store, Tools, Sink } fails { Error, store.Error, llm.Error } {
+    let consolidate_ns = state.config.schedule.consolidate_interval_secs * NS_PER_SEC
+    state.persisted.beat_number += 1
+
+    let fresh: Vec<store.StoredFinding> = []
+    for f in move store.Store.list_pending_findings()? {
+        if f.status == .Fresh { fresh.push(move f) }
+    }
+    let finding_count = fresh.len()
+    let window_start = state.persisted.window_start_ns
+    let beats_in_window = state.persisted.window_beat_count
+
+    let brief = if finding_count == 0 {
+        Brief {
+            window_start_ns: window_start,
+            consolidated_at_ns: now_ns,
+            beat_count: beats_in_window,
+            finding_count: 0,
+            title: "${state.config.name} — Quiet Window",
+            markdown: "No new observations or findings were recorded during this window.",
+            tokens_used: 0,
+        }
+    } else if check_budget_note(state, false) is .Some(budget_note) {
+        Brief {
+            window_start_ns: window_start,
+            consolidated_at_ns: now_ns,
+            beat_count: beats_in_window,
+            finding_count,
+            title: "${state.config.name} — Budget-Capped Digest",
+            markdown: "Note: $budget_note\n\n${build_consolidate_user_prompt(fresh)}",
+            tokens_used: 0,
+        }
+    } else {
+        let turn = run_turn(
+            state.config.model,
+            build_consolidate_system_prompt(state.config.domain_prompt, skills_prompt),
+            build_consolidate_user_prompt(fresh),
+            0,
+            safety_policy_from(state.config),
+        )?
+        state.persisted.window_tokens_used += turn.tokens_used
+        state.persisted.daily_tokens_used += turn.tokens_used
+        state.persisted.total_tokens_used += turn.tokens_used
+        Brief {
+            window_start_ns: window_start,
+            consolidated_at_ns: now_ns,
+            beat_count: beats_in_window,
+            finding_count,
+            title: "${state.config.name} — Consolidated Brief",
+            markdown: turn.reply,
+            tokens_used: turn.tokens_used,
+        }
+    }
+
+    Sink.on_brief(brief)?
+    let _ = store.Store.insert_brief(
+        brief.window_start_ns,
+        brief.consolidated_at_ns,
+        brief.beat_count,
+        brief.finding_count,
+        brief.title,
+        brief.markdown,
+        brief.tokens_used,
+    )?
+    store.Store.mark_findings_consolidated()?
+
+    state.persisted.window_beat_count = 0
+    state.persisted.window_tokens_used = 0
+    state.persisted.window_start_ns = now_ns
+    state.persisted.next_consolidate_ns = now_ns + consolidate_ns
+    store.Store.save_state(state.persisted)?
+
+    let status = state.status(now_ns, 0, .Consolidate, "delivered brief covering $finding_count finding(s)")
+    Sink.on_pulse(status)?
+
+    .Consolidated { status, brief }
+}
+
+priv fn build_gather_system_prompt(domain_prompt: str, skills_prompt: str) -> str {
+    """
+You are a persistent research agent running a quiet background Gather heartbeat.
+Domain scope:
+$domain_prompt$skills_prompt
+
+Review the new observations below. Identify open questions, evolving kernels of truth, or topics worth investigating.
+Use read-only tools (`read_file`, `list_files`, `search_memory`, `search_kernels`, `search_minds`, `web_fetch`) sparingly:
+- Call `search_kernels` to check "have I mentioned something like this before?" and spot how ideas are evolving over time.
+- Call `search_minds` to bring in real verbatim passages from the 35-mind Founding Library (Jung, Du Bois, Marcus Aurelius, Spinoza, Emerson, Zohar, etc.) as another opinion.
+If you discover a helpful config tweak or reusable workflow, submit it via `propose_toml_edit` or `propose_skill` (never mutate user files directly).
+Write concise research notes citing exact file/source origins and clearly distinguishing verified facts from open hypotheses.
+"""
+}
+
+priv fn build_gather_user_prompt(observations: [Observation]) -> str {
+    std.text.join(["### Observation (${obs.origin})\n${obs.content}" for obs in observations], "\n\n")
+}
+
+priv fn build_consolidate_system_prompt(domain_prompt: str, skills_prompt: str) -> str {
+    """
+You are a persistent research agent delivering a scheduled Consolidation Brief.
+Domain scope:
+$domain_prompt$skills_prompt
+
+Synthesize the fresh findings collected across recent heartbeats into a calm, well-structured Markdown brief with:
+1. Executive Summary
+2. Key Findings (with citations/origins and verified vs. open-lead labels)
+3. Open Questions / Suggested Next Steps
+Deduplicate overlapping notes and keep it crisp for a human reader.
+"""
+}
+
+priv fn build_consolidate_user_prompt(findings: [store.StoredFinding]) -> str {
+    let blocks: Vec<str> = Vec.with_capacity(findings.len())
+    for i in 0..findings.len() {
+        let f = findings[i]
+        let origins = std.text.join(f.origin_names(), ", ")
+        blocks.push("## Finding #${i + 1} (sources: $origins)\n${f.summary}")
+    }
+    std.text.join(blocks, "\n\n")
+}

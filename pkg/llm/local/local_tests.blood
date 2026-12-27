@@ -1,0 +1,18 @@
+/// Unit tests for `pkg/llm/local` loopback Data Diode & URL normalization.
+namespace llm.local
+
+test "loopback data diode allows localhost/127.0.0.1/[::1] and blocks remote hosts" {
+    validate_loopback_url("http://127.0.0.1:8080/v1")?
+    validate_loopback_url("http://localhost:11434/v1/")?
+    validate_loopback_url("http://[::1]:8080/v1")?
+
+    let c = Config { base_url: "http://127.0.0.1:8080/v1/", default_model: DEFAULT_LOCAL_MODEL }
+    assert c.chat_completions_url()? == "http://127.0.0.1:8080/v1/chat/completions"
+
+    // Must hard-deny any non-loopback or deceptive host!
+    assert (try validate_loopback_url("https://api.openai.com/v1")).is_err()
+    assert (try validate_loopback_url("https://opencode.ai/inference/openai/v1")).is_err()
+    assert (try validate_loopback_url("http://127.0.0.1.evil.com:8080/v1")).is_err()
+    assert (try validate_loopback_url("http://localhost@evil.com/v1")).is_err()
+    assert (try validate_loopback_url("ftp://127.0.0.1:8080/v1")).is_err()
+}

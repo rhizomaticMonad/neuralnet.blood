@@ -45,7 +45,7 @@ The internet began as an externalized emulation of a shared mental plane; AI emu
 |---|---|---|
 | **`chronomancer.me`** | **Personal Practice & Bespoke Atelier** | Your living personal studio, your own evolving `me.mind`, and the **Sovereign IP Vault / Cartridge Mastering** craft practice (capped bespoke commissions + heirloom cartridges). |
 | **`chronomancer.dev`** | **Open Protocol, Engine & Builder Foundry** | Open-source `.mind` cartridge specification (OAIS AIP/DIP), pure-Blood engine, local Apple Silicon MLX tooling, self-serve guides, and the 46-mind public-domain Founding Library recipes. |
-| **`chronomancer.world`** *(or `chaonomancer.world`)* | **The Shared Living Mental Plane** | Voluntary social network of distilled human **Kernels**, public `.mind` cartridges, collaborative Insight Nodes, and organic **Wisdom / Citation Karma**. |
+| **`chronomancer.world`** | **The Shared Living Mental Plane** | Voluntary social network of distilled human **Kernels**, public `.mind` cartridges, collaborative Insight Nodes, and organic **Wisdom / Citation Karma**. |
 
 ---
 

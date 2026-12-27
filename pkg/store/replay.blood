@@ -1,0 +1,36 @@
+/// Flight Recorder codec & offline deterministic replay helpers.
+namespace store
+
+/// Records an LLM request/response exchange into the active `Store` service and returns its trace ID.
+pub fn record_exchange(
+    recorded_at_ns: u64,
+    beat_number: u64,
+    phase: str,
+    req: llm.ChatRequest,
+    resp: llm.ChatResponse,
+) -> i64 needs { Store } fails { Error, llm.Error } {
+    let request_json = llm.encode_chat_request(req)?
+    let response_json = llm.encode_chat_response(resp)
+    let tokens_used = match resp.usage {
+        .Some(u) => u.total_tokens,
+        .None => 0,
+    }
+    Store.insert_trace(NewTrace {
+        recorded_at_ns,
+        beat_number,
+        phase: phase.clone(),
+        model: req.model.clone(),
+        request_json,
+        response_json,
+        tokens_used,
+    })?
+}
+
+/// Decodes recorded `TraceRecord` rows into `llm.ChatResponse` values for offline replay.
+pub fn responses_from_traces(traces: [TraceRecord]) -> Vec<llm.ChatResponse> fails { llm.Error } {
+    let out: Vec<llm.ChatResponse> = []
+    for tr in traces {
+        out.push(llm.decode_chat_response(tr.response_json)?)
+    }
+    out
+}

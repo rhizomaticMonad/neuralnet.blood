@@ -540,13 +540,14 @@ priv fn parse_opt_u64(args: [str], idx: u64, fallback: u64) -> u64 fails { std.M
     if args.len() > idx { std.num.parse_u64(args[idx])? } else { fallback }
 }
 
-priv fn run_mind_cli(args: [str]) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, MindError, PeftMlxError, std.Malformed, std.Overflow } {
+priv fn run_mind_cli(args: [str]) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, MindError, PeftMlxError, std.Malformed, std.Overflow } {
     if args.len < 2 {
         std.sys.Stdio.write_out(
             """
 neuralnet.blood — Native Mind Cartridge CLI (`caps`: NO .Net!)
   mind pack <mind_dir> <out.mind> [adapter_dir]
   mind inspect <cartridge.mind>
+  mind extract-adapter <cartridge.mind> <mlx|peft> <out_dir>
   mind route <query> <c1.mind> <c2.mind> [...]
   mind query <cartridge.mind> <query>
   mind audit <mind_dir>
@@ -572,6 +573,9 @@ neuralnet.blood — Native Mind Cartridge CLI (`caps`: NO .Net!)
         std.sys.Stdio.write_out("  Tradition : ${s.tradition}\n")?
         std.sys.Stdio.write_out("  Witnesses : ${s.witnesses} | Centroid terms: ${s.centroid_terms} | Adapters: ${s.adapter_count} | Replays: ${s.eval_replays}\n")?
         std.sys.Stdio.write_out("  SHA-256   : ${s.corpus_sha256}\n")?
+    } else if verb == "extract-adapter" && args.len >= 5 {
+        let ex: ExtractedAdapter = extract_adapter_from_mind(args[2], args[3], args[4])?
+        std.sys.Stdio.write_out("[OK] Extracted `${ex.name}` (${ex.format}, r=${ex.rank}, scale=${fmt_fixed2(ex.scale)}, sha256=${ex.sha256[0..12]}...) -> ${ex.weights_path}\n")?
     } else if verb == "route" && args.len >= 4 {
         let q: str = args[2]
         let paths: Vec<str> = []
@@ -655,7 +659,7 @@ neuralnet.blood — Native Mind Cartridge CLI (`caps`: NO .Net!)
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let args: Vec<str> = std.os.args()
     provide { std.tasks.PoolTasks } {
         try {

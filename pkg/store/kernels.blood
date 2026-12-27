@@ -1,0 +1,259 @@
+/// Kernel extraction, evolution-over-time tracking (`v1 -> v2 -> v3`), and
+/// zero-allocation past-self resonance search ("have I mentioned something like this before?").
+namespace store
+
+/// Extracts atomic bullet kernels from a Markdown file (`- ` / `* `), skipping raw prose noise.
+pub fn extract_bullet_kernels(markdown: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw_line in markdown.lines() {
+        let trimmed = raw_line.trim()
+        if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+            let clean = trimmed[2..].trim()
+            if clean.len() >= 4 && !out.contains(clean) { out.push(move clean) }
+        }
+    }
+    out
+}
+
+/// Syncs bullets from `markdown` (at `origin`) into `kernels_v2` + `kernel_revisions_v2`
+/// inside a single SQLite transaction, tracking `v1 -> v2 -> v3` evolutions both within
+/// the same file AND across dated voice-memo files!
+pub fn AgentDb.sync_kernels_from_markdown(
+    mut store: AgentDb,
+    origin: str,
+    markdown: str,
+    now_ns: u64,
+) -> KernelSyncSummary needs { std.sys.Fs } fails { Error } {
+    let incoming = extract_bullet_kernels(markdown)
+    let existing = store.list_kernels_for_origin(origin)?
+    // Also consider recent cross-file kernels so dated voice memos evolve across time!
+    let cross_file_all = store.list_kernels(2000)?
+    let cross_file: Vec<Kernel> = [k.clone() for k in cross_file_all if k.origin != origin]
+    let cross_matched: Vec<bool> = [false for _ in 0..cross_file.len()]
+    let matched: Vec<bool> = [false for _ in 0..existing.len()]
+    let unchanged: u64 = 0
+    let unmatched_in: Vec<str> = []
+
+    for text in move incoming {
+        let hit_idx: Option<u64> = for i in 0..existing.len() {
+            if !matched[i] && existing[i].text == text { break .Some(i) }
+        } else { .None }
+        if hit_idx is .Some(ei) {
+            matched[ei] = true
+            unchanged += 1
+        } else {
+            unmatched_in.push(move text)
+        }
+    }
+    if unmatched_in.is_empty() {
+        return KernelSyncSummary { inserted: 0, evolved: 0, unchanged, touched_ids: [] }
+    }
+
+    let existing_terms: Vec<Vec<str>> = [if matched[i] { [] } else { meaningful_terms(existing[i].text) } for i in 0..existing.len()]
+    let cross_terms: Vec<Vec<str>> = [meaningful_terms(cross_file[i].text) for i in 0..cross_file.len()]
+    let inserted: u64 = 0
+    let evolved: u64 = 0
+    let touched_ids: Vec<i64> = []
+
+    exec_sql(mut store.db, "BEGIN")?
+    try {
+        for text in move unmatched_in {
+            let best_idx: Option<u64> = .None
+            let best_score: u64 = 0
+            let in_terms = meaningful_terms(text)
+            for i in 0..existing.len() {
+                if matched[i] { continue }
+                let overlap = overlap_percent(in_terms, existing_terms[i])
+                if overlap >= 40 && overlap > best_score { best_score = overlap; best_idx = .Some(i) }
+            }
+            if best_idx is .Some(ei) {
+                matched[ei] = true
+                let kid = existing[ei].id
+                evolve_kernel_db(mut store.db, existing[ei].clone(), text, now_ns, "refined in $origin")?
+                evolved += 1
+                touched_ids.push(kid)
+            } else {
+                // Check cross-file evolution at a stricter 55% overlap threshold (prevents false merges)
+                let c_best: Option<u64> = .None
+                let c_score: u64 = 0
+                for ci in 0..cross_file.len() {
+                    if cross_matched[ci] { continue }
+                    let overlap = overlap_percent(in_terms, cross_terms[ci])
+                    if overlap >= 55 && overlap > c_score { c_score = overlap; c_best = .Some(ci) }
+                }
+                if c_best is .Some(ci) {
+                    cross_matched[ci] = true
+                    let kid = cross_file[ci].id
+                    evolve_kernel_db(mut store.db, cross_file[ci].clone(), text, now_ns, "evolved across file -> $origin")?
+                    evolved += 1
+                    touched_ids.push(kid)
+                } else {
+                    touched_ids.push(insert_kernel_db(mut store.db, origin, text, now_ns)?)
+                    inserted += 1
+                }
+            }
+        }
+        exec_sql(mut store.db, "COMMIT")?
+    } catch {
+        err => { rollback_tx(mut store.db); fail err },
+    }
+    KernelSyncSummary { inserted, evolved, unchanged, touched_ids }
+}
+
+/// Records an evolution of kernel `id` to `new_text` at `now_ns`, storing a unified diff.
+pub fn AgentDb.evolve_kernel(mut store: AgentDb, id: i64, new_text: str, now_ns: u64, note: str) needs { std.sys.Fs } fails { Error } {
+    let k = store.get_kernel(id)?
+    evolve_kernel_db(mut store.db, move k, new_text, now_ns, note)?
+}
+
+/// Updates the maturity status of kernel `id` directly in SQL (zero JSON roundtrips).
+pub fn AgentDb.set_kernel_status(mut store: AgentDb, id: i64, status: KernelStatus) needs { std.sys.Fs } fails { Error } {
+    let changed = exec_params(mut store.db, "UPDATE kernels_v2 SET status = ? WHERE id = ?", [val_text(status.as_str()), bsqlite.OwnedVal.Int(id)])?
+    if changed == 0 { fail .NotFound { entity: "kernel", id } }
+}
+
+/// Fetches a single `Kernel` by `id`.
+pub fn AgentDb.get_kernel(mut store: AgentDb, id: i64) -> Kernel needs { std.sys.Fs } fails { Error } {
+    let rows = query_params(mut store.db, "SELECT id, status, payload_json FROM kernels_v2 WHERE id = ?", [bsqlite.OwnedVal.Int(id)])?
+    if rows.is_empty() { fail .NotFound { entity: "kernel", id } }
+    let k = decode_doc<Kernel>(rows, 0, 2)?
+    k.id = id
+    if KernelStatus.from_str(cell_str(rows, 0, 1)?) is .Some(st) { k.status = st }
+    k
+}
+
+/// Lists the most recently updated `limit` non-archived kernels across all origins.
+pub fn AgentDb.list_kernels(mut store: AgentDb, limit: u64) -> Vec<Kernel> needs { std.sys.Fs } fails { Error } {
+    let rows = query_params(mut store.db, "SELECT id, status, payload_json FROM kernels_v2 WHERE status != 'archived' ORDER BY updated_at_ns DESC, id DESC LIMIT ?", [val_u64(limit)])?
+    decode_kernels(rows)?
+}
+
+/// Lists all non-archived kernels belonging to `origin`.
+pub fn AgentDb.list_kernels_for_origin(mut store: AgentDb, origin: str) -> Vec<Kernel> needs { std.sys.Fs } fails { Error } {
+    let rows = query_params(mut store.db, "SELECT id, status, payload_json FROM kernels_v2 WHERE origin = ? AND status != 'archived' ORDER BY id ASC", [val_text(origin)])?
+    decode_kernels(rows)?
+}
+
+/// Returns the full chronological evolution timeline (`v1 -> v2 -> ...`) for `kernel_id`.
+pub fn AgentDb.list_kernel_revisions(mut store: AgentDb, kernel_id: i64) -> Vec<KernelRevision> needs { std.sys.Fs } fails { Error } {
+    let rows = query_params(mut store.db, "SELECT id, payload_json FROM kernel_revisions_v2 WHERE kernel_id = ? ORDER BY rev_number ASC", [bsqlite.OwnedVal.Int(kernel_id)])?
+    decode_rows<KernelRevision>(rows, 1) { move rev, id, _ => rev.id = id; rev }?
+}
+
+/// Finds past kernels that resonate with `query` ("have I mentioned something like this before?"),
+/// pre-filtering raw SQL JSON before decoding and scanning bytes in-place with zero per-kernel token allocations.
+pub fn AgentDb.find_resonant_kernels(mut store: AgentDb, query: str, exclude_id: Option<i64>, limit: u64) -> Vec<ResonanceHit> needs { std.sys.Fs } fails { Error } {
+    let q_terms = meaningful_terms(query)
+    if q_terms.is_empty() || limit == 0 { return [] }
+    let rows = query_sql(mut store.db, "SELECT id, payload_json FROM kernels_v2 WHERE status != 'archived' ORDER BY updated_at_ns DESC, id DESC LIMIT 10000")?
+    let flags: Vec<u8> = [0 for _ in 0..q_terms.len()]
+    let hits: Vec<ResonanceHit> = []
+
+    for i in 0..rows.len() {
+        let kid = cell_i64(rows, i, 0)
+        if exclude_id is .Some(ex) && kid == ex { continue }
+        let raw = cell_str(rows, i, 1)?
+        if !has_any_resonance_needle(raw, q_terms) { continue }
+        let k = decode_json<Kernel>(raw, i, 1)?
+        let score = score_kernel_resonance(k.text, q_terms, mut flags)
+        if score > 0 {
+            let shared = [q_terms[qi].clone() for qi in 0..q_terms.len() if flags[qi] > 0]
+            hits.push(ResonanceHit { kernel_id: kid, origin: k.origin, text: k.text, lived_at_ns: k.lived_at_ns, updated_at_ns: k.updated_at_ns, revision_count: k.revision_count, score, shared_terms: shared })
+        }
+    }
+
+    hits.sort_by { a, b => cmp_score_ts(a.score, a.updated_at_ns, b.score, b.updated_at_ns) }
+    if hits.len() > limit { hits.truncate(limit) }
+    hits
+}
+
+priv fn has_any_resonance_needle(raw: str, q_terms: [str]) -> bool {
+    for qt in q_terms {
+        let needle: view str = if qt.len() >= 4 { qt[..4] } else { qt }
+        if contains_ascii_ci(raw, needle) { return true }
+    }
+    false
+}
+
+/// Zero-allocation byte-span resonance scorer (`0`=none, `1`=prefix, `2`=exact).
+priv fn score_kernel_resonance(text: str, q_terms: [str], mut flags: Vec<u8>) -> u64
+    requires flags.len() == q_terms.len()
+{
+    let qlen = q_terms.len()
+    for qi in 0..qlen { flags[qi] = 0 }
+    let kb: [u8] = text
+    let n = kb.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && !is_ascii_alnum(kb[i]) { i += 1 }
+        let start = i
+        while i < n && is_ascii_alnum(kb[i]) { i += 1 }
+        let wlen = i - start
+        if wlen < 3 { continue }
+        let stop_checked = false
+        let is_stop = false
+        for qi in 0..qlen {
+            if flags[qi] == 2 { continue }
+            let qt = q_terms[qi]
+            if eq_ascii_lower_span(qt, kb, start, i) {
+                flags[qi] = 2
+            } else if flags[qi] == 0 && qt.len() >= 4 && wlen >= 4 && shares_prefix_span(qt, kb, start, 4) {
+                if !stop_checked { is_stop = is_stop_word_ci(kb, start, i); stop_checked = true }
+                if !is_stop { flags[qi] = 1 }
+            }
+        }
+    }
+    let score: u64 = 0
+    let matched_count: u64 = 0
+    for qi in 0..qlen {
+        if flags[qi] > 0 { score += if flags[qi] == 2 { 4 } else { 2 }; matched_count += 1 }
+    }
+    if matched_count >= 2 { score += matched_count * 2 }
+    score
+}
+
+priv fn insert_kernel_db(mut db: bsqlite.Database, origin: str, text: str, lived_at_ns: u64) -> i64 needs { std.sys.Fs } fails { Error } {
+    let k = Kernel { origin: origin.clone(), text: text.clone(), lived_at_ns, updated_at_ns: lived_at_ns }
+    let _ = exec_params(mut db, "INSERT INTO kernels_v2 (origin, status, updated_at_ns, payload_json) VALUES (?, 'seed', ?, ?)", [val_text(origin), val_u64(lived_at_ns), val_text(std.json.encode(k))])?
+    let kid = db.last_insert_rowid()
+    let rev = KernelRevision { kernel_id: kid, rev_number: 1, recorded_at_ns: lived_at_ns, text: k.text, diff_from_prev: "", note: "initial kernel captured from $origin" }
+    let _ = exec_params(mut db, "INSERT INTO kernel_revisions_v2 (kernel_id, rev_number, payload_json) VALUES (?, 1, ?)", [bsqlite.OwnedVal.Int(kid), val_text(std.json.encode(rev))])?
+    kid
+}
+
+priv fn evolve_kernel_db(mut db: bsqlite.Database, move k: Kernel, new_text: str, now_ns: u64, note: str) needs { std.sys.Fs } fails { Error } {
+    let id = k.id
+    let next_rev = k.revision_count + 1
+    let diff_text = unified_diff("kernel-$id", k.text, new_text)
+    k.text = new_text.clone()
+    k.updated_at_ns = now_ns
+    k.revision_count = next_rev
+    if k.status == .Seed { k.status = .Refined }
+    let _ = exec_params(mut db, "UPDATE kernels_v2 SET status = ?, updated_at_ns = ?, payload_json = ? WHERE id = ?", [val_text(k.status.as_str()), val_u64(now_ns), val_text(std.json.encode(k)), bsqlite.OwnedVal.Int(id)])?
+    let rev = KernelRevision { kernel_id: id, rev_number: next_rev, recorded_at_ns: now_ns, text: k.text, diff_from_prev: diff_text, note: note.clone() }
+    let _ = exec_params(mut db, "INSERT INTO kernel_revisions_v2 (kernel_id, rev_number, payload_json) VALUES (?, ?, ?)", [bsqlite.OwnedVal.Int(id), val_u64(next_rev), val_text(std.json.encode(rev))])?
+}
+
+priv fn decode_kernels(rows: bsqlite.RowSet) -> Vec<Kernel> fails { Error } {
+    decode_rows<Kernel>(rows, 2) { move k, id, r =>
+        k.id = id
+        if KernelStatus.from_str(cell_str(rows, r, 1)?) is .Some(st) { k.status = st }
+        k
+    }?
+}
+
+priv fn overlap_percent(a: [str], b: [str]) -> u64 ensures { r => r <= 100 } {
+    if a.is_empty() || b.is_empty() { return 0 }
+    let shared: u64 = 0
+    for term in a {
+        if for bt in b { if bt == term { break true } } else { false } { shared += 1 }
+    }
+    std.num.min((shared * 100) / std.num.min(a.len(), b.len()), 100)
+}
+
+priv fn shares_prefix_span(lower_prefix: str, bytes: [u8], start: u64, min_len: u64) -> bool requires min_len > 0 {
+    let p: [u8] = lower_prefix
+    if p.len() < min_len || start + min_len > bytes.len() { return false }
+    for i in 0..min_len { if p[i] != lower_ascii_byte(bytes[start + i]) { return false } }
+    true
+}

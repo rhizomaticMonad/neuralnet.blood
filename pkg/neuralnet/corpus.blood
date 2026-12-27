@@ -64,7 +64,7 @@ priv fn collect_files_recursive(dir: str, mut out: Vec<str>) needs { std.sys.Fs 
     }
 }
 
-priv fn extract_iso_date_from_name(filename: str) -> str {
+priv fn extract_iso_date_from_name(filename: str, fallback_date: str) -> str {
     if filename.len() >= 10 {
         for i in 0..=(filename.len() - 10) {
             if filename.byte(i + 4) == '-' && filename.byte(i + 7) == '-' {
@@ -77,7 +77,7 @@ priv fn extract_iso_date_from_name(filename: str) -> str {
             }
         }
     }
-    "2026-12-26"
+    fallback_date.clone()
 }
 
 priv fn basename_of(path: str) -> str {
@@ -101,12 +101,21 @@ priv fn strip_ext(name: str) -> str {
 /// - Preserves short spoken aphorisms (`>= 2` words — never deletes short reflections!)
 /// - Extracts ISO `YYYY-MM-DD` timestamps & tags `genre = VoiceNote`, `trust_domain = Private`
 /// - Writes atomic `corpus.txt`, `passages.jsonl`, `manifest.json`, and `<mind_id>.private.mind`!
-pub fn build_personal_mind_blood(spec: PersonalBuildSpec) -> MindSummary needs { std.sys.Fs } fails { MindError } {
+priv fn clean_kernel_bullet(line: view str) -> str {
+    let s: str = line[2..].trim()
+    if (try s.find(" _(origin: ")) is .Ok(pos) {
+        return s[0..pos].trim()
+    }
+    s
+}
+
+pub fn build_personal_mind_blood(spec: PersonalBuildSpec) -> MindSummary needs { std.sys.Fs, std.sys.Clock } fails { MindError } {
     let mind_id: str = spec.mind_id.clone()
     let input_dir: str = spec.input_dir.clone()
     let out_dir: str = spec.out_dir.clone()
     let display_name: str = spec.display_name.clone()
     let append: bool = spec.append
+    let today_iso: str = now_utc_date()
 
     let all_files: Vec<str> = []
     collect_files_recursive(input_dir, mut all_files)?
@@ -114,6 +123,7 @@ pub fn build_personal_mind_blood(spec: PersonalBuildSpec) -> MindSummary needs {
     let txt_files: Vec<str> = []
     for f in move all_files {
         let low: str = ascii_lower(f)
+        if low.contains("/.obsidian/") || low.contains("/.trash/") || low.contains("/.git/") { continue }
         if low.ends_with(".txt") || low.ends_with(".md") || low.ends_with(".markdown") {
             txt_files.push(move f)
         }
@@ -151,20 +161,110 @@ pub fn build_personal_mind_blood(spec: PersonalBuildSpec) -> MindSummary needs {
     }
 
     for fpath in txt_files {
-        let raw: str = std.sys.Fs.read_text(fpath) catch {
-            std.sys.IoError { .. } => fail MindError.Io { msg: "could not read $fpath" }
-            std.Malformed { .. } => fail MindError.Io { msg: "non-utf8 file $fpath" }
-        }
+        let raw_opt: Option<str> = (try { std.sys.Fs.read_text(fpath)? }).ok()
+        let .Some(raw) = raw_opt else { continue }
         let bname: str = basename_of(fpath)
         let title: str = strip_ext(bname).replace("_", " ").replace("-", " ")
-        let created_at: str = extract_iso_date_from_name(bname)
+        let created_at: str = extract_iso_date_from_name(bname, today_iso)
         let source_url: str = "local://${bname}"
 
-        // Split paragraphs on blank lines; keep >= 2-word spoken aphorisms!
+        // Strip leading YAML frontmatter (`--- ... ---`), fenced code blocks, and extract
+        // both paragraphs and individual bullet kernels cleanly!
         let cur_para: str = ""
         let pidx: u64 = 0
+        let in_frontmatter: bool = false
+        let in_code_fence: bool = false
+        let line_idx: u64 = 0
         for line in raw.lines_views() {
             let trimmed: view str = line.trim_view()
+            if line_idx == 0 && trimmed == "---" {
+                in_frontmatter = true
+                line_idx += 1
+                continue
+            }
+            line_idx += 1
+            if in_frontmatter {
+                if trimmed == "---" || trimmed == "..." { in_frontmatter = false }
+                continue
+            }
+            if trimmed.starts_with("```") {
+                in_code_fence = !in_code_fence
+                continue
+            }
+            if in_code_fence { continue }
+            if trimmed.starts_with("# ") || trimmed.starts_with("## ") || trimmed.starts_with("### ") {
+                if !cur_para.is_empty() {
+                    let para: str = std.mem.take(mut cur_para)
+                    let wc: u64 = count_words(para)
+                    if wc >= 2 {
+                        pidx += 1
+                        let sha: str = sha256_hex_lower(para)
+                        if seen_hashes.insert_str_view(sha) {
+                            witnesses.push(Witness {
+                                urn: make_witness_urn(mind_id, title, pidx)
+                                work_title: title.clone()
+                                section: created_at.clone()
+                                para_idx: pidx
+                                genre: .VoiceNote
+                                created_at: created_at.clone()
+                                word_count: wc
+                                sha256: sha
+                                source_url: source_url.clone()
+                                license: "Personal / Private"
+                                text: para
+                            })
+                        }
+                    }
+                }
+                continue
+            }
+            if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+                if !cur_para.is_empty() {
+                    let para: str = std.mem.take(mut cur_para)
+                    let wc: u64 = count_words(para)
+                    if wc >= 2 {
+                        pidx += 1
+                        let sha: str = sha256_hex_lower(para)
+                        if seen_hashes.insert_str_view(sha) {
+                            witnesses.push(Witness {
+                                urn: make_witness_urn(mind_id, title, pidx)
+                                work_title: title.clone()
+                                section: created_at.clone()
+                                para_idx: pidx
+                                genre: .VoiceNote
+                                created_at: created_at.clone()
+                                word_count: wc
+                                sha256: sha
+                                source_url: source_url.clone()
+                                license: "Personal / Private"
+                                text: para
+                            })
+                        }
+                    }
+                }
+                let bullet: str = clean_kernel_bullet(trimmed)
+                let bwc: u64 = count_words(bullet)
+                if bwc >= 2 {
+                    pidx += 1
+                    let sha: str = sha256_hex_lower(bullet)
+                    if seen_hashes.insert_str_view(sha) {
+                        witnesses.push(Witness {
+                            urn: make_witness_urn(mind_id, title, pidx)
+                            work_title: title.clone()
+                            section: created_at.clone()
+                            para_idx: pidx
+                            genre: .VoiceNote
+                            created_at: created_at.clone()
+                            word_count: bwc
+                            sha256: sha
+                            source_url: source_url.clone()
+                            license: "Personal / Private"
+                            text: bullet
+                        })
+                    }
+                }
+                continue
+            }
             if trimmed.is_empty() {
                 if !cur_para.is_empty() {
                     let para: str = std.mem.take(mut cur_para)
@@ -397,7 +497,23 @@ pub fn sync_results_blood(
     let blocked: u64 = 0
 
     for src in all_files {
+        let src_low: str = ascii_lower(src)
+        if src_low.contains("/hf_cache/") { continue }
         if !is_allowed_sync_ext(src) { continue }
+        // Hardened Data Diode: plain `.md`/`.txt` files are only exported if they match
+        // known public evaluation/report artifacts (never arbitrary personal notes!).
+        if src_low.ends_with(".md") || src_low.ends_with(".txt") {
+            let bn: str = ascii_lower(basename_of(src))
+            let known_public_doc: bool = bn == "eval_blind_comparison.md"
+                || bn == "council_eval_report.md"
+                || bn == "samples.md"
+                || bn == "readme.md"
+                || bn == "summary.md"
+            if !known_public_doc {
+                blocked += 1
+                continue
+            }
+        }
         let st: std.sys.Stat = std.sys.Fs.lstat(src) catch {
             std.sys.IoError { .. } => fail MindError.Io { msg: "could not stat $src" }
         }

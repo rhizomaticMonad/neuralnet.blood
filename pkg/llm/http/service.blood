@@ -1,0 +1,30 @@
+/// Live HTTPS OpenAI-compatible `llm.Llm` layer (isolated in `pkg/llm/http`).
+namespace llm.http
+
+/// Live OpenAI-compatible HTTPS layer (works with OpenCode Inference/Zen and compatible gateways).
+pub layer OpenCode(move config: ProviderConfig): llm.Llm needs { http.Client } {
+    fn complete(req: llm.ChatRequest) -> llm.ChatResponse fails { llm.Error } {
+        let url = config.chat_completions_url()
+        let payload = llm.encode_chat_request(req)?
+        let http_req = try {
+            let base = http.ClientRequest.post(url)
+                .with_bearer(config.api_key.expose())?
+                .with_json_body(payload)
+                .with_timeout(config.timeout)
+            match config.session_id {
+                .Some(sid) => base.with_header("x-opencode-session", sid)?,
+                .None => base,
+            }
+        } catch {
+            err => fail .Config { message: "invalid request header: $err" },
+        }
+        let (ok, status, body) = try {
+            let resp = http.Client.execute(http_req)?
+            (resp.is_ok(), resp.status, resp.text()?)
+        } catch {
+            err => fail .Transport { message: err.describe() },
+        }
+        if !ok { fail .HttpStatus { status, body } }
+        llm.decode_chat_response(body)?
+    }
+}

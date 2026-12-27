@@ -1,0 +1,232 @@
+/// Pure JSON wire encoding and `@derive(std.Json)` decoding for OpenAI-compatible
+/// Chat Completions. Single source of truth for both live HTTP and Flight Recorder.
+namespace llm
+
+/// Encodes `req` into an OpenAI Chat Completions JSON payload.
+pub fn encode_chat_request(req: ChatRequest) -> str fails { Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", req.model)
+
+    w.key("messages")
+    w.begin_array()
+    for msg in req.messages {
+        write_message(mut w, msg)
+    }
+    w.end_array()
+
+    if !req.tools.is_empty() {
+        w.key("tools")
+        w.begin_array()
+        for spec in req.tools {
+            write_tool_spec(mut w, spec)?
+        }
+        w.end_array()
+    }
+
+    if req.temperature is .Some(temp) { w.field_f64("temperature", temp) }
+    if req.max_tokens is .Some(max_tok) { w.field_u64("max_tokens", max_tok) }
+
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes `resp` into canonical OpenAI Chat Completions JSON (used by Flight Recorder).
+pub fn encode_chat_response(resp: ChatResponse) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", resp.id)
+    w.field_str("model", resp.model)
+
+    w.key("choices")
+    w.begin_array()
+    w.begin_object()
+    w.field_u64("index", 0)
+    w.key("message")
+    write_message(mut w, resp.message)
+    if resp.finish_reason is .Some(fr) { w.field_str("finish_reason", fr) }
+    w.end_object()
+    w.end_array()
+
+    if resp.usage is .Some(u) {
+        w.key("usage")
+        w.begin_object()
+        w.field_u64("prompt_tokens", u.prompt_tokens)
+        w.field_u64("completion_tokens", u.completion_tokens)
+        w.field_u64("total_tokens", u.total_tokens)
+        w.end_object()
+    }
+
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_message(mut w: std.json.Writer, msg: Message) {
+    w.begin_object()
+    match msg {
+        .System(content) => {
+            w.field_str("role", "system")
+            w.field_str("content", content)
+        },
+        .User(content) => {
+            w.field_str("role", "user")
+            w.field_str("content", content)
+        },
+        .Assistant { content, tool_calls } => {
+            w.field_str("role", "assistant")
+            if content.is_empty() && !tool_calls.is_empty() {
+                w.field_null("content")
+            } else {
+                w.field_str("content", content)
+            }
+            if !tool_calls.is_empty() {
+                w.key("tool_calls")
+                w.begin_array()
+                for tc in tool_calls {
+                    w.begin_object()
+                    w.field_str("id", tc.id)
+                    w.field_str("type", "function")
+                    w.key("function")
+                    w.begin_object()
+                    w.field_str("name", tc.name)
+                    w.field_str("arguments", tc.arguments_json)
+                    w.end_object()
+                    w.end_object()
+                }
+                w.end_array()
+            }
+        },
+        .Tool { call_id, content } => {
+            w.field_str("role", "tool")
+            w.field_str("content", content)
+            w.field_str("tool_call_id", call_id)
+        },
+    }
+    w.end_object()
+}
+
+priv fn write_tool_spec(mut w: std.json.Writer, spec: ToolSpec) fails { Error } {
+    w.begin_object()
+    w.field_str("type", "function")
+    w.key("function")
+    w.begin_object()
+    w.field_str("name", spec.name)
+    w.field_str("description", spec.description)
+    try {
+        w.field_raw("parameters", spec.parameters_json)?
+    } catch {
+        err => fail .Protocol { message: "invalid tool schema for '${spec.name}': $err" },
+    }
+    w.end_object()
+    w.end_object()
+}
+
+@derive(std.Json)
+priv struct WireFunction {
+    name: str
+    arguments: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+priv struct WireToolCall {
+    id: str = ""
+    function: WireFunction
+}
+
+@derive(std.Json)
+priv struct WireMessage {
+    role: Option<str> = .None
+    content: Option<str> = .None
+    tool_call_id: Option<str> = .None
+    tool_calls: Option<Vec<WireToolCall>> = .None
+}
+
+@derive(std.Json)
+priv struct WireChoice {
+    message: WireMessage
+    finish_reason: Option<str> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct WireUsage {
+    prompt_tokens: u64 = 0
+    completion_tokens: u64 = 0
+    total_tokens: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct WireResponse {
+    id: str = ""
+    model: str = ""
+    error: Option<std.json.Value> = .None
+    choices: Option<Vec<WireChoice>> = .None
+    usage: Option<WireUsage> = .None
+}
+
+/// Decodes an OpenAI Chat Completions JSON response body via `@derive(std.Json)`.
+pub fn decode_chat_response(body: str) -> ChatResponse fails { Error } {
+    let wire = try {
+        std.json.decode<WireResponse>(body)?
+    } catch {
+        err => fail .Protocol { message: "invalid response JSON: $err" },
+    }
+
+    if wire.error is .Some(err_val) {
+        let msg = match err_val.get_view("message") {
+            .Some(m) => m.as_str() ?? err_val.encode(),
+            .None => err_val.encode(),
+        }
+        fail .Protocol { message: "provider error: $msg" }
+    }
+
+    let .Some(choices) = wire.choices else {
+        fail .Protocol { message: "missing 'choices' array in chat response" }
+    }
+    let .Some(first) = choices.try_remove(0) else {
+        fail .Protocol { message: "empty 'choices' array in chat response" }
+    }
+
+    let role: Role = match first.message.role {
+        .Some(rs) => Role.from_str(rs) ?? .Assistant,
+        .None => .Assistant,
+    }
+    let content = first.message.content ?? ""
+    let tool_calls: Vec<ToolCall> = []
+    if first.message.tool_calls is .Some(raw_calls) {
+        for tc in move raw_calls {
+            let arguments_json = match tc.function.arguments {
+                .Some(v) => v.as_str() ?? v.encode(),
+                .None => "{}",
+            }
+            tool_calls.push(ToolCall {
+                id: tc.id,
+                name: tc.function.name,
+                arguments_json,
+            })
+        }
+    }
+
+    let message = match role {
+        .System => Message.System(content),
+        .User => Message.User(content),
+        .Assistant => Message.Assistant { content, tool_calls },
+        .Tool => Message.Tool { call_id: first.message.tool_call_id ?? "", content },
+    }
+
+    let usage: Option<Usage> = match wire.usage {
+        .Some(u) => .Some(Usage {
+            prompt_tokens: u.prompt_tokens,
+            completion_tokens: u.completion_tokens,
+            total_tokens: u.total_tokens ?? (u.prompt_tokens + u.completion_tokens),
+        }),
+        .None => .None,
+    }
+
+    ChatResponse {
+        id: wire.id,
+        model: wire.model,
+        message,
+        finish_reason: first.finish_reason,
+        usage,
+    }
+}

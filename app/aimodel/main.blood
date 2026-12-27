@@ -1,0 +1,511 @@
+/// Daily-driver CLI & TUI host using `@derive(cli.Command)`, `cli.run`,
+/// composable wrapping tool packs, lazy daemon skill reloads, and one boundary catch.
+namespace aimodel
+
+priv const DEFAULT_SYSTEM_PROMPT: str =
+    "You are a concise, helpful assistant running inside a Bloodlang agent harness."
+
+priv const DEFAULT_USER_PROMPT: str =
+    "Reply in one short sentence confirming the connection works."
+
+priv const INIT_DIRS: [str; 3] = ["data/notes", "data/briefs", "data/skills"]
+
+priv const STARTER_SKILL_MD: str = """
+# Grounded Research & Citation Discipline
+
+- Always cite exact file names or URLs for every factual claim.
+- Explicitly separate verified facts from open hypotheses or unverified leads.
+- When you notice a recurring topic or a helpful cadence/config adjustment, submit a `propose_toml_edit` or `propose_skill` proposal with a clear rationale rather than asking the user to edit files manually.
+"""
+
+@derive(Eq, Show)
+priv struct UsageMsg { message: str }
+
+// --- Declarative CLI Schema (`@derive(cli.Command)`) ---
+
+@derive(Eq, cli.Command)
+priv enum KernelCmd {
+    /// List stored timestamped Kernels
+    List,
+    /// Extract bullets from a Markdown file and track v1 -> v2 evolutions
+    Sync { @cli.Command(positional: true) path: str },
+    /// Check "have I mentioned something like this before?"
+    Resonate { @cli.Command(positional: true) words: Vec<str> },
+    /// Show the chronological v1 -> v2 -> v3 evolution timeline by Kernel ID or topic
+    Evolve { @cli.Command(positional: true) words: Vec<str> },
+}
+
+@derive(Eq, cli.Command)
+priv enum MindsCmd {
+    /// List all available minds in the local Founding Library
+    List,
+    /// Pull real verbatim passages from historical minds ($0 offline)
+    Ask {
+        @cli.Command(long: "mind") mind: Option<str> = .None
+        @cli.Command(positional: true) words: Vec<str>
+    },
+}
+
+@derive(Copy, Eq, cli.Command)
+priv enum ProposalCmd {
+    /// List pending diff proposals awaiting approval
+    List,
+    /// Atomically apply proposal ID and mark it approved
+    Approve { @cli.Command(positional: true) id: i64 },
+    /// Reject proposal ID
+    Reject { @cli.Command(positional: true) id: i64 },
+}
+
+/// Quiet companion for spoken thought, timestamped Kernels, 35-mind citations, Gifts & your own model.
+@derive(Eq, cli.Command)
+@cli.Command(name: "aimodel", version: "0.2.0")
+priv enum Command {
+    /// Create starter agent.toml, folders, and starter skill
+    Init { @cli.Command(positional: true) config_path: str = "agent.toml" },
+    /// Extract timestamped Kernels, check past-self resonance, or view thought evolution
+    Kernels { @cli.Command(long: "config") config: str = "agent.toml", subcmd: KernelCmd },
+    /// Search verified verbatim passages in neuralnet.blood's 35-mind library ($0 offline)
+    Minds {
+        @cli.Command(long: "config") config: str = "agent.toml"
+        @cli.Command(long: "minds-dir") minds_dir: Option<str> = .None
+        subcmd: MindsCmd
+    },
+    /// Package pruned kernels + optional historical quotes into a shareable Gift
+    Gift {
+        @cli.Command(long: "config") config: str = "agent.toml"
+        @cli.Command(long: "for") recipient: str = ""
+        @cli.Command(long: "mind") mind: Option<str> = .None
+        @cli.Command(long: "out") out_path: Option<str> = .None
+        @cli.Command(positional: true) words: Vec<str>
+    },
+    /// Export pruned kernels & briefs cleanly for neuralnet.blood --personal
+    Export {
+        @cli.Command(long: "config") config: str = "agent.toml"
+        @cli.Command(long: "out") out_dir: str = "data/personal-export"
+    },
+    /// Run one durable Gather beat (and optional Consolidation brief)
+    Beat {
+        @cli.Command(long: "config") config: str = "agent.toml"
+        @cli.Command(long: "watch") watch: Option<str> = .None
+        @cli.Command(long: "out") out: Option<str> = .None
+        @cli.Command(long: "consolidate") consolidate: bool = false
+        @cli.Command(long: "local") use_local: bool = false
+    },
+    /// Run continuous heartbeat & consolidation alarm loop
+    Daemon {
+        @cli.Command(long: "config") config: str = "agent.toml"
+        @cli.Command(long: "poll-secs") poll_secs: u64 = 5
+        @cli.Command(long: "max-ticks") max_ticks: u64 = 0
+        @cli.Command(long: "local") use_local: bool = false
+    },
+    /// Review unified diffs and approve/reject agent proposals
+    Proposals { @cli.Command(long: "config") config: str = "agent.toml", subcmd: ProposalCmd },
+    /// Search durable SQLite briefs & fresh findings
+    Memory {
+        @cli.Command(long: "config") config: str = "agent.toml"
+        @cli.Command(positional: true) words: Vec<str>
+    },
+    /// Inspect or offline-score Flight Recorder traces ($0 API)
+    Replay {
+        @cli.Command(long: "config") config: str = "agent.toml"
+        @cli.Command(positional: true) beat: Option<u64> = .None
+    },
+    /// Open interactive Blood TUI (Brief, Kernels, Proposals, Flight Recorder)
+    Tui { @cli.Command(long: "config") config: str = "agent.toml" },
+    /// Talk 1-on-1 with a pinned Mind or run a quick prompt (supports `--local` Airplane Mode & `--clearness`)
+    Ask {
+        @cli.Command(long: "config") config: str = "agent.toml"
+        @cli.Command(long: "local") use_local: bool = false
+        @cli.Command(long: "mind") mind: Option<str> = .None
+        @cli.Command(long: "clearness") clearness: bool = false
+        @cli.Command(positional: true) words: Vec<str> = []
+    },
+}
+
+// --- Shared Output & Config Helpers ---
+
+priv fn load_ws_cfg(config_path: str, default_model: str) -> harness.adapters.WorkspaceAgentConfig needs { std.sys.Fs, std.sys.Stdio } {
+    if std.sys.Fs.exists(config_path) ?? false {
+        try { return harness.adapters.load_agent_toml(config_path, default_model)? }
+        catch { err => std.sys.Stdio.eprintln("warning: failed to load '$config_path' ($err); using defaults") }
+    }
+    harness.adapters.default_workspace_config(default_model.clone())
+}
+
+priv fn write_joined_or_empty(items: Vec<str>, sep: str, empty_msg: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(if items.is_empty() { "$empty_msg\n" } else { "${std.text.join(items, sep)}\n" })?
+}
+
+priv fn require_query(words: Vec<str>, usage: str) -> str fails { UsageMsg } {
+    let query = std.text.join(words, " ")
+    if query.trim().is_empty() { fail UsageMsg { message: usage.clone() } }
+    query
+}
+
+// --- Straight-Line `?` Subcommand Handlers ---
+
+priv fn run_init(config_path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(config_path)? { std.sys.Fs.write_atomic(config_path, harness.adapters.default_agent_toml())? }
+    for dir in INIT_DIRS { if !std.sys.Fs.exists(dir)? { std.sys.Fs.make_dir_all(dir)? } }
+    let skill_path = "data/skills/grounded-research.md"
+    if !std.sys.Fs.exists(skill_path)? { std.sys.Fs.write_atomic(skill_path, STARTER_SKILL_MD)? }
+    std.sys.Stdio.write_out("Initialized '$config_path', data/notes, data/briefs, and data/skills.\n")?
+}
+
+priv fn run_kernels(subcmd: KernelCmd) needs { store.Store, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails {
+    store.Error, std.sys.IoError, std.Malformed, UsageMsg,
+} {
+    match subcmd {
+        .List => {
+            let lines = [
+                "#${k.id} [v${k.revision_count} ${k.status.as_str()}] (${k.origin}, lived=${k.lived_at_ns / harness.NS_PER_SEC}s)\n  ${k.text}"
+                for k in store.Store.list_kernels(30)?
+            ]
+            write_joined_or_empty(lines, "\n", "No kernels stored yet. Run `aimodel kernels sync <file.md>`.")?
+        },
+        .Sync { path } => {
+            let s = store.Store.sync_kernels(path, std.sys.Fs.read_text(path)?, std.sys.Clock.now())?
+            std.sys.Stdio.write_out("Synced '$path': +${s.inserted} new, ~${s.evolved} evolved, ${s.unchanged} unchanged.\n")?
+        },
+        .Resonate { words } => {
+            let query = require_query(words, "resonate requires a query")?
+            let blocks = [
+                "[kernel #${h.kernel_id} v${h.revision_count} | ${h.origin} | score=${h.score} | terms: ${std.text.join(h.shared_terms, ", ")}]\n  ${h.text}"
+                for h in store.Store.find_resonant_kernels(query, .None, 8)?
+            ]
+            write_joined_or_empty(blocks, "\n\n", "No past kernels resonated with '$query'.")?
+        },
+        .Evolve { words } => {
+            if words.is_empty() { fail UsageMsg { message: "evolve requires a kernel ID or query" } }
+            let id = if words.len() == 1 { std.num.parse_i64(words[0]) ?? 0 } else { 0 }
+            if id > 0 {
+                let k = store.Store.get_kernel(id)?
+                let revs = store.Store.list_kernel_revisions(id)?
+                std.sys.Stdio.write_out("${harness.adapters.render_evolution_timeline(k, revs)}\n")?
+                return
+            }
+            let query = std.text.join(words, " ")
+            let sections: Vec<str> = []
+            for h in store.Store.find_resonant_kernels(query, .None, 4)? {
+                sections.push(harness.adapters.render_evolution_timeline(store.Store.get_kernel(h.kernel_id)?, store.Store.list_kernel_revisions(h.kernel_id)?))
+            }
+            write_joined_or_empty(sections, "\n---\n\n", "No kernels found matching '$query'.")?
+        },
+    }
+}
+
+priv fn run_minds(minds_dir: str, subcmd: MindsCmd) needs { std.sys.Fs, std.sys.Stdio } fails { store.Error, std.sys.IoError, UsageMsg } {
+    match subcmd {
+        .List => {
+            let minds = store.list_available_minds(minds_dir)?
+            std.sys.Stdio.write_out(if minds.is_empty() {
+                "No mind databases found in '$minds_dir'.\n"
+            } else {
+                "Available minds (${minds.len()}) in $minds_dir:\n  ${std.text.join(minds, ", ")}\n"
+            })?
+        },
+        .Ask { mind, words } => {
+            let query = require_query(words, "minds ask requires a query")?
+            let blocks = [
+                "=== ${p.mind_id} — ${p.author} (${p.work_title}, ${p.section}, para #${p.para_idx}) ===\n\"${p.snippet}\""
+                for p in store.search_mind_library(minds_dir, query, mind, 5)?
+            ]
+            write_joined_or_empty(blocks, "\n\n", "No matching verbatim passages found for '$query'.")?
+        },
+    }
+}
+
+priv fn run_gift(minds_dir: str, topic: str, recipient: str, mind: Option<str>, out_path: Option<str>) needs {
+    store.Store, std.sys.Fs, std.sys.Stdio,
+} fails { store.Error, std.sys.IoError, UsageMsg } {
+    if topic.trim().is_empty() { fail UsageMsg { message: "gift requires a topic" } }
+    let kernels = store.Store.find_resonant_kernels(topic, .None, 8)?
+    let passages = try { store.search_mind_library(minds_dir, topic, mind, 3)? } catch {
+        err => { std.sys.Stdio.eprintln("warning: mind library unavailable ($err)"); [] },
+    }
+    let rendered = harness.adapters.render_gift_markdown(recipient, topic, kernels, passages)
+    if out_path is .Some(path) {
+        std.sys.Fs.write_atomic(path, rendered)?
+        std.sys.Stdio.write_out("Wrote Gift to '$path' (${kernels.len()} kernel(s), ${passages.len()} passage(s)).\n")?
+    } else {
+        std.sys.Stdio.write_out("$rendered\n")?
+    }
+}
+
+priv fn run_export(out_dir: str) needs { store.Store, std.sys.Fs, std.sys.Stdio } fails { store.Error, std.sys.IoError } {
+    let r = harness.adapters.export_personal_corpus(out_dir, store.Store.list_kernels(100_000)?, store.Store.list_recent_briefs(2000)?)?
+    std.sys.Stdio.write_out("Exported ${r.kernel_count} pruned kernel(s) and ${r.brief_count} brief(s):\n  Markdown: ${r.markdown_path}\n  JSONL:    ${r.jsonl_path}\n")?
+}
+
+priv fn run_proposals(subcmd: ProposalCmd) needs { store.Store, std.sys.Fs, std.sys.Stdio } fails {
+    store.Error, harness.Error, std.sys.IoError, UsageMsg,
+} {
+    match subcmd {
+        .List => {
+            let blocks = [
+                "=== Proposal #${p.id} (${p.kind.as_str()}) -> ${p.target} ===\nRationale: ${p.rationale}\n${p.diff_text}"
+                for p in store.Store.list_proposals(true)?
+            ]
+            write_joined_or_empty(blocks, "\n\n", "No pending proposals.")?
+        },
+        .Approve { id } => {
+            if id <= 0 { fail UsageMsg { message: "proposal ID must be positive" } }
+            harness.adapters.apply_proposal(".", store.Store.get_proposal(id)?)?
+            store.Store.set_proposal_status(id, .Approved)?
+            std.sys.Stdio.write_out("Approved and atomically applied proposal #$id.\n")?
+        },
+        .Reject { id } => {
+            if id <= 0 { fail UsageMsg { message: "proposal ID must be positive" } }
+            store.Store.set_proposal_status(id, .Rejected)?
+            std.sys.Stdio.write_out("Rejected proposal #$id.\n")?
+        },
+    }
+}
+
+priv fn run_memory(words: Vec<str>) needs { store.Store, std.sys.Stdio } fails { store.Error, std.sys.IoError, UsageMsg } {
+    let query = require_query(words, "memory requires a search query")?
+    let blocks = ["[${h.source_kind} #${h.id}] ${h.title_or_origin} (score=${h.score})\n${h.snippet}" for h in store.Store.search_memory(query, 8)?]
+    write_joined_or_empty(blocks, "\n\n", "No memory hits for '$query'.")?
+}
+
+priv fn run_replay(beat_opt: Option<u64>) needs { store.Store, std.sys.Stdio } fails { store.Error, eval.Error, llm.Error, std.sys.IoError } {
+    match beat_opt {
+        .None => {
+            let lines = ["trace #${t.id}  beat=${t.beat_number}  phase=${t.phase}  model=${t.model}  tokens=${t.tokens_used}" for t in store.Store.list_traces(20)?]
+            write_joined_or_empty(lines, "\n", "No Flight Recorder traces recorded yet.")?
+        },
+        .Some(beat_num) => {
+            let res = eval.score_recorded_beat(beat_num, [.MinLen { bytes: 20 }, .NoCircuitTrip])?
+            let verdict = if res.passed { "PASS" } else { "FAIL" }
+            std.sys.Stdio.write_out("Offline Flight Recorder Replay (${res.id}) -> $verdict (${res.tokens_used} tokens)\n---\n${res.output}\n")?
+        },
+    }
+}
+
+priv fn build_ask_system_prompt(
+    minds_dir: str,
+    mind: Option<str>,
+    clearness: bool,
+    prompt: str,
+) -> str needs { std.sys.Fs } {
+    let base: str = if clearness {
+        "QUAKER CLEARNESS MODE: Give ZERO praise, ZERO flattery, ZERO advice, and ZERO leading 'Have you tried...?' suggestions. Ask only 2-4 honest, open, incisive questions to which you do not already know the answer, helping the speaker discover their own clarity."
+    } else if mind is .Some(m) {
+        "You are thinking alongside the user in the grounded voice and conceptual lens of `$m`. Never flatter or use generic assistant templates. Never invent quotes—only quote verbatim from the Verified Witnesses below, and actively push back on blind spots."
+    } else {
+        DEFAULT_SYSTEM_PROMPT.clone()
+    }
+    if mind is .Some(m) {
+        let passages = (try { store.search_mind_library(minds_dir, prompt, .Some(m.clone()), 3)? }).ok() ?? []
+        if !passages.is_empty() {
+            let out = std.bytes.Bytes.with_capacity(512)
+            out.push_str("$base\n\nVerified Verbatim Witnesses (`$m`):\n")
+            for p in passages {
+                out.push_str("- [${p.work_title} — ${p.section}]: \"${p.snippet}\"\n")
+            }
+            return out.to_str() ?? base
+        }
+    }
+    base
+}
+
+priv fn run_prompt_with_system(move model: str, move system: str, move prompt: str) -> str needs { llm.Llm, std.sys.Stdio } fails { llm.Error } {
+    let resp = llm.ask_with_system(move model, move system, move prompt)?
+    if resp.usage is .Some(u) {
+        std.sys.Stdio.eprintln("[llm] model=${resp.model} tokens=${u.total_tokens} (in=${u.prompt_tokens}, out=${u.completion_tokens})")
+    }
+    resp.message.content().to_owned()
+}
+
+priv fn run_prompt(move model: str, move prompt: str) -> str needs { llm.Llm, std.sys.Stdio } fails { llm.Error } {
+    run_prompt_with_system(move model, DEFAULT_SYSTEM_PROMPT.clone(), move prompt)?
+}
+
+@derive(Copy, Eq)
+priv enum AgentRunMode { SingleBeat { consolidate: bool }, Daemon { poll_secs: u64, max_ticks: u64 } }
+
+priv fn run_live_agent(config: str, move watch: Option<str>, move out: Option<str>, mode: AgentRunMode, use_local: bool) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client,
+} fails { harness.Error, store.Error, llm.Error, std.sys.IoError } {
+    if use_local {
+        let lcfg = llm.local.Config.from_env_and_dotenv(".env")?
+        let ws_cfg = load_ws_cfg(config, lcfg.default_model)
+        if move watch is .Some(w) { ws_cfg.watch_dir = w }
+        if move out is .Some(o) { ws_cfg.out_dir = o }
+        let db_path = ws_cfg.db_path.clone()
+        let agent_name = ws_cfg.agent.name.clone()
+        std.sys.Stdio.eprintln("[offline] Airplane Mode active via ${lcfg.base_url} (model=${lcfg.default_model})")
+        provide { store.Store.Open(.Sqlite(move db_path)), llm.local.Local(move lcfg), harness.Llm.FlightRecorder(move agent_name) } {
+            run_agent(move ws_cfg, mode)?
+        }
+        return
+    }
+    let cfg = llm.http.ProviderConfig.from_env_and_dotenv(".env")?
+    let ws_cfg = load_ws_cfg(config, cfg.default_model)
+    if move watch is .Some(w) { ws_cfg.watch_dir = w }
+    if move out is .Some(o) { ws_cfg.out_dir = o }
+    let db_path = ws_cfg.db_path.clone()
+    let agent_name = ws_cfg.agent.name.clone()
+    provide { store.Store.Open(.Sqlite(move db_path)), llm.http.OpenCode(move cfg), harness.Llm.FlightRecorder(move agent_name) } {
+        run_agent(move ws_cfg, mode)?
+    }
+}
+
+priv fn run_agent(move ws_cfg: harness.adapters.WorkspaceAgentConfig, mode: AgentRunMode) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Stdio, store.Store, http.Client, llm.Llm,
+} fails { harness.Error, store.Error, llm.Error, std.sys.IoError } {
+    let harness.adapters.WorkspaceAgentConfig { agent, watch_dir, out_dir, skills_dir, minds_dir, .. } = move ws_cfg
+    let agent_name = agent.name.clone()
+    let state = harness.load_or_init_state(move agent, std.sys.Clock.now())?
+    let store_tools_cfg = harness.adapters.StoreToolsConfig { root_dir: ".", agent_name, skills_rel_dir: skills_dir.clone() }
+    if mode is .Daemon { .. } {
+        std.sys.Stdio.eprintln("[daemon] started '${state.config.name}' watching '$watch_dir' (gather=${state.config.schedule.gather_interval_secs}s, consolidate=${state.config.schedule.consolidate_interval_secs}s)")
+    }
+
+    provide {
+        harness.adapters.FolderSource(move watch_dir),
+        harness.Tools.Empty,
+        harness.adapters.FileTools(".", false),
+        harness.adapters.WebTools,
+        harness.adapters.StoreTools(move store_tools_cfg),
+        harness.adapters.MindMemoryTools(move minds_dir),
+        harness.adapters.FilesSink(out_dir.clone()),
+    } {
+        match mode {
+            .SingleBeat { consolidate } => {
+                let skills_prompt = harness.adapters.format_skills_prompt(harness.adapters.load_skills(skills_dir))
+                if harness.run_gather_now(mut state, skills_prompt)? is .Gathered { status, observations_seen, .. } {
+                    std.sys.Stdio.eprintln("[beat #${status.beat_number}] saw $observations_seen file(s): ${status.note}")
+                }
+                if consolidate {
+                    if harness.run_consolidate_now(mut state, skills_prompt)? is .Consolidated { brief, .. } {
+                        std.sys.Stdio.eprintln("[brief] wrote $out_dir/latest-brief.md (${brief.finding_count} findings)")
+                        std.sys.Stdio.write_out("${brief.markdown}\n")?
+                    }
+                }
+            },
+            .Daemon { poll_secs, max_ticks } => {
+                let ticks: u64 = 0
+                let sleep_ns = (if poll_secs == 0 { 1 } else { poll_secs }).to_i64() * 1_000_000_000
+                loop {
+                    let skills_prompt = if harness.is_tick_due(state, std.sys.Clock.now())? {
+                        harness.adapters.format_skills_prompt(harness.adapters.load_skills(skills_dir))
+                    } else { "" }
+                    match harness.tick(mut state, skills_prompt)? {
+                        .Idle { .. } => (),
+                        .Gathered { status, observations_seen, .. } => std.sys.Stdio.eprintln("[beat #${status.beat_number}] gather ($observations_seen obs): ${status.note}"),
+                        .Consolidated { status, brief } => std.sys.Stdio.eprintln("[beat #${status.beat_number}] brief delivered: ${brief.title} (${brief.finding_count} findings)"),
+                    }
+                    ticks += 1
+                    if max_ticks > 0 && ticks >= max_ticks { return }
+                    std.sys.Clock.sleep(std.time.Duration { ns: sleep_ns })
+                }
+            },
+        }
+    }
+}
+
+priv fn store_config_of(cmd: Command) -> view str {
+    match cmd {
+        .Kernels { config, .. } | .Gift { config, .. } | .Export { config, .. }
+        | .Proposals { config, .. } | .Memory { config, .. } | .Replay { config, .. }
+        | .Tui { config } => config,
+        _ => "agent.toml",
+    }
+}
+
+priv fn dispatch(move cmd: Command) -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client,
+    std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys,
+} fails { store.Error, harness.Error, llm.Error, eval.Error, std.sys.IoError, std.Malformed, UsageMsg } {
+    match cmd {
+        .Init { .. } | .Minds { .. } | .Ask { .. } | .Beat { .. } | .Daemon { .. } => {
+            match move cmd {
+                .Init { config_path } => run_init(config_path)?,
+                .Minds { config, minds_dir, subcmd } => {
+                    let ws_cfg = load_ws_cfg(config, llm.http.DEFAULT_OPENCODE_MODEL)
+                    run_minds(minds_dir ?? ws_cfg.minds_dir, subcmd)?
+                },
+                .Ask { config, use_local, mind, clearness, words } => {
+                    let prompt = if words.is_empty() { DEFAULT_USER_PROMPT } else { std.text.join(words, " ") }
+                    let ws_cfg = load_ws_cfg(config, llm.local.DEFAULT_LOCAL_MODEL)
+                    let system = build_ask_system_prompt(ws_cfg.minds_dir, mind, clearness, prompt)
+                    if use_local {
+                        let lcfg = llm.local.Config.from_env_and_dotenv(".env")?
+                        let model = lcfg.default_model.clone()
+                        provide { llm.local.Local(move lcfg) } {
+                            std.sys.Stdio.write_out("${run_prompt_with_system(move model, move system, move prompt)?}\n")?
+                        }
+                    } else {
+                        let pcfg = llm.http.ProviderConfig.from_env_and_dotenv(".env")?
+                        let model = pcfg.default_model.clone()
+                        provide { llm.http.OpenCode(move pcfg) } {
+                            std.sys.Stdio.write_out("${run_prompt_with_system(move model, move system, move prompt)?}\n")?
+                        }
+                    }
+                },
+                .Beat { config, watch, out, consolidate, use_local } => run_live_agent(config, move watch, move out, .SingleBeat { consolidate }, use_local)?,
+                .Daemon { config, poll_secs, max_ticks, use_local } => run_live_agent(config, .None, .None, .Daemon { poll_secs, max_ticks }, use_local)?,
+                _ => (),
+            }
+            return 0
+        },
+        _ => (),
+    }
+
+    let ws_cfg = load_ws_cfg(store_config_of(cmd), llm.http.DEFAULT_OPENCODE_MODEL)
+    let db_path = ws_cfg.db_path.clone()
+    provide { store.Store.Open(.Sqlite(move db_path)) } {
+        match move cmd {
+            .Kernels { subcmd, .. } => { run_kernels(subcmd)?; 0 },
+            .Gift { recipient, mind, out_path, words, .. } => { run_gift(ws_cfg.minds_dir, std.text.join(words, " "), recipient, mind, out_path)?; 0 },
+            .Export { out_dir, .. } => { run_export(out_dir)?; 0 },
+            .Proposals { subcmd, .. } => { run_proposals(subcmd)?; 0 },
+            .Memory { words, .. } => { run_memory(words)?; 0 },
+            .Replay { beat, .. } => { run_replay(beat)?; 0 },
+            .Tui { .. } => run_tui_dashboard(move ws_cfg),
+            _ => 0,
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        cli.run<Command> { cmd =>
+            try { dispatch(move cmd)? } catch {
+                store.Error.Sql { message } | store.Error.Codec { message } => { std.sys.Stdio.eprintln("store error: $message"); 1 },
+                store.Error.NotFound { entity, id } => { std.sys.Stdio.eprintln("$entity #$id not found"); 1 },
+                harness.Error.Source { message } | harness.Error.Sink { message } | harness.Error.Io { message } | harness.Error.InvalidConfig { message } => { std.sys.Stdio.eprintln("harness error: $message"); 1 },
+                llm.Error.Config { message } => {
+                    std.sys.Stdio.eprintln("config error: $message")
+                    std.sys.Stdio.eprintln("hint: copy .env.example to .env and set OPENCODE_API_KEY")
+                    1
+                },
+                llm.Error.Transport { message } | llm.Error.Protocol { message } => { std.sys.Stdio.eprintln("llm error: $message"); 1 },
+                llm.Error.HttpStatus { status, body } => { std.sys.Stdio.eprintln("llm HTTP $status: $body"); 1 },
+                llm.Error.MockExhausted => { std.sys.Stdio.eprintln("mock llm replies exhausted"); 1 },
+                eval.Error.EmptyBeat { beat_number } => { std.sys.Stdio.eprintln("no recorded traces for beat #$beat_number"); 1 },
+                std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("io error ($path): $kind"); 1 },
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("error: file is not valid UTF-8"); 1 },
+                UsageMsg { message } => { std.sys.Stdio.eprintln("error: $message"); 1 },
+            }
+        }
+    }
+}
+
+test "derived cli.Command parses subcommands and rejects invalid flags" {
+    assert cli.parse<Command>(["init", "my.toml"])? == .Init { config_path: "my.toml" }
+    assert cli.parse<Command>(["proposals", "approve", "4"])? == .Proposals { config: "agent.toml", subcmd: .Approve { id: 4 } }
+    assert cli.parse<Command>(["kernels", "sync", "meditative-endgame.md"])? == .Kernels { config: "agent.toml", subcmd: .Sync { path: "meditative-endgame.md" } }
+    assert cli.parse<Command>(["minds", "ask", "--mind", "spinoza", "freedom", "agency"])? == .Minds { config: "agent.toml", minds_dir: .None, subcmd: .Ask { mind: .Some("spinoza"), words: ["freedom", "agency"] } }
+    assert cli.parse<Command>(["gift", "--for", "Mom", "walking", "meditation"])? == .Gift { config: "agent.toml", recipient: "Mom", mind: .None, out_path: .None, words: ["walking", "meditation"] }
+    assert cli.parse<Command>(["ask", "--local", "--mind", "leibniz", "--clearness", "what", "is", "perspective"])? == .Ask { config: "agent.toml", use_local: true, mind: .Some("leibniz"), clearness: true, words: ["what", "is", "perspective"] }
+    assert (try cli.parse<Command>(["proposals", "approve", "not-a-num"])).is_err()
+}
+
+test "run_prompt works against mock llm without network" {
+    let scripted = llm.ChatResponse { id: "mock-1", model: "kimi-k3", message: .Assistant { content: "Connection confirmed!" }, finish_reason: .Some("stop") }
+    provide { std.sys.Host, llm.Llm.Mock([move scripted]) } {
+        assert run_prompt("kimi-k3", "hello")? == "Connection confirmed!"
+    }
+}
