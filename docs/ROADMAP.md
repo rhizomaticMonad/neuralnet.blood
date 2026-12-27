@@ -15,6 +15,7 @@ A100 + 16 GB MacBook workflow.
 | **`v0.6` -> `v0.8` (2026 Architecture Lab)** | Analytical BPTT + `gradcheck` for May 2026 `GatedDeltaNet-2`, our decoupled `SurpriseGDN2`, Oct 2026 `InfiLoop`, `LLM-JEPA`, `GradAccum (batch=8)`, 6-way fair championship + 2×2 causal factorial ablation (`78` runs in `runs.jsonl`). | `GDN2 + InfiLoop + JEPA (1-L × 2, 9.3K params)` beats 2-L `CausalGQA (12.6K)` on all 3 tasks; **`+32.9%` super-additive synergy** & `11×` lower variance on 32-tok boilerplate recall! |
 | **`v0.8` (16 GB Local-Agent Toolkit)** | Constrained RFC-8259 JSON Grammar FSM (`grammar.blood`) + `Q4_0` 4-bit block quantization & model audit (`quant.blood`) + A100 scaling harness (`colab/scale_a100.py`). | `100/100` valid JSON under random noise; `6.17×` weight compression with `0.9851` logit cosine sim & `95.5%` top-1 match; `29/29` tests, `0` lint findings. |
 | **`Founding Library v1` (`minds/`)** | Pure-stdlib pipeline (Project Gutenberg + Sefaria Public Domain + `--personal`), 7-Point Hygiene Auditor, `memory.sqlite` FTS5, and annotated `minds/LIBRARY.md`. | **35 minds & sacred texts** · **80 works** · **7.50M clean words (~9.90M BPE tokens)** · **91,991 passages** · `6.67 MB` non-author junk stripped · **0 boilerplate leaks**. |
+| **`v0.9` -> `v1.0` (A100 Run #1 + Pure-Blood `.mind` Spine)** | Completed first Colab A100 4-Mind Council run (`dubois`, `jung`, `marcus_aurelius`, `harper` — logged as `EXP-005`/`EXP-006`); fixed Run #1 fiction-bleed & flat routing; promoted Blood to the local center of gravity (`mind.blood`, `peft_mlx.blood`, `corpus.blood`, `mind_tests.blood`) with single-file `.mind` SQLite cartridges, compiler-enforced Data Diode (no `.Net` cap), Witness Gate, and `15.1×` faster native auditor. | `harper` anti-contamination proof (`-58.8%` PPL, `0` corporate leaks); `38/38` Blood tests passing, `0` lint, `0` dead code; `26 ms` zero-RAM routing; `PEFT->MLX` parity verified in pure Blood. |
 
 ---
 
@@ -60,8 +61,13 @@ and the `aimodel.blood` voice-note studio never tangle together.
 
 ---
 
-## Immediate Next Actions (Next Session)
+## Immediate Next Actions
 
-1. **Test `colab/scale_a100.py --scale small`** on Google Colab Ultra A100 and log `EXP-005` in `RESEARCH_LOG.md`.
-2. **Choose our first Vertical-Slice Mind** (`jung`, `dubois`, or `marcus_aurelius`) + **shared 4B–8B MacBook-friendly base model**, and build `colab/train_mind.py` + the Stage-2 Active Reading / Socratic SFT pipeline.
-3. **Run Gate B3** (blind 15-prompt comparison on [eval/golden_prompts.json](file:///home/jordan-unix/code/neuralnet.blood/eval/golden_prompts.json)) before scaling the cartridge factory across all 35 minds.
+See [VISION.md](file:///home/jordan-unix/code/neuralnet.blood/VISION.md) for the complete North Star philosophy (Authored Alignment, the 3 Levels of Offline Usability, and the 2-Shelf Inner Table curation).
+
+1. **Expand & Audit the Active Inner Table (`minds/`):** Add the missing high-contrast voices (Leibniz, Bhagavad Gita, Dhammapada, Santayana, Blake, Keats, Leonardo da Vinci, Van Gogh, Oscar Wilde, Sun Tzu, Machiavelli) and pass the 7-Point Auditor with `0` leaks.
+2. **Colab A100 Run #2 (Clean Re-Train + Poets & Track A Chunkwise `GDN2`):**
+   - Run the upgraded fiction-free, sharp-routing `colab/train_mind.py` + `colab/council_arrow.py` on our starter roster + flagship poets (`dickinson`, `whitman`, `blake`) and pack single-file `.mind` cartridges.
+   - Re-run `colab/scale_a100.py --scale small` with exact block-parallel `_gdn2_chunkwise` to test `gdn2_infiloop_jepa` vs `causal_gqa`.
+3. **Cut the Cord (Offline MacBook `Llm.Local` Bridge into `../aimodel.blood`):**
+   - Convert trained adapters with pure Blood (`blood run --release -- mind convert-mlx`), serve locally on Apple Silicon via `mlx-lm` (~5 GB RAM, Pinned Solo + Arrow Council), and wire `Llm.Local` into `../aimodel.blood`.

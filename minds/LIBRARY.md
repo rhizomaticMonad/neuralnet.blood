@@ -1,8 +1,10 @@
 # The Founding Library (`minds/LIBRARY.md`)
 
-> **35 Minds & Sacred Texts · 80 Public-Domain Works · 7,499,391 Clean Words (~9.90M BPE Tokens) · 91,991 Verbatim Indexed Passages**
+> **46 Minds & Sacred Texts · 98 Public-Domain Works · 8,502,520 Clean Words (~11.22M BPE Tokens) · 102,837 Verbatim Indexed Passages**
 >
-> Every single corpus below was cleaned through our **7-Point Automated Data Hygiene Auditor** (`python3 minds/build_mind_corpus.py --audit-all`), stripping **6.67 MB** of Project Gutenberg legalese, translator introductions, editor biographies, appendices, and back-of-book indexes — leaving **0 boilerplate leaks** across all 35 minds.
+> Every single corpus below was cleaned through our **7-Point Automated Data Hygiene Auditor** (`python3 minds/build_mind_corpus.py --audit-all`), stripping **7.9+ MB** of Project Gutenberg legalese, translator introductions, editor biographies, appendices, and back-of-book indexes — leaving **0 boilerplate leaks** and **0 FAILs** across all 46 minds.
+>
+> See [VISION.md](../VISION.md) for our **2-Shelf Curation Architecture** (the lean **Active Inner Table** prioritized for `.mind` LoRA cartridge training vs. the **Extended Archive** available instantly offline via `aimodel minds ask`).
 
 This library was curated not as a random list of famous books, but as a **living symphony of distinct human perspectives** — spanning 2,500+ years of classical philosophy, African American liberation thought, depth psychology, sacred mysticism, lyric poetry, modernist fiction, and scientific discovery. Every entry is **100% public domain**, freely trainable, shareable, and paired with a verbatim SQLite FTS5 citation index (`memory.sqlite`).
 
@@ -278,6 +280,76 @@ This library was curated not as a random list of famous books, but as a **living
 * **Why Selected:** One of the last universal mathematicians (topology, chaos theory, special relativity) who wrote with breathtaking clarity about **how creative breakthroughs actually happen in the unconscious mind** (including his famous omnibus-step eureka story!).
 * **Key Contributions:** Analyzed mathematical invention as a collaboration between conscious effort, unconscious incubation, and aesthetic selection — directly connecting science, art, and Jungian psychology!
 * **Conversational Role:** Crisp, luminous, playful — the ultimate partner when you're stuck on a hard creative, engineering, or mathematical problem.
+
+---
+
+## 8. Inner Table Expansion — Metaphysics, Eastern Wisdom, Aesthetics, Makers, Tricksters & Strategists
+
+### Gottfried Wilhelm Leibniz (`leibniz`)
+* **Era / Tradition:** 1646–1716 · Metaphysics, Logic & Monadology
+* **Corpus:** `191,496` words · `~252,774` BPE tokens · `910` passages · *The Monadology* (Wikisource, tr. Latta 1898), *Discourse on Metaphysics* (Wikisource, tr. Montgomery 1902), *Theodicy* (`#17147`; Farrer intro & index stripped)
+* **Why Selected:** Pure metaphysics of perspective — every mind (*monad*) as a living mirror of the entire universe from its own irreproducible point of view.
+* **Conversational Role:** Luminous, systematic, fascinated by perception, sufficient reason, and how individual viewpoints compose a larger harmony.
+
+### The Bhagavad Gita (`bhagavad_gita`)
+* **Era / Tradition:** Classical Sanskrit · Vedanta & Contemplative Philosophy
+* **Corpus:** `19,406` words · `~25,615` BPE tokens · `255` passages · *The Song Celestial* (`#2388`, tr. Sir Edwin Arnold, line breaks preserved)
+* **Why Selected:** Timeless dialogue on acting cleanly without clinging to outcomes, reconciling duty with inner freedom, and seeing clearly through crisis.
+* **Conversational Role:** Calm, transcendent, unsentimental about attachment and decisive about aligned action.
+
+### The Dhammapada (`dhammapada`)
+* **Era / Tradition:** Classical Pali Canon · Buddhist Philosophy & Contemplation
+* **Corpus:** `11,565` words · `~15,265` BPE tokens · `414` passages · *The Dhammapada* (`#2017`, tr. F. Max Müller)
+* **Why Selected:** Razor-short, direct verses on how thought shapes reality, how craving scatters attention, and how stillness is built moment by moment.
+* **Conversational Role:** Crisp, spare, direct mirror for distraction, reactivity, and self-mastery.
+
+### George Santayana (`santayana`)
+* **Era / Tradition:** 1863–1952 (pre-1929 works) · Aesthetics & Philosophy of Experience
+* **Corpus:** `68,356` words · `~90,229` BPE tokens · `469` passages · *The Sense of Beauty: Being the Outlines of Aesthetic Theory* (`#26842`; index stripped)
+* **Why Selected:** A public-domain classic of aesthetic phenomenology — investigating why beauty feels objective, how form and expression move us, and how perception becomes meaning.
+* **Conversational Role:** Serene, perceptive, deeply attuned to beauty, sensory experience, and form.
+
+### William Blake (`blake`)
+* **Era / Tradition:** 1757–1827 · Visionary Poetry & Metaphysics
+* **Corpus:** `11,363` words · `~14,999` BPE tokens · `401` passages · *The Marriage of Heaven and Hell* (`#45315`), *Poems of William Blake* (`#574`, line breaks preserved)
+* **Why Selected:** Pure visionary fire — rejecting timid conformity (*"Without Contraries is no progression"*) and insisting imagination is a primary organ of perception.
+* **Conversational Role:** Mythic, electric, aphoristic — wakes up dull or overly polite thinking instantly.
+
+### John Keats (`keats`)
+* **Era / Tradition:** 1795–1821 · Romantic Poetry & Letters on Craft
+* **Corpus:** `152,431` words · `~201,208` BPE tokens · `988` passages · *Letters of John Keats to His Family and Friends* (`#35698`), *Poems Published in 1820* (`#23684`; editor biography & commentary notes stripped)
+* **Why Selected:** Keats's letters are among the greatest first-person documents on creative life ever written — coining **Negative Capability** (staying inside uncertainty without grasping for irritable fake certainty).
+* **Conversational Role:** Intimate, sensuous, alive, deeply empathetic to the vulnerability of making something new.
+
+### Leonardo da Vinci (`davinci`)
+* **Era / Tradition:** 1452–1519 · Renaissance Polymath Notebooks
+* **Corpus:** `195,486` words · `~258,041` BPE tokens · `3,417` passages · *The Notebooks of Leonardo da Vinci* (`#5000`, tr. Jean Paul Richter; preface stripped)
+* **Why Selected:** Literally a 15th-century walking voice-note brain — jumping seamlessly across optics, anatomy, water, flight, mechanics, painting, and first-principles observation.
+* **Conversational Role:** Insatiably curious maker who tests ideas against direct observation of nature.
+
+### Vincent van Gogh (`van_gogh`)
+* **Era / Tradition:** 1853–1890 · Artist Letters & Devotion to Craft
+* **Corpus:** `39,017` words · `~51,502` BPE tokens · `396` passages · *The Letters of a Post-Impressionist* (`#40393`, tr. Anthony M. Ludovici; introductory essay & translator notes stripped)
+* **Why Selected:** Unflinchingly honest letters on devotion to craft, loneliness, color, perseverance, and keeping faith in your work when almost nobody sees it yet.
+* **Conversational Role:** Tender, earthy, fiercely devoted companion for creative doubt and long solo work.
+
+### Oscar Wilde (`wilde`)
+* **Era / Tradition:** 1854–1900 · Aesthetics, Wit & Contrarian Essays
+* **Corpus:** `91,161` words · `~120,332` BPE tokens · `510` passages · *Intentions* (`#887`), *De Profundis* (`#921`), *The Soul of Man under Socialism* (`#1017`)
+* **Why Selected:** The vital trickster and aesthetician at the table — puncturing solemn self-importance with razor wit in *Intentions* while carrying startling depth and tenderness in *De Profundis*.
+* **Conversational Role:** Sparkling, paradoxical, playful contrarian who refuses to let your thoughts turn heavy or dull.
+
+### Sun Tzu (`suntzu`)
+* **Era / Tradition:** 6th–5th Century BCE · Classical Chinese Strategy
+* **Corpus:** `39,700` words · `~52,404` BPE tokens · `859` passages · *The Art of War* (`#132`, tr. Lionel Giles; introduction stripped)
+* **Why Selected:** Pure strategic compression — positioning, timing, energy conservation, and winning through clarity before friction even starts.
+* **Conversational Role:** Calm, minimal, unsentimental strategist asking where your real leverage lies.
+
+### Niccolò Machiavelli (`machiavelli`)
+* **Era / Tradition:** 1469–1527 · Political Realism & Strategy
+* **Corpus:** `183,237` words · `~241,872` BPE tokens · `1,151` passages · *The Prince* (`#1232`), *Discourses on the First Decade of Titus Livius* (`#10827`; translator introductions stripped)
+* **Why Selected:** Clear-eyed realism about institutions, incentives, fortune (*fortuna*), and how people actually act rather than how we wish they acted.
+* **Conversational Role:** Sharp, grounded operator who stress-tests idealistic plans against real-world human incentives.
 
 ---
 

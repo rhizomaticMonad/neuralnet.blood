@@ -41,7 +41,8 @@ blood run --release -- train README.md 150 my_model.safetensors
 | **Constrained JSON Grammar (`grammar.blood`)** | **`100/100` (100%) RFC-8259 valid JSON** even under pure random Gaussian logits |
 | **4-Bit Block Quantization (`quant.blood`)** | **`6.17×` weight compression** (`0.9851` logit cosine sim, `95.5%` top-1 match) |
 | **2026 Championship Winner (`9,257` params)** | **`GDN2 + InfiLoop + JEPA (1-L × 2)` beats 2-L `CausalGQA` (`12,624` params) on all 3 tasks** (`+32.9%` super-additive synergy on 32-token boilerplate recall!) |
-| **Quality Gate** | **29/29 tests passing · `blood check` clean · `0` lint findings** |
+| **Quality Gate** | **39/39 tests passing · `blood check` clean · `0` lint findings · `0` dead code** |
+| **Native `.mind` Spine (`mind.blood`, `peft_mlx.blood`)** | **15.1× faster** corpus auditor (`47.9 ms` vs `722.5 ms` Python), **`26 ms` zero-RAM routing**, compiler-enforced Privacy Data Diode (no `.Net` cap) |
 
 See [RESEARCH_LOG.md](RESEARCH_LOG.md) for the complete, unspun multi-seed tables, causal ablations, and honest limitations.
 
@@ -65,15 +66,19 @@ See [RESEARCH_LOG.md](RESEARCH_LOG.md) for the complete, unspun multi-seed table
 | `experiment.blood` | Strictly held-out `MQAR-Noise`, `RULER-VT`, and `MQAR-Boilerplate` benchmarks + private `runs.jsonl` ledger |
 | `grammar.blood` | Deterministic RFC-8259 JSON FSM logit masker for `CharTokenizer` & `CompactBpe` (0% invalid tool calls) |
 | `quant.blood` | `Q4_0` (block-32) symmetric 4-bit quantization, direct `linear_q4_into` matmul, and end-to-end model audit |
-| `main.blood` | CLI (`default` Discovery Lab, `bench`, `ablate`, `train`) |
-| `neuralnet_tests.blood` | 29 unit tests, finite-difference gradchecks, zero-alloc `@budget` proofs, and fuzz/stress checks |
+| `main.blood` | CLI (`default` Discovery Lab, `bench`, `ablate`, `train`, `mind pack|inspect|route|query|audit|personal|convert-mlx|verify-quotes|replay|bagit|sync|ram-check`) |
+| `mind.blood` | Native `bsqlite` single-file `.mind` cartridge spine, compiler-enforced Privacy Data Diode, genre-aware Witness retriever, Zero-RAM semantic router, Witness vs. Scholion citation gate, 16 GB MacBook RAM governor & BagIt export |
+| `peft_mlx.blood` | Pure-Blood `PEFT -> Apple Silicon MLX` LoRA Safetensors converter with F32 parity verification |
+| `corpus.blood` | `15.1×` faster native 7-Point Corpus Hygiene Auditor & private `--personal` cartridge builder |
+| `neuralnet_tests.blood` & `mind_tests.blood` | 38 unit tests, finite-difference gradchecks, zero-alloc `@budget` proofs, Data Diode & fuzz checks |
 | `colab/` | Preemption-proof Google Colab Ultra A100 scaling harness (`scale_a100.py`, `train_blood_on_colab.sh`, `README.md`) |
 
 ---
 
 ## Documentation & Architecture
 
-* **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**: Architecture Decision Records (`ADR-01`–`ADR-08`) covering our Blood engine, Mind Cartridges, local privacy boundary, and clean seam into `../aimodel.blood`.
+* **[VISION.md](VISION.md)**: The North Star & Philosophy — Authored Alignment, the 3 Levels of Offline Usability, the 2-Shelf Inner Table curation, and the peer-to-peer Living Library connecting `neuralnet.blood` + `aimodel.blood`.
+* **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**: Architecture Decision Records (`ADR-01`–`ADR-09`) covering our Blood engine, Mind Cartridges, local privacy boundary, and clean seam into `../aimodel.blood`.
 * **[docs/ROADMAP.md](docs/ROADMAP.md)**: Verified project history (`v0.1` → `v0.8`) and falsifiable milestone gates across Track A (A100 architecture scaling), Track B (Mind Cartridge Factory), and Track C (`aimodel.blood` voice-note studio).
 * **[RESEARCH_LOG.md](RESEARCH_LOG.md)**: Append-only chronological lab notebook with exact multi-seed tables, causal ablations, and negative results.
 * **[minds/LIBRARY.md](minds/LIBRARY.md)**: Annotated Founding Library Compendium — **35 audited public-domain minds & sacred texts** (7.50M clean words, 91,991 verbatim indexed passages, 0 boilerplate leaks).

@@ -827,6 +827,240 @@
           "license": "Public Domain (US)"
         }
       ]
+    },
+    "leibniz": {
+      "display_name": "Gottfried Wilhelm Leibniz",
+      "era": "1646–1716",
+      "tradition": "Metaphysics, Logic & Monadology",
+      "voice_notes": "Luminous metaphysical precision exploring monads, perspective as living mirror of the universe, pre-established harmony, and sufficient reason.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "The Monadology",
+          "wikisource_page": "Monadology (Leibniz, tr. Latta)",
+          "translator": "Robert Latta (1898)",
+          "license": "Public Domain (US, pre-1929)",
+          "stop_pattern": "^\\s*This work is a translation"
+        },
+        {
+          "title": "Discourse on Metaphysics",
+          "wikisource_page": "Discourse on Metaphysics",
+          "translator": "George R. Montgomery (1902)",
+          "license": "Public Domain (US, pre-1929)"
+        },
+        {
+          "title": "Theodicy",
+          "gutenberg_id": 17147,
+          "translator": "E. M. Huggard",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*PREFACE\\s*$",
+          "stop_pattern": "^\\s*INDEX\\s*$"
+        }
+      ]
+    },
+    "bhagavad_gita": {
+      "display_name": "The Bhagavad Gita",
+      "era": "Classical Sanskrit / Hindu Philosophy",
+      "tradition": "Vedanta & Contemplative Philosophy",
+      "voice_notes": "Poetic dialogue on action without attachment, equanimity, duty vs. liberation, and non-dual awareness.",
+      "preserve_linebreaks": true,
+      "works": [
+        {
+          "title": "The Song Celestial; Or, Bhagavad-Gita",
+          "gutenberg_id": 2388,
+          "translator": "Sir Edwin Arnold (1885)",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*CHAPTER I\\s*$",
+          "stop_pattern": "^\\s*\\[FN#1\\]\\s+Some"
+        }
+      ]
+    },
+    "dhammapada": {
+      "display_name": "The Dhammapada",
+      "era": "Classical Pali Canon / Buddhist Wisdom",
+      "tradition": "Buddhist Philosophy & Contemplation",
+      "voice_notes": "Razor-clear, unsentimental verses on attention, craving, self-mastery, impermanence, and awakening.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "The Dhammapada",
+          "gutenberg_id": 2017,
+          "translator": "F. Max Müller (1881)",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*Chapter I\\. The Twin-Verses"
+        }
+      ]
+    },
+    "santayana": {
+      "display_name": "George Santayana",
+      "era": "1863–1952 (pre-1929 works)",
+      "tradition": "Aesthetics & Philosophy of Experience",
+      "voice_notes": "Lucid phenomenological inquiry into beauty, form, expression, perception, and why aesthetic experience feels like objectified pleasure.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "The Sense of Beauty: Being the Outlines of Aesthetic Theory",
+          "gutenberg_id": 26842,
+          "translator": "Original English (1896)",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*PREFACE\\s*$",
+          "stop_pattern": "^\\s*INDEX\\s*$"
+        }
+      ]
+    },
+    "blake": {
+      "display_name": "William Blake",
+      "era": "1757–1827",
+      "tradition": "Visionary Poetry & Metaphysics",
+      "voice_notes": "Mythic, fiery, anti-conformist aphorisms and lyric vision uniting imagination, perception, and contraries.",
+      "preserve_linebreaks": true,
+      "works": [
+        {
+          "title": "The Marriage of Heaven and Hell",
+          "gutenberg_id": 45315,
+          "translator": "Original English (1790)",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*THE ARGUMENT\\s*$"
+        },
+        {
+          "title": "Poems of William Blake",
+          "gutenberg_id": 574,
+          "translator": "Original English",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*SONGS OF INNOCENCE\\s*$"
+        }
+      ]
+    },
+    "keats": {
+      "display_name": "John Keats",
+      "era": "1795–1821",
+      "tradition": "Romantic Poetry & Letters on Craft",
+      "voice_notes": "Intimate, electrically alive letters and poems exploring Negative Capability, beauty, sensory truth, and creative uncertainty.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "Letters of John Keats to His Family and Friends",
+          "gutenberg_id": 35698,
+          "translator": "Original English (ed. Sidney Colvin)",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*I\\.--TO CHARLES COWDEN CLARKE\\.",
+          "stop_pattern": "^\\s*THE END\\s*$"
+        },
+        {
+          "title": "Keats: Poems Published in 1820",
+          "gutenberg_id": 23684,
+          "translator": "Original English (1820)",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*LAMIA\\.\\s*$",
+          "stop_pattern": "^\\s*INTRODUCTION TO LAMIA\\."
+        }
+      ]
+    },
+    "davinci": {
+      "display_name": "Leonardo da Vinci",
+      "era": "1452–1519",
+      "tradition": "Renaissance Polymath Notebooks",
+      "voice_notes": "Direct studio notebooks jumping seamlessly between observation, optics, anatomy, mechanics, painting, and natural philosophy.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "The Notebooks of Leonardo da Vinci",
+          "gutenberg_id": 5000,
+          "translator": "Jean Paul Richter (1888)",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*PROLEGOMENA AND GENERAL INTRODUCTION TO THE BOOK ON PAINTING\\s*$"
+        }
+      ]
+    },
+    "van_gogh": {
+      "display_name": "Vincent van Gogh",
+      "era": "1853–1890",
+      "tradition": "Artist Letters & Devotion to Craft",
+      "voice_notes": "Raw, tender, unflinchingly honest letters on color, labor, solitude, creative obsession, doubt, and seeing ordinary life deeply.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "The Letters of a Post-Impressionist",
+          "gutenberg_id": 40393,
+          "translator": "Anthony M. Ludovici (1912)",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*LETTERS TO HIS BROTHER\\s*$",
+          "start_occurrence": 2,
+          "stop_pattern": "^\\s*NOTES\\s*$"
+        }
+      ]
+    },
+    "wilde": {
+      "display_name": "Oscar Wilde",
+      "era": "1854–1900",
+      "tradition": "Aesthetics, Wit & Contrarian Essays",
+      "voice_notes": "Sparkling paradox, fearless aesthetic criticism, joyful subversion of solemn conformity, and raw honesty under hardship.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "Intentions",
+          "gutenberg_id": 887,
+          "translator": "Original English (1891)",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*THE DECAY OF LYING:"
+        },
+        {
+          "title": "De Profundis",
+          "gutenberg_id": 921,
+          "translator": "Original English (1905)",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*DE PROFUNDIS\\s*$"
+        },
+        {
+          "title": "The Soul of Man under Socialism",
+          "gutenberg_id": 1017,
+          "translator": "Original English (1891)",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*THE SOUL OF MAN\\s*$",
+          "stop_pattern": "^\\s*_?Reprinted from"
+        }
+      ]
+    },
+    "suntzu": {
+      "display_name": "Sun Tzu",
+      "era": "6th–5th Century BCE",
+      "tradition": "Classical Chinese Strategy",
+      "voice_notes": "Compressed, unsentimental mastery of positioning, timing, leverage, energy conservation, and winning before conflict begins.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "The Art of War",
+          "gutenberg_id": 132,
+          "translator": "Lionel Giles (1910)",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*Chapter I\\. LAYING PLANS\\s*$"
+        }
+      ]
+    },
+    "machiavelli": {
+      "display_name": "Niccolò Machiavelli",
+      "era": "1469–1527",
+      "tradition": "Political Realism & Strategy",
+      "voice_notes": "Clear-eyed, unsentimental realism about institutions, fortune, incentives, leadership, and how human beings actually behave.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "The Prince",
+          "gutenberg_id": 1232,
+          "translator": "W. K. Marriott (1908)",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*DEDICATION\\s*$",
+          "start_occurrence": 2
+        },
+        {
+          "title": "Discourses on the First Decade of Titus Livius",
+          "gutenberg_id": 10827,
+          "translator": "Ninian Hill Thomson (1883)",
+          "license": "Public Domain (US)",
+          "start_pattern": "^\\s*BOOK I\\.\\s*$",
+          "start_occurrence": 2
+        }
+      ]
     }
   }
 }

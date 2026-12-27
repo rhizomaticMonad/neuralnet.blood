@@ -77,7 +77,86 @@ def gutenberg_candidate_urls(book_id: int) -> List[str]:
         f"https://www.gutenberg.org/cache/epub/{book_id}/pg{book_id}.txt",
         f"https://www.gutenberg.org/files/{book_id}/{book_id}-0.txt",
         f"https://www.gutenberg.org/files/{book_id}/{book_id}.txt",
+        f"https://www.gutenberg.org/cache/epub/{book_id}/pg{book_id}-images.html",
     ]
+
+
+class _PlainTextHtmlExtractor(HTMLParser):
+    """Extract clean paragraphs from Gutenberg HTML-only editions or Wikisource pages."""
+
+    SKIP_TAGS = {"script", "style", "nav", "header", "footer", "table"}
+    VOID_TAGS = {"meta", "link", "img", "br", "hr", "input", "area", "base", "col", "embed", "param", "source", "track", "wbr"}
+    BLOCK_TAGS = {"p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "li", "section"}
+    SKIP_CLASSES = ("ws-noexport", "mw-editsection", "pagenum", "reference", "toc", "noprint", "catlinks", "printfooter")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.skip_depth = 0
+        self.chunks: List[str] = []
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        if t in self.VOID_TAGS:
+            if self.skip_depth == 0 and t == "br":
+                self.chunks.append("\n")
+            return
+        if self.skip_depth > 0:
+            self.skip_depth += 1
+            return
+        attr_map = dict(attrs)
+        cls = (attr_map.get("class") or "").lower()
+        if t in self.SKIP_TAGS or t == "sup" or any(sc in cls for sc in self.SKIP_CLASSES):
+            self.skip_depth = 1
+            return
+        if t in self.BLOCK_TAGS:
+            self.chunks.append("\n\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if self.skip_depth > 0:
+            self.skip_depth -= 1
+            return
+        if tag.lower() in self.BLOCK_TAGS:
+            self.chunks.append("\n\n")
+
+    def handle_data(self, data: str) -> None:
+        if self.skip_depth == 0:
+            self.chunks.append(data)
+
+
+def html_to_plain_text(raw_html: str) -> str:
+    parser = _PlainTextHtmlExtractor()
+    parser.feed(raw_html)
+    parser.close()
+    text = html_lib.unescape("".join(parser.chunks))
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def fetch_wikisource_text(page_title: str, raw_dir: Path, force: bool = False) -> Tuple[str, str]:
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    slug = re.sub(r"[^a-z0-9]+", "_", page_title.lower()).strip("_")[:64]
+    cache_path = raw_dir / f"wikisource_{slug}.txt"
+    page_url = "https://en.wikisource.org/wiki/" + urllib.parse.quote(page_title.replace(" ", "_"))
+    if cache_path.exists() and not force:
+        return cache_path.read_text(encoding="utf-8", errors="replace"), page_url
+
+    api_url = (
+        "https://en.wikisource.org/w/api.php?action=parse&page="
+        + urllib.parse.quote(page_title)
+        + "&prop=text&format=json"
+    )
+    req = urllib.request.Request(api_url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if "parse" not in data:
+        raise RuntimeError(f"Wikisource parse failed for `{page_title}`: {data.get('error')}")
+    text = html_to_plain_text(data["parse"]["text"]["*"])
+    tmp_path = cache_path.with_suffix(".txt.tmp")
+    tmp_path.write_text(text, encoding="utf-8")
+    os.replace(tmp_path, cache_path)
+    time.sleep(0.30)
+    return text, page_url
 
 
 def fetch_gutenberg_text(book_id: int, raw_dir: Path, force: bool = False) -> Tuple[str, str]:
@@ -98,6 +177,8 @@ def fetch_gutenberg_text(book_id: int, raw_dir: Path, force: bool = False) -> Tu
                     text = raw_bytes.decode("utf-8-sig")
                 except UnicodeDecodeError:
                     text = raw_bytes.decode("latin-1")
+                if url.endswith(".html"):
+                    text = html_to_plain_text(text)
                 tmp_path = cache_path.with_suffix(".txt.tmp")
                 tmp_path.write_text(text, encoding="utf-8")
                 os.replace(tmp_path, cache_path)
@@ -938,6 +1019,29 @@ def build_catalog_mind(
                     "source_url": url,
                     "license": work["license"],
                     "raw_bytes": raw_b,
+                    "passages": passages,
+                }
+            )
+        elif "wikisource_page" in work:
+            page = str(work["wikisource_page"])
+            print(f"  -> Fetching Wikisource `{page}`...")
+            raw_text, url = fetch_wikisource_text(page, raw_dir, force=force_download)
+            passages = clean_and_segment_work(
+                raw_text,
+                work_title=work["title"],
+                preserve_linebreaks=preserve_lb,
+                strip_gutenberg=False,
+                start_pattern=work.get("start_pattern"),
+                stop_pattern=work.get("stop_pattern"),
+                start_occurrence=int(work.get("start_occurrence", 1)),
+                stop_occurrence=int(work.get("stop_occurrence", 1)),
+            )
+            segmented_sources.append(
+                {
+                    "title": work["title"],
+                    "source_url": url,
+                    "license": work["license"],
+                    "raw_bytes": len(raw_text.encode("utf-8")),
                     "passages": passages,
                 }
             )
