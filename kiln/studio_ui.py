@@ -157,6 +157,8 @@ def call_local_llm(
         "min_p": 0.05,
         "repetition_penalty": 1.12,
         "repetition_context_size": 128,
+        "repeat_penalty": 1.12,
+        "repeat_last_n": 128,
         "presence_penalty": 0.35,
         "max_tokens": max_tokens,
     }
