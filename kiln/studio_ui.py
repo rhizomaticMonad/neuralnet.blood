@@ -141,7 +141,11 @@ def call_local_llm(
     try:
         with urllib.request.urlopen(req, timeout=120.0) as resp:
             body = json.loads(resp.read().decode("utf-8"))
-        text = str(body["choices"][0]["message"]["content"])
+        msg = body["choices"][0]["message"]
+        raw_content = msg.get("content")
+        if raw_content is None:
+            raw_content = msg.get("reasoning") or ""
+        text = str(raw_content)
         for tok in ("<think>", "</think>", "<tool_call>", "</tool_call>"):
             text = text.replace(tok, "")
         return text.strip()

@@ -213,7 +213,9 @@ def compose_adapters_additive(
         peft_model.set_adapter(adapters[0])
         return adapters[0]
 
-    for ctype in ("svd", "cat"):
+    # Prefer `"cat"` first (exact zero-SVD, zero-OOM additive concatenation of top-k LoRAs!)
+    # before `"svd"` (which reconstructs dense 543 MB FP32 matrices on GPU and spikes VRAM!).
+    for ctype in ("cat", "svd"):
         try:
             peft_model.add_weighted_adapter(
                 adapters=adapters,

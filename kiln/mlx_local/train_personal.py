@@ -260,6 +260,20 @@ def build_mlx_dataset(
     qa_rows: List[Dict[str, Any]] = []
     voice_rows: List[Dict[str, Any]] = []
 
+    def format_clean_pair(sys_c: str, user_c: str, asst_c: str) -> Dict[str, str]:
+        """
+        Emit explicit `prompt`/`completion` format (mlx-lm `CompletionsDataset`) so Qwen3's
+        ChatDataset CANNOT inject `<think>\\n\\n</think>\\n\\n` / stray `<tool_call>` tokens
+        into the unmasked assistant target!
+        """
+        prompt = (
+            f"<|im_start|>system\n{strip_stray_special_tokens(sys_c)}<|im_end|>\n"
+            f"<|im_start|>user\n{strip_stray_special_tokens(user_c)}<|im_end|>\n"
+            f"<|im_start|>assistant\n"
+        )
+        completion = f"{strip_stray_special_tokens(asst_c)}<|im_end|>\n"
+        return {"prompt": prompt, "completion": completion}
+
     if qa_pairs:
         for idx, p in enumerate(qa_pairs):
             # CRITICAL: Never put the exact target passage `p["passage"]` into the system prompt
@@ -277,13 +291,7 @@ def build_mlx_dataset(
                     f"[1] ({bg1['work_title']}, {bg1['section']}): {b1_clip}\n"
                     f"[2] ({bg2['work_title']}, {bg2['section']}): {b2_clip}"
                 )
-            row = {
-                "messages": [
-                    {"role": "system", "content": sys_use},
-                    {"role": "user", "content": p["question"]},
-                    {"role": "assistant", "content": p["answer"]},
-                ]
-            }
+            row = format_clean_pair(sys_use, p["question"], p["answer"])
             for _ in range(3):
                 qa_rows.append(row)
 
@@ -294,13 +302,7 @@ def build_mlx_dataset(
         mult = recency_multiplier(w["created_at"], now_year, recency_boost)
         for c_idx, text in enumerate(chunks):
             user_q = f"Continue a candid personal reflection in your natural voice (date: {w['created_at'] or 'recent'})."
-            row = {
-                "messages": [
-                    {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": user_q},
-                    {"role": "assistant", "content": text},
-                ]
-            }
+            row = format_clean_pair(sys_prompt, user_q, text)
             for _ in range(mult):
                 voice_rows.append(row)
 
@@ -314,19 +316,11 @@ def build_mlx_dataset(
         anchor_target = max(20, min(200, len(voice_rows) // 6))
         examples = list(voice_rows)
 
-    # 10% clean general anchor (no em-dashes!) to preserve conversational question-answering
+    # 15% clean general anchor (no em-dashes!) to preserve conversational question-answering
     sys_anchor = "You are a clear, grounded, concise conversational partner. Answer directly without fluff."
     for i in range(anchor_target):
         uq, ua = ANCHOR_QA_PAIRS[i % len(ANCHOR_QA_PAIRS)]
-        examples.append(
-            {
-                "messages": [
-                    {"role": "system", "content": sys_anchor},
-                    {"role": "user", "content": uq},
-                    {"role": "assistant", "content": ua.replace("—", ", ")},
-                ]
-            }
-        )
+        examples.append(format_clean_pair(sys_anchor, uq, ua.replace("—", ", ")))
 
     if len(examples) < 4:
         raise RuntimeError(f"Need at least 4 clean witnesses in `{meta.get('mind_id', '?')}` to train (got {len(examples)}).")
