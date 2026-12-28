@@ -8,6 +8,9 @@ test "loopback data diode allows localhost/127.0.0.1/[::1] and blocks remote hos
 
     let c = Config { base_url: "http://127.0.0.1:8080/v1/", default_model: DEFAULT_LOCAL_MODEL }
     assert c.chat_completions_url()? == "http://127.0.0.1:8080/v1/chat/completions"
+    assert c.lora_adapters_url()? == "http://127.0.0.1:8080/lora-adapters"
+    let scales_json = encode_lora_scales_json([llm.LoraScale { id: 0, scale: 1.0 }])
+    assert std.json.Cursor.new(scales_json).index(0)?.field("id")?.as_u64()? == 0
 
     // Must hard-deny any non-loopback or deceptive host!
     assert (try validate_loopback_url("https://api.openai.com/v1")).is_err()

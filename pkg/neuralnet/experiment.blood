@@ -314,11 +314,14 @@ priv fn train_and_eval_one_seed(
 
         let learned_thresholds: Vec<f32> = []
         let last_l: u64 = model.blocks.len() - 1
-        if model.blocks[last_l].mixer_params is .SurpriseDelta { thresh, .. } | .SurpriseGdn2 { thresh, .. } {
-            let raw: [f32] = store.params[thresh.id].data.data
-            for h in 0..raw.len() {
-                learned_thresholds.push(1.0 / (1.0 + std.f32.exp(-raw[h])))
+        match model.blocks[last_l].mixer_params {
+            .SurpriseDelta { thresh, .. } | .SurpriseGdn2 { thresh, .. } => {
+                let raw: [f32] = store.params[thresh.id].data.data
+                for h in 0..raw.len() {
+                    learned_thresholds.push(1.0 / (1.0 + std.f32.exp(-raw[h])))
+                }
             }
+            _ => ()
         }
 
         SeedRunRecord {

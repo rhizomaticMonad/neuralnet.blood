@@ -576,8 +576,10 @@ pub fn assert_public_export_allowed(path: str, context: str) needs { std.sys.Fs 
 // --- Single-File `.mind` SQLite 3 Container (Pack / Inspect / Replays) ---
 
 priv fn init_mind_tables(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Parity with Python `.mind` format: application_id = 'MIND' (0x4D494E44 = 1296649796),
+    // user_version = 2, DELETE journal mode so zero `-wal`/`-shm` sidecars linger on USB/BagIt!
     let _ = db.exec(
-        "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS witnesses (id INTEGER PRIMARY KEY AUTOINCREMENT, urn TEXT NOT NULL UNIQUE, work_title TEXT NOT NULL, section TEXT NOT NULL, para_idx INTEGER NOT NULL, genre TEXT NOT NULL DEFAULT 'essay', created_at TEXT NOT NULL DEFAULT '', word_count INTEGER NOT NULL, sha256 TEXT NOT NULL, source_url TEXT NOT NULL, license TEXT NOT NULL, text TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_witnesses_genre ON witnesses(genre); CREATE TABLE IF NOT EXISTS routing_centroid (term TEXT PRIMARY KEY, weight REAL NOT NULL); CREATE TABLE IF NOT EXISTS adapter_blobs (name TEXT PRIMARY KEY, format TEXT NOT NULL, rank INTEGER NOT NULL, alpha REAL NOT NULL, scale REAL NOT NULL, sha256 TEXT NOT NULL, config_json TEXT NOT NULL, payload BLOB NOT NULL); CREATE TABLE IF NOT EXISTS lineage (id INTEGER PRIMARY KEY AUTOINCREMENT, created_utc TEXT NOT NULL, kind TEXT NOT NULL, materials_json TEXT NOT NULL, products_json TEXT NOT NULL, payload_json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS eval_replays (replay_id TEXT PRIMARY KEY, created_utc TEXT NOT NULL, base_hash TEXT NOT NULL, cartridge_hashes_json TEXT NOT NULL, weights_json TEXT NOT NULL, prompt TEXT NOT NULL, witness_urns_json TEXT NOT NULL, seed INTEGER NOT NULL, top_k_checksum TEXT NOT NULL, output_text TEXT NOT NULL)"
+        "PRAGMA application_id = 1296649796; PRAGMA user_version = 2; PRAGMA journal_mode = DELETE; PRAGMA synchronous = NORMAL; CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS witnesses (id INTEGER PRIMARY KEY AUTOINCREMENT, urn TEXT NOT NULL UNIQUE, work_title TEXT NOT NULL, section TEXT NOT NULL, para_idx INTEGER NOT NULL, genre TEXT NOT NULL DEFAULT 'essay', created_at TEXT NOT NULL DEFAULT '', word_count INTEGER NOT NULL, sha256 TEXT NOT NULL, source_url TEXT NOT NULL, license TEXT NOT NULL, text TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_witnesses_genre ON witnesses(genre); CREATE TABLE IF NOT EXISTS routing_centroid (term TEXT PRIMARY KEY, weight REAL NOT NULL); CREATE TABLE IF NOT EXISTS adapter_blobs (name TEXT PRIMARY KEY, format TEXT NOT NULL, rank INTEGER NOT NULL, alpha REAL NOT NULL, scale REAL NOT NULL, sha256 TEXT NOT NULL, config_json TEXT NOT NULL, payload BLOB NOT NULL); CREATE TABLE IF NOT EXISTS lineage (id INTEGER PRIMARY KEY AUTOINCREMENT, created_utc TEXT NOT NULL, kind TEXT NOT NULL, materials_json TEXT NOT NULL, products_json TEXT NOT NULL, payload_json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS eval_replays (replay_id TEXT PRIMARY KEY, created_utc TEXT NOT NULL, base_hash TEXT NOT NULL, cartridge_hashes_json TEXT NOT NULL, weights_json TEXT NOT NULL, prompt TEXT NOT NULL, witness_urns_json TEXT NOT NULL, seed INTEGER NOT NULL, top_k_checksum TEXT NOT NULL, output_text TEXT NOT NULL)"
     )?
 }
 
@@ -832,10 +834,12 @@ pub fn write_mind_cartridge(
             ci += n
         }
 
-        // Optional: embed PEFT + MLX-normalized adapter BLOBs natively via peft_mlx.blood!
+        // Optional: embed PEFT + MLX-normalized + GGUF LoRA adapter BLOBs natively!
         if adapter_dir is .Some(adir) {
             let st_p: str = std.path.join(adir, "adapter_model.safetensors")
             let raw_peft: Vec<u8> = std.sys.Fs.read(st_p) catch { std.sys.IoError { .. } => [] }
+            let gguf_p: str = std.path.join(adir, "adapter.gguf")
+            let raw_gguf: Vec<u8> = std.sys.Fs.read(gguf_p) catch { std.sys.IoError { .. } => [] }
             if !raw_peft.is_empty() {
                 let cfg_p: str = std.path.join(adir, "adapter_config.json")
                 let cfg_txt: str = std.sys.Fs.read_text(cfg_p) catch {
@@ -843,47 +847,82 @@ pub fn write_mind_cartridge(
                     std.Malformed { .. } => fail bsqlite.Error.Usage
                 }
                 let pcfg: PeftConfig = parse_peft_config_json(cfg_txt) catch {
-                    e => fail bsqlite.Error.Usage
+                    _ => fail bsqlite.Error.Usage
                 }
-                    let scale: f64 = pcfg.lora_alpha / (if pcfg.r > 0 { pcfg.r } else { 1 }).to_f64()
-                    let peft_sha: str = sha256_hex(raw_peft.view_of())
-                    let conv_opt: Option<MlxConverted> = try {
-                        convert_peft_bytes_to_mlx(raw_peft.view_of(), pcfg)?
-                    }.ok()
-                    let p1: [bsqlite.OwnedVal; 8] = [
-                        ov_text("peft"),
-                        ov_text("peft_safetensors"),
+                let scale: f64 = pcfg.lora_alpha / (if pcfg.r > 0 { pcfg.r } else { 1 }).to_f64()
+                let peft_sha: str = sha256_hex(raw_peft.view_of())
+                // Fail loudly on malformed PEFT weights instead of silently packing half a cartridge!
+                let conv: MlxConverted = convert_peft_bytes_to_mlx(raw_peft.view_of(), pcfg) catch {
+                    _ => fail bsqlite.Error.Usage
+                }
+                let p1: [bsqlite.OwnedVal; 8] = [
+                    ov_text("peft"),
+                    ov_text("peft_safetensors"),
+                    bsqlite.OwnedVal.Int(pcfg.r.to_i64()),
+                    bsqlite.OwnedVal.Real(pcfg.lora_alpha),
+                    bsqlite.OwnedVal.Real(scale),
+                    ov_text(peft_sha),
+                    ov_text(cfg_txt.clone()),
+                    bsqlite.OwnedVal.Blob(move raw_peft)
+                ]
+                let _ = db.exec_params(
+                    "INSERT OR REPLACE INTO adapter_blobs (name, format, rank, alpha, scale, sha256, config_json, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    p1
+                )?
+                adapter_count += 1
+
+                let mlx_sha: str = sha256_hex(conv.safetensors_bytes.view_of())
+                let p2: [bsqlite.OwnedVal; 8] = [
+                    ov_text("mlx"),
+                    ov_text("mlx_safetensors"),
+                    bsqlite.OwnedVal.Int(conv.rank.to_i64()),
+                    bsqlite.OwnedVal.Real(conv.alpha),
+                    bsqlite.OwnedVal.Real(conv.scale),
+                    ov_text(mlx_sha),
+                    ov_text(conv.config_json),
+                    bsqlite.OwnedVal.Blob(move conv.safetensors_bytes)
+                ]
+                let _ = db.exec_params(
+                    "INSERT OR REPLACE INTO adapter_blobs (name, format, rank, alpha, scale, sha256, config_json, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    p2
+                )?
+                adapter_count += 1
+
+                if !raw_gguf.is_empty() {
+                    let gguf_sha: str = sha256_hex(raw_gguf.view_of())
+                    let p3: [bsqlite.OwnedVal; 8] = [
+                        ov_text("gguf"),
+                        ov_text("gguf_lora"),
                         bsqlite.OwnedVal.Int(pcfg.r.to_i64()),
                         bsqlite.OwnedVal.Real(pcfg.lora_alpha),
                         bsqlite.OwnedVal.Real(scale),
-                        ov_text(peft_sha),
+                        ov_text(gguf_sha),
                         ov_text(cfg_txt),
-                        bsqlite.OwnedVal.Blob(move raw_peft)
+                        bsqlite.OwnedVal.Blob(move raw_gguf)
                     ]
                     let _ = db.exec_params(
                         "INSERT OR REPLACE INTO adapter_blobs (name, format, rank, alpha, scale, sha256, config_json, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        p1
+                        p3
                     )?
                     adapter_count += 1
-
-                    if conv_opt is .Some(conv) {
-                        let mlx_sha: str = sha256_hex(conv.safetensors_bytes.view_of())
-                        let p2: [bsqlite.OwnedVal; 8] = [
-                            ov_text("mlx"),
-                            ov_text("mlx_safetensors"),
-                            bsqlite.OwnedVal.Int(conv.rank.to_i64()),
-                            bsqlite.OwnedVal.Real(conv.alpha),
-                            bsqlite.OwnedVal.Real(conv.scale),
-                            ov_text(mlx_sha),
-                            ov_text(conv.config_json),
-                            bsqlite.OwnedVal.Blob(move conv.safetensors_bytes)
-                        ]
-                        let _ = db.exec_params(
-                            "INSERT OR REPLACE INTO adapter_blobs (name, format, rank, alpha, scale, sha256, config_json, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                            p2
-                        )?
-                        adapter_count += 1
-                    }
+                }
+            } else if !raw_gguf.is_empty() {
+                let gguf_sha: str = sha256_hex(raw_gguf.view_of())
+                let p3: [bsqlite.OwnedVal; 8] = [
+                    ov_text("gguf"),
+                    ov_text("gguf_lora"),
+                    bsqlite.OwnedVal.Int(16),
+                    bsqlite.OwnedVal.Real(32.0),
+                    bsqlite.OwnedVal.Real(2.0),
+                    ov_text(gguf_sha),
+                    ov_text("{}"),
+                    bsqlite.OwnedVal.Blob(move raw_gguf)
+                ]
+                let _ = db.exec_params(
+                    "INSERT OR REPLACE INTO adapter_blobs (name, format, rank, alpha, scale, sha256, config_json, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    p3
+                )?
+                adapter_count += 1
             }
         }
 
@@ -1014,7 +1053,13 @@ pub fn extract_adapter_from_mind(
     std.sys.Fs.make_dir_all(out_dir) catch {
         std.sys.IoError { .. } => fail MindError.Io { msg: "failed to create adapter dir $out_dir" }
     }
-    let weights_file: str = if ad.name == "mlx" || ad.format.contains("mlx") { "adapters.safetensors" } else { "adapter_model.safetensors" }
+    let weights_file: str = if ad.name == "gguf" || ad.format.contains("gguf") {
+        "adapter.gguf"
+    } else if ad.name == "mlx" || ad.format.contains("mlx") {
+        "adapters.safetensors"
+    } else {
+        "adapter_model.safetensors"
+    }
     let weights_path: str = std.path.join(out_dir, weights_file)
     let config_path: str = std.path.join(out_dir, "adapter_config.json")
     std.sys.Fs.write_atomic(weights_path, ad.payload.view_of()) catch {

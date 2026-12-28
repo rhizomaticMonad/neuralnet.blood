@@ -6,8 +6,9 @@ namespace llm.local
 /// Default local Apple Silicon `mlx_lm.server` OpenAI-compatible base URL.
 pub const DEFAULT_LOCAL_BASE_URL: str = "http://127.0.0.1:8080/v1"
 
-/// Default 4-bit MacBook-friendly reasoning core matching our `.mind` LoRA cartridges.
-pub const DEFAULT_LOCAL_MODEL: str = "mlx-community/Qwen2.5-7B-Instruct-4bit"
+/// Default 4-bit 16 GB laptop reasoning core matching our `.mind` LoRA cartridges
+/// (`llama-server` GGUF primary for Mac/Win/Linux multi-LoRA hot-swap; `mlx_lm.server` also works).
+pub const DEFAULT_LOCAL_MODEL: str = "Qwen3-4B-Instruct-2507-Q4_K_M"
 
 priv const ENV_KEYS: [str; 2] = [
     "AIMODEL_LOCAL_URL",
@@ -67,6 +68,52 @@ pub fn Config.chat_completions_url(config: Config) -> str fails { llm.Error } {
     "$base/chat/completions"
 }
 
+/// Resolves the `llama-server` `/lora-adapters` control endpoint after verifying loopback Data Diode.
+pub fn Config.lora_adapters_url(config: Config) -> str fails { llm.Error } {
+    validate_loopback_url(config.base_url)?
+    let bytes: [u8] = config.base_url
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] == '/' { end -= 1 }
+    let base: view str = config.base_url[..end]
+    if base.ends_with("/v1/chat/completions") {
+        return "${base[..base.len() - 20]}/lora-adapters"
+    }
+    if base.ends_with("/v1") {
+        return "${base[..base.len() - 3]}/lora-adapters"
+    }
+    "$base/lora-adapters"
+}
+
+/// Encodes a `llama-server` `POST /lora-adapters` JSON array (`[{"id":0,"scale":1.0}, ...]`).
+pub fn encode_lora_scales_json(scales: [llm.LoraScale]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for ls in scales {
+        w.begin_object()
+        w.field_u64("id", ls.id)
+        w.field_f64("scale", ls.scale)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Updates active global LoRA adapter scales on a loopback `llama-server` without restarting.
+pub fn set_lora_adapters(config: Config, scales: [llm.LoraScale]) needs { http.Client } fails { llm.Error } {
+    let url = config.lora_adapters_url()?
+    let body = encode_lora_scales_json(scales)
+    let req = http.ClientRequest.post(url)
+        .with_json_body(body)
+        .with_timeout(config.timeout)
+    let (ok, status, resp_body) = try {
+        let resp = http.Client.execute(req)?
+        (resp.is_ok(), resp.status, resp.text()?)
+    } catch {
+        err => fail .Transport { message: "failed to update local LoRA adapters at $url (${err.describe()})" },
+    }
+    if !ok { fail .HttpStatus { status, body: resp_body } }
+}
+
 /// Loads `Config` from `.env` + environment variables (`AIMODEL_LOCAL_URL`, `AIMODEL_LOCAL_MODEL`),
 /// defaulting to `http://127.0.0.1:8080/v1` so Airplane Mode works with zero configuration!
 pub fn Config.from_env_and_dotenv(
@@ -115,7 +162,7 @@ pub layer Local(move config: Config): llm.Llm needs { http.Client } {
             (resp.is_ok(), resp.status, resp.text()?)
         } catch {
             err => fail .Transport {
-                message: "local offline server unreachable at $url (${err.describe()}) — start with: mlx_lm.server --model ${config.default_model} --port 8080",
+                message: "local offline server unreachable at $url (${err.describe()}) — start with: llama-server -m ${config.default_model}.gguf --port 8080 --cache-type-k q8_0 --cache-type-v q8_0 --lora-init-without-apply (or mlx_lm.server --port 8080)",
             },
         }
         if !ok { fail .HttpStatus { status, body } }

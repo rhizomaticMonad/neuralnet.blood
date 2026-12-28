@@ -147,7 +147,7 @@ pub fn AgentDb.search_memory(mut store: AgentDb, query: str, limit: u64) -> Vec<
     let can_prefilter = all_json_safe_terms(terms)
     let hits: Vec<MemoryHit> = []
 
-    let b_rows = query_sql(mut store.db, "SELECT id, payload_json FROM briefs_v2 ORDER BY id DESC LIMIT 2000")?
+    let b_rows = query_sql(mut store.db, "SELECT id, payload_json FROM briefs_v2 ORDER BY id DESC")?
     for i in 0..b_rows.len() {
         let raw = cell_str(b_rows, i, 1)?
         if can_prefilter && !contains_any_ci(raw, terms) { continue }
@@ -159,7 +159,7 @@ pub fn AgentDb.search_memory(mut store: AgentDb, query: str, limit: u64) -> Vec<
         }
     }
 
-    let f_rows = query_sql(mut store.db, "SELECT id, payload_json FROM findings_v2 WHERE status != 'Stale' ORDER BY id DESC LIMIT 2000")?
+    let f_rows = query_sql(mut store.db, "SELECT id, payload_json FROM findings_v2 WHERE status != 'Stale' ORDER BY id DESC")?
     for i in 0..f_rows.len() {
         let raw = cell_str(f_rows, i, 1)?
         if can_prefilter && !contains_any_ci(raw, terms) { continue }

@@ -26,8 +26,8 @@ pub fn AgentDb.sync_kernels_from_markdown(
 ) -> KernelSyncSummary needs { std.sys.Fs } fails { Error } {
     let incoming = extract_bullet_kernels(markdown)
     let existing = store.list_kernels_for_origin(origin)?
-    // Also consider recent cross-file kernels so dated voice memos evolve across time!
-    let cross_file_all = store.list_kernels(2000)?
+    // Consider all non-archived cross-file kernels so vaults with 2,741+ voice memos never silently truncate!
+    let cross_file_all = store.list_kernels(1_000_000)?
     let cross_file: Vec<Kernel> = [k.clone() for k in cross_file_all if k.origin != origin]
     let cross_matched: Vec<bool> = [false for _ in 0..cross_file.len()]
     let matched: Vec<bool> = [false for _ in 0..existing.len()]
@@ -145,7 +145,7 @@ pub fn AgentDb.list_kernel_revisions(mut store: AgentDb, kernel_id: i64) -> Vec<
 pub fn AgentDb.find_resonant_kernels(mut store: AgentDb, query: str, exclude_id: Option<i64>, limit: u64) -> Vec<ResonanceHit> needs { std.sys.Fs } fails { Error } {
     let q_terms = meaningful_terms(query)
     if q_terms.is_empty() || limit == 0 { return [] }
-    let rows = query_sql(mut store.db, "SELECT id, payload_json FROM kernels_v2 WHERE status != 'archived' ORDER BY updated_at_ns DESC, id DESC LIMIT 10000")?
+    let rows = query_sql(mut store.db, "SELECT id, payload_json FROM kernels_v2 WHERE status != 'archived' ORDER BY updated_at_ns DESC, id DESC")?
     let flags: Vec<u8> = [0 for _ in 0..q_terms.len()]
     let hits: Vec<ResonanceHit> = []
 

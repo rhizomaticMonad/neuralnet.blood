@@ -66,3 +66,17 @@ pub fn ask_with_system(
         messages: [.System(system), .User(prompt)],
     })?
 }
+
+/// Sends a system + user prompt pair with per-request `llama-server` LoRA adapter scales.
+pub fn ask_with_system_and_lora(
+    move model: str,
+    move system: str,
+    move prompt: str,
+    move lora: Vec<LoraScale>,
+) -> ChatResponse needs { Llm } fails { Error } {
+    Llm.complete(ChatRequest {
+        model,
+        messages: [.System(system), .User(prompt)],
+        lora,
+    })?
+}

@@ -545,9 +545,9 @@ priv fn run_mind_cli(args: [str]) needs { std.sys.Stdio, std.sys.Fs, std.sys.Pro
         std.sys.Stdio.write_out(
             """
 neuralnet.blood — Native Mind Cartridge CLI (`caps`: NO .Net!)
-  mind pack <mind_dir> <out.mind> [adapter_dir]
+  mind pack <mind_dir> <out.mind> [adapter_dir] [base_model]
   mind inspect <cartridge.mind>
-  mind extract-adapter <cartridge.mind> <mlx|peft> <out_dir>
+  mind extract-adapter <cartridge.mind> <gguf|mlx|peft> <out_dir>
   mind route <query> <c1.mind> <c2.mind> [...]
   mind query <cartridge.mind> <query>
   mind audit <mind_dir>
@@ -564,8 +564,9 @@ neuralnet.blood — Native Mind Cartridge CLI (`caps`: NO .Net!)
     }
     let verb: str = args[1]
     if verb == "pack" && args.len >= 4 {
-        let adir: Option<str> = if args.len >= 5 { .Some(args[4].clone()) } else { .None }
-        let s: MindSummary = pack_mind_dir_to_cartridge(args[2], args[3], adir, "Qwen/Qwen2.5-7B-Instruct")?
+        let adir: Option<str> = if args.len >= 5 && args[4] != "-" { .Some(args[4].clone()) } else { .None }
+        let base_m: str = if args.len >= 6 { args[5].clone() } else { "Qwen/Qwen3-4B-Instruct-2507" }
+        let s: MindSummary = pack_mind_dir_to_cartridge(args[2], args[3], adir, base_m)?
         std.sys.Stdio.write_out("[OK] Packed `${s.mind_id}` (${trust_domain_str(s.trust_domain)}) -> ${s.path} | witnesses=${s.witnesses} | centroid=${s.centroid_terms} | adapters=${s.adapter_count}\n")?
     } else if verb == "inspect" && args.len >= 3 {
         let s: MindSummary = inspect_mind_cartridge(args[2])?

@@ -72,6 +72,13 @@ pub struct ToolSpec {
     pub parameters_json: str
 }
 
+/// Per-request LoRA adapter weight for `llama-server` (`POST /v1/chat/completions` `"lora"` field).
+@derive(Copy, Eq, Show)
+pub struct LoraScale {
+    pub id: u64
+    pub scale: f64
+}
+
 /// Parameters for a chat completion call.
 @derive(Eq, Show)
 pub struct ChatRequest {
@@ -80,6 +87,7 @@ pub struct ChatRequest {
     pub tools: Vec<ToolSpec> = []
     pub temperature: Option<f64> = .None
     pub max_tokens: Option<u64> = .None
+    pub lora: Vec<LoraScale> = []
 }
 
 /// Token accounting reported by the model gateway.

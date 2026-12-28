@@ -36,6 +36,16 @@ test "encode_chat_request serializes messages tools and options" {
     assert cur.field("messages")?.index(0)?.field("role")?.as_str()? == "system"
     assert cur.field("messages")?.index(1)?.field("role")?.as_str()? == "user"
     assert cur.field("tools")?.index(0)?.field("function")?.field("name")?.as_str()? == "fetch_url"
+
+    // Verify per-request llama-server multi-LoRA encoding
+    let lora_req = ChatRequest {
+        model: "qwen3-4b",
+        messages: [.User("Speak as Marcus.")],
+        lora: [LoraScale { id: 0, scale: 0.7 }, LoraScale { id: 1, scale: 0.3 }],
+    }
+    let lora_cur = std.json.Cursor.new(encode_chat_request(lora_req)?)
+    assert lora_cur.field("lora")?.index(0)?.field("id")?.as_u64()? == 0
+    assert lora_cur.field("lora")?.index(1)?.field("id")?.as_u64()? == 1
 }
 
 test "encode_chat_request handles assistant tool calls and tool results" {

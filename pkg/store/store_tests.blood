@@ -402,5 +402,8 @@ test "cross-file kernel evolution links thoughts across dated voice memos and st
         assert hits.len() == 1
         assert hits[0].author == "Gottfried Wilhelm Leibniz"
         assert hits[0].work_title == "The Monadology"
+        // Untagged `.mind` defaults to PRIVATE for Data Diode safety
+        assert is_mind_private(mdir, "leibniz")
+        assert is_mind_private(mdir, "me")
     }
 }

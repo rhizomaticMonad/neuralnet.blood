@@ -112,12 +112,14 @@ priv enum Command {
     },
     /// Open interactive Blood TUI (Brief, Kernels, Proposals, Flight Recorder)
     Tui { @cli.Command(long: "config") config: str = "agent.toml" },
-    /// Talk 1-on-1 with a pinned Mind or run a quick prompt (supports `--local` Airplane Mode & `--clearness`)
+    /// Talk 1-on-1 with a pinned Mind or run a quick prompt (`--local`, `--clearness`, `--bar-plugta`, `--lora id:scale`)
     Ask {
         @cli.Command(long: "config") config: str = "agent.toml"
         @cli.Command(long: "local") use_local: bool = false
         @cli.Command(long: "mind") mind: Option<str> = .None
         @cli.Command(long: "clearness") clearness: bool = false
+        @cli.Command(long: "bar-plugta") bar_plugta: bool = false
+        @cli.Command(long: "lora") lora_spec: Option<str> = .None
         @cli.Command(positional: true) words: Vec<str> = []
     },
 }
@@ -282,10 +284,62 @@ priv fn run_replay(beat_opt: Option<u64>) needs { store.Store, std.sys.Stdio } f
     }
 }
 
+priv fn parse_lora_spec(spec: str) -> Vec<llm.LoraScale> fails { llm.Error } {
+    let out: Vec<llm.LoraScale> = []
+    for raw in spec.split(",") {
+        let item = raw.trim()
+        if item.is_empty() { continue }
+        let parts = item.split(":")
+        if parts.len() != 2 {
+            fail llm.Error.Config { message: "invalid --lora entry '$item' (expected id:scale, e.g. 0:1.0 or 0:0.65,1:0.35)" }
+        }
+        let id = try { std.num.parse_u64(parts[0].trim())? } catch {
+            _ => fail llm.Error.Config { message: "invalid LoRA id in '$item'" },
+        }
+        let scale = try { std.num.parse_f64(parts[1].trim())? } catch {
+            _ => fail llm.Error.Config { message: "invalid LoRA scale in '$item'" },
+        }
+        out.push(llm.LoraScale { id, scale })
+    }
+    out
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let src: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0..src.len() {
+        let b = src[i]
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn assert_cloud_allowed_for_watch_dir(watch_dir: str, use_local: bool) fails { llm.Error } {
+    if use_local { return }
+    let low = ascii_lower_str(watch_dir)
+    if low.contains("private") || low.contains("personal") || low.contains("vault") || low.contains("journal") {
+        fail llm.Error.Config {
+            message: "DATA DIODE DENY: refusing cloud LLM for private watch_dir '$watch_dir' — pass `--local` for Airplane Mode",
+        }
+    }
+}
+
+priv fn assert_cloud_allowed_for_mind(minds_dir: str, mind: Option<str>, use_local: bool) needs { std.sys.Fs } fails { llm.Error } {
+    if use_local { return }
+    if mind is .Some(m) {
+        if store.is_mind_private(minds_dir, m) {
+            fail llm.Error.Config {
+                message: "DATA DIODE DENY: refusing cloud LLM for PRIVATE mind '$m' — pass `--local` for Airplane Mode",
+            }
+        }
+    }
+}
+
 priv fn build_ask_system_prompt(
     minds_dir: str,
     mind: Option<str>,
     clearness: bool,
+    bar_plugta: bool,
     prompt: str,
 ) -> str needs { std.sys.Fs } {
     let base: str = if clearness {
@@ -295,22 +349,27 @@ priv fn build_ask_system_prompt(
     } else {
         DEFAULT_SYSTEM_PROMPT.clone()
     }
+    let framed: str = if bar_plugta {
+        "$base\n\nBAR PLUGTA (ANTI-ELAZAR) RULE: Explicitly challenge the speaker's strongest hidden premise. Name the sharpest counter-argument or blind spot before offering any agreement."
+    } else {
+        base
+    }
     if mind is .Some(m) {
         let passages = (try { store.search_mind_library(minds_dir, prompt, .Some(m.clone()), 3)? }).ok() ?? []
         if !passages.is_empty() {
             let out = std.bytes.Bytes.with_capacity(512)
-            out.push_str("$base\n\nVerified Verbatim Witnesses (`$m`):\n")
+            out.push_str("$framed\n\nVerified Verbatim Witnesses (`$m`):\n")
             for p in passages {
                 out.push_str("- [${p.work_title} — ${p.section}]: \"${p.snippet}\"\n")
             }
-            return out.to_str() ?? base
+            return out.to_str() ?? framed
         }
     }
-    base
+    framed
 }
 
-priv fn run_prompt_with_system(move model: str, move system: str, move prompt: str) -> str needs { llm.Llm, std.sys.Stdio } fails { llm.Error } {
-    let resp = llm.ask_with_system(move model, move system, move prompt)?
+priv fn run_prompt_with_system(move model: str, move system: str, move prompt: str, move lora: Vec<llm.LoraScale>) -> str needs { llm.Llm, std.sys.Stdio } fails { llm.Error } {
+    let resp = llm.ask_with_system_and_lora(move model, move system, move prompt, move lora)?
     if resp.usage is .Some(u) {
         std.sys.Stdio.eprintln("[llm] model=${resp.model} tokens=${u.total_tokens} (in=${u.prompt_tokens}, out=${u.completion_tokens})")
     }
@@ -318,7 +377,7 @@ priv fn run_prompt_with_system(move model: str, move system: str, move prompt: s
 }
 
 priv fn run_prompt(move model: str, move prompt: str) -> str needs { llm.Llm, std.sys.Stdio } fails { llm.Error } {
-    run_prompt_with_system(move model, DEFAULT_SYSTEM_PROMPT.clone(), move prompt)?
+    run_prompt_with_system(move model, DEFAULT_SYSTEM_PROMPT.clone(), move prompt, [])?
 }
 
 @derive(Copy, Eq)
@@ -344,6 +403,7 @@ priv fn run_live_agent(config: str, move watch: Option<str>, move out: Option<st
     let ws_cfg = load_ws_cfg(config, cfg.default_model)
     if move watch is .Some(w) { ws_cfg.watch_dir = w }
     if move out is .Some(o) { ws_cfg.out_dir = o }
+    assert_cloud_allowed_for_watch_dir(ws_cfg.watch_dir, false)?
     let db_path = ws_cfg.db_path.clone()
     let agent_name = ws_cfg.agent.name.clone()
     provide { store.Store.Open(.Sqlite(move db_path)), llm.http.OpenCode(move cfg), harness.Llm.FlightRecorder(move agent_name) } {
@@ -426,21 +486,27 @@ priv fn dispatch(move cmd: Command) -> u8 needs {
                     let ws_cfg = load_ws_cfg(config, llm.http.DEFAULT_OPENCODE_MODEL)
                     run_minds(minds_dir ?? ws_cfg.minds_dir, subcmd)?
                 },
-                .Ask { config, use_local, mind, clearness, words } => {
+                .Ask { config, use_local, mind, clearness, bar_plugta, lora_spec, words } => {
                     let prompt = if words.is_empty() { DEFAULT_USER_PROMPT } else { std.text.join(words, " ") }
                     let ws_cfg = load_ws_cfg(config, llm.local.DEFAULT_LOCAL_MODEL)
-                    let system = build_ask_system_prompt(ws_cfg.minds_dir, mind, clearness, prompt)
+                    // Hard Cloud Data Diode: never leak a PRIVATE `.mind` cartridge over llm.http!
+                    assert_cloud_allowed_for_mind(ws_cfg.minds_dir, mind, use_local)?
+                    let lora: Vec<llm.LoraScale> = match lora_spec {
+                        .Some(sp) => parse_lora_spec(sp)?,
+                        .None => [],
+                    }
+                    let system = build_ask_system_prompt(ws_cfg.minds_dir, mind, clearness, bar_plugta, prompt)
                     if use_local {
                         let lcfg = llm.local.Config.from_env_and_dotenv(".env")?
                         let model = lcfg.default_model.clone()
                         provide { llm.local.Local(move lcfg) } {
-                            std.sys.Stdio.write_out("${run_prompt_with_system(move model, move system, move prompt)?}\n")?
+                            std.sys.Stdio.write_out("${run_prompt_with_system(move model, move system, move prompt, move lora)?}\n")?
                         }
                     } else {
                         let pcfg = llm.http.ProviderConfig.from_env_and_dotenv(".env")?
                         let model = pcfg.default_model.clone()
                         provide { llm.http.OpenCode(move pcfg) } {
-                            std.sys.Stdio.write_out("${run_prompt_with_system(move model, move system, move prompt)?}\n")?
+                            std.sys.Stdio.write_out("${run_prompt_with_system(move model, move system, move prompt, [])?}\n")?
                         }
                     }
                 },
@@ -499,8 +565,20 @@ test "derived cli.Command parses subcommands and rejects invalid flags" {
     assert cli.parse<Command>(["kernels", "sync", "meditative-endgame.md"])? == .Kernels { config: "agent.toml", subcmd: .Sync { path: "meditative-endgame.md" } }
     assert cli.parse<Command>(["minds", "ask", "--mind", "spinoza", "freedom", "agency"])? == .Minds { config: "agent.toml", minds_dir: .None, subcmd: .Ask { mind: .Some("spinoza"), words: ["freedom", "agency"] } }
     assert cli.parse<Command>(["gift", "--for", "Mom", "walking", "meditation"])? == .Gift { config: "agent.toml", recipient: "Mom", mind: .None, out_path: .None, words: ["walking", "meditation"] }
-    assert cli.parse<Command>(["ask", "--local", "--mind", "leibniz", "--clearness", "what", "is", "perspective"])? == .Ask { config: "agent.toml", use_local: true, mind: .Some("leibniz"), clearness: true, words: ["what", "is", "perspective"] }
+    assert cli.parse<Command>(["ask", "--local", "--mind", "leibniz", "--clearness", "--bar-plugta", "--lora", "0:0.7,1:0.3", "what", "is", "perspective"])? == .Ask { config: "agent.toml", use_local: true, mind: .Some("leibniz"), clearness: true, bar_plugta: true, lora_spec: .Some("0:0.7,1:0.3"), words: ["what", "is", "perspective"] }
     assert (try cli.parse<Command>(["proposals", "approve", "not-a-num"])).is_err()
+}
+
+test "cloud data diode blocks private minds and private watch dirs unless --local is set" {
+    provide { std.sys.MemFs() } {
+        // Private mind `me` or `.private.mind` must be hard-denied on cloud, allowed on `--local`!
+        assert (try assert_cloud_allowed_for_mind("minds/data", .Some("me"), false)).is_err()
+        assert_cloud_allowed_for_mind("minds/data", .Some("me"), true)?
+        assert (try assert_cloud_allowed_for_watch_dir("data/private_vault", false)).is_err()
+        assert_cloud_allowed_for_watch_dir("data/private_vault", true)?
+        let parsed = parse_lora_spec("0:0.65, 1:0.35")?
+        assert parsed.len() == 2 && parsed[0].id == 0 && parsed[1].id == 1
+    }
 }
 
 test "run_prompt works against mock llm without network" {

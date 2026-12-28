@@ -22,9 +22,34 @@ pub fn resolve_mind_db_path(minds_dir: str, mind_id: str) -> Option<(str, bool)>
     if std.sys.Fs.exists(cart_priv) ?? false { return .Some((move cart_priv, true)) }
     let top_cart = std.path.join(minds_dir, "${mind_id}.mind")
     if std.sys.Fs.exists(top_cart) ?? false { return .Some((move top_cart, true)) }
+    let top_priv = std.path.join(minds_dir, "${mind_id}.private.mind")
+    if std.sys.Fs.exists(top_priv) ?? false { return .Some((move top_priv, true)) }
     let mem_db = std.path.join(dir, "memory.sqlite")
     if std.sys.Fs.exists(mem_db) ?? false { return .Some((move mem_db, false)) }
     .None
+}
+
+/// Hard Data Diode check: returns `true` if `mind_id` is PRIVATE (by filename, path, or `.mind`
+/// `meta.trust_domain != 'public'`), so cloud LLM adapters refuse to transmit private thoughts!
+pub fn is_mind_private(minds_dir: str, mind_id: str) -> bool needs { std.sys.Fs } {
+    if contains_ascii_ci(minds_dir, "private_vault") || contains_ascii_ci(minds_dir, "/personal")
+        || eq_ascii_lower_span("me", mind_id, 0, mind_id.len())
+        || contains_ascii_ci(mind_id, ".private") {
+        return true
+    }
+    let .Some((db_path, is_cartridge)) = resolve_mind_db_path(minds_dir, mind_id) else { return false }
+    if contains_ascii_ci(db_path, ".private.mind") || contains_ascii_ci(db_path, "private_vault")
+        || contains_ascii_ci(db_path, "/personal/") {
+        return true
+    }
+    if !is_cartridge { return false }
+    let .Ok(db) = try bsqlite.Database.open(db_path) else { return true }
+    defer db.close()
+    let .Ok(rs) = try query_sql(mut db, "SELECT value FROM meta WHERE key = 'trust_domain'") else { return true }
+    if rs.len() == 0 { return true }
+    let .Ok(dom) = try cell_str(rs, 0, 0) else { return true }
+    let trimmed = dom.trim()
+    !eq_ascii_lower_span("public", trimmed, 0, trimmed.len())
 }
 
 /// Lists all available mind IDs inside `minds_dir` that have either a `.mind` cartridge or `memory.sqlite`.
@@ -92,7 +117,7 @@ priv fn search_single_mind_cartridge(db_path: str, mind_id: str, terms: [str], p
     let params = [val_text("%$term%") for term in anchors]
     let rows = query_params(
         mut db,
-        "SELECT work_title, section, para_idx, text FROM witnesses WHERE genre != 'fiction' AND (${std.text.join(clauses, " OR ")}) LIMIT 400",
+        "SELECT work_title, section, para_idx, text FROM witnesses WHERE genre != 'fiction' AND (${std.text.join(clauses, " OR ")}) LIMIT 5000",
         params,
     )?
 
@@ -120,7 +145,7 @@ priv fn search_single_mind_db(db_path: str, mind_id: str, terms: [str], per_mind
 
     let clauses = ["lower(text) LIKE ?" for _ in anchors]
     let params = [val_text("%$term%") for term in anchors]
-    let rows = query_params(mut db, "SELECT author, work_title, section, para_idx, text FROM passages WHERE ${std.text.join(clauses, " OR ")} LIMIT 400", params)?
+    let rows = query_params(mut db, "SELECT author, work_title, section, para_idx, text FROM passages WHERE ${std.text.join(clauses, " OR ")} LIMIT 5000", params)?
 
     let out: Vec<MindPassage> = []
     for i in 0..rows.len() {

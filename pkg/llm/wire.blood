@@ -27,6 +27,18 @@ pub fn encode_chat_request(req: ChatRequest) -> str fails { Error } {
     if req.temperature is .Some(temp) { w.field_f64("temperature", temp) }
     if req.max_tokens is .Some(max_tok) { w.field_u64("max_tokens", max_tok) }
 
+    if !req.lora.is_empty() {
+        w.key("lora")
+        w.begin_array()
+        for ls in req.lora {
+            w.begin_object()
+            w.field_u64("id", ls.id)
+            w.field_f64("scale", ls.scale)
+            w.end_object()
+        }
+        w.end_array()
+    }
+
     w.end_object()
     w.finish()
 }
