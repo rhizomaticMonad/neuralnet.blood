@@ -98,3 +98,17 @@ Different people care about different truths of the same system. Never flatten t
   3. `adapters.safetensors` (Apple Silicon MLX),
   4. `<mind_id>.mind` (complete portable SQLite cartridge with **both** `gguf` + `mlx` embedded + FTS5 + offline `256d int8` semantic index + verbatim witnesses).
 - **Why open-sourcing the engine + historical minds strengthens paid Mastering:** Anyone skeptical can verify the technology in 60 seconds with Wi-Fi off—turning builders into your megaphone while authors, founders, and biographers hire you for the irreducibly human craft of pruning, mastering, and aligning *their own* living mind.
+
+---
+
+## 7. Open-Source vs. Paid Engineering Deliverables (And License Choice)
+
+| Layer | 100% Open Source (Free for Any DIY Engineer) | Paid Mastering & Engineering Deliverables (`$2.5k–$15k`) |
+|---|---|---|
+| **Format & Engine** | `.mind` SQLite spec (`0x4D494E44`), pure-Blood zero-`.Net` ingestor (`pkg/neuralnet`), MLX Kiln v2 trainer, GGUF converter, Offline Semantic Indexer, Studio UI + Trace Inspector + Engine X-Ray, and Public Domain Founding Library cartridges. | — *(Remains open and auditable so clients never face vendor lock-in or black-box custody.)* |
+| **Messy Real-World Data Engineering** | Standard Markdown / Apple Voice Memos `.m4a` parsers. | Custom extractors & cleanup for 10+ years of mixed real-world exports (Voice Memos, Google Docs, Substack, Notion, Word manuscripts, PDFs, broken ASR transcripts), deduplication, and third-party/consent screening. |
+| **Editorial Mastering & LoRA Tuning** | Self-serve Trace Inspector & `train_personal.py`. | Separating a client's authentic Core from errands/echoes, tuning LoRA rank/schedule/SimPO anti-refusal steps, and running blind A/B evals + Witness Gate checks until voice fidelity genuinely passes. |
+| **Turnkey Custody Handoff** | Local CLI launch scripts. | End-to-end offline Console + Studio installation on the client's own Mac (16–64 GB), print-ready **Mastering & Provenance Audit Sheet** (SHA-256), and key-separated encrypted staging with **Cryptographic Deletion Certificate**. |
+| **Re-Mastering & Custom Integrations** | Manual re-baking when new models drop. | Quarterly/annual Re-Mastering (`v1 → v2 → v3`), upgrading the same `.mind` file from 4B → 14B/32B on newer hardware/models, and wiring local `.mind` access into custom client tools (Obsidian, CLI/editor hooks). |
+
+- **MIT vs. Apache 2.0 (Plain-English License Choice):** Both are permissive open-source licenses that let anyone use/modify the code commercially while giving you the `"PROVIDED AS IS, WITHOUT WARRANTY"` legal shield. **MIT** is one short paragraph (copyright notice + no warranty); **Apache 2.0** gives the exact same freedom **plus** explicit **trademark protection** (§ 6 — forks can't imply endorsement or misuse the *Chronomancer* name), an explicit **patent grant + patent-retaliation shield**, and a **modification notice** requirement (§ 4(b)). **Apache 2.0** is the recommended root license for `neuralnet.blood` (matching `Qwen3-4B-Instruct-2507`).
