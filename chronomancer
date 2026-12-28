@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# Chronomancer 1-Command Shortcut (`./chronomancer`)
+# Usage:
+#   ./chronomancer up                           # Boot offline multi-LoRA llama-server + Studio UI
+#   ./chronomancer train <file.mind> [model]    # Bake/upgrade Pocket B weights locally on MLX + embed GGUF
+#   ./chronomancer audit <file.mind> [...]      # Run deterministic hygiene audit on cartridge(s)
+#   ./chronomancer bench <mind1> [mind2 ...]    # Run local hill-climb scorecard against live Studio
+
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+CHRONO_HOME="${CHRONO_HOME:-$HOME/.chronomancer}"
+MLX_PY="${CHRONO_HOME}/.venv-mlx/bin/python3"
+[ -x "$MLX_PY" ] || MLX_PY="python3"
+
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+  up)
+    BASE_GGUF="${BASE_GGUF:-$CHRONO_HOME/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf}"
+    MINDS_DIR="${MINDS_DIR:-$CHRONO_HOME/table_minds}"
+    LLAMA_BIN="${LLAMA_BIN:-$(command -v llama-server || echo "$HOME/.unsloth/llama.cpp/build/bin/llama-server")}"
+    if [ ! -x "$LLAMA_BIN" ]; then
+      echo "ERROR: llama-server not found. Install llama.cpp or set LLAMA_BIN=/path/to/llama-server" >&2
+      exit 1
+    fi
+    if [ ! -f "$BASE_GGUF" ]; then
+      echo "ERROR: Base GGUF not found at $BASE_GGUF (set BASE_GGUF=...)" >&2
+      exit 1
+    fi
+    LORAS=""
+    for f in "$CHRONO_HOME/private_vault/gguf_loras/"*.gguf "$CHRONO_HOME/models/public_loras/"*.gguf; do
+      [ -f "$f" ] || continue
+      if [ -z "$LORAS" ]; then LORAS="$f"; else LORAS="${LORAS},${f}"; fi
+    done
+    echo "[chronomancer] Starting offline llama-server on 127.0.0.1:8080..."
+    LORA_ARGS=()
+    if [ -n "$LORAS" ]; then
+      LORA_ARGS=(--lora-init-without-apply --lora "$LORAS")
+    fi
+    "$LLAMA_BIN" -m "$BASE_GGUF" "${LORA_ARGS[@]}" \
+      --cache-type-k q8_0 --cache-type-v q8_0 --ctx-size 4096 \
+      --host 127.0.0.1 --port 8080 >/tmp/chronomancer_llama.log 2>&1 &
+    LLAMA_PID=$!
+    trap 'kill "$LLAMA_PID" 2>/dev/null || true' EXIT INT TERM
+    echo "[chronomancer] Starting offline Studio UI on http://127.0.0.1:8787 (Ctrl+C to stop both)..."
+    python3 "$ROOT/kiln/studio_ui.py" --minds-dir "$MINDS_DIR" --llm-url http://127.0.0.1:8080/v1 --model qwen3-4b --host 127.0.0.1 --port 8787
+    ;;
+
+  train)
+    MIND_FILE="${1:-}"
+    MODEL="${2:-mlx-community/Qwen3-4B-Instruct-2507-4bit}"
+    if [ -z "$MIND_FILE" ] || [ ! -f "$MIND_FILE" ]; then
+      echo "Usage: ./chronomancer train <path/to/cartridge.mind> [mlx-model-id]" >&2
+      exit 1
+    fi
+    "$MLX_PY" "$ROOT/kiln/mlx_local/train_personal.py" \
+      --mind-file "$MIND_FILE" \
+      --model "$MODEL" \
+      --work-dir "$CHRONO_HOME/public_kiln_work" \
+      --num-layers 36 --lora-rank 8 --lora-scale 2.0 \
+      --synth-qa 75 --simpo-steps 32
+    ;;
+
+  audit)
+    if [ "$#" -lt 1 ]; then
+      echo "Usage: ./chronomancer audit <file1.mind> [file2.mind ...]" >&2
+      exit 1
+    fi
+    python3 "$ROOT/kiln/hygiene.py" "$@"
+    ;;
+
+  bench)
+    if [ "$#" -lt 1 ]; then
+      echo "Usage: ./chronomancer bench <mind_id1> [mind_id2 ...]" >&2
+      exit 1
+    fi
+    python3 "$ROOT/kiln/hill_climb.py" --studio-url http://127.0.0.1:8787 --minds "$@"
+    ;;
+
+  *)
+    cat <<'EOF'
+Chronomancer 1-Command Shortcut
+  ./chronomancer up                         Boot offline llama-server + Studio UI (http://127.0.0.1:8787)
+  ./chronomancer train <file.mind> [model]  Bake/upgrade Pocket B LoRA (Kiln v2) & embed GGUF + MLX
+  ./chronomancer audit <file.mind> [...]    Run deterministic hygiene audit on .mind cartridge(s)
+  ./chronomancer bench <mind1> [mind2 ...]  Run live hill-climb verification scorecard
+EOF
+    ;;
+esac

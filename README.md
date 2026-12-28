@@ -70,6 +70,8 @@ python3 kiln/mlx_local/train_personal.py \
 | [`kiln/mlx_to_gguf.py`](kiln/mlx_to_gguf.py) | Zero-PyTorch NumPy MLX → `llama.cpp` GGUF LoRA converter (`< 1 s`). |
 | [`minds/`](minds/) | Public-domain Founding Library (`catalog.json`, `build_mind_corpus.py`, `cartridge.py` date-aware retrieval & Witness Gate). |
 | [`site/index.html`](site/index.html) | Self-contained fine-press showcase page (`chronomancer.me`, zero external assets). |
+| [`chronomancer`](chronomancer) | 1-command local shortcut (`./chronomancer up`, `train`, `audit`, `bench`). |
+| [`docs/TESTING_AND_UPGRADING.md`](docs/TESTING_AND_UPGRADING.md) | Tester best practices, 5-point stress test, and 1-command upgrade to 14B/32B models. |
 | [`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md) | Plain-English technical breakdown & Corpus Sizing Guide. |
 | [`docs/PRIOR_ART_AND_NOVELTY.md`](docs/PRIOR_ART_AND_NOVELTY.md) | Honest prior art, what Chronomancer innovates, Blood Lang differentiator, and four communication lenses. |
 | [`VISION.md`](VISION.md) | Core philosophy (Authored Alignment, Console + Cartridge, Anti-Sycophancy). |
