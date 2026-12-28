@@ -254,15 +254,20 @@ def build_mlx_dataset(
 
     if qa_pairs:
         for idx, p in enumerate(qa_pairs):
+            # CRITICAL: Never put the exact target passage `p["passage"]` into the system prompt
+            # when `p["answer"] == p["passage"]` (Reverse-Q), or the LoRA learns a trivial
+            # copy-from-context shortcut! Instead include ONLY orthogonal/background archive notes
+            # on 50% of turns so the LoRA learns to ignore irrelevant context and speak freshly.
             sys_use = sys_prompt
-            if idx % 2 == 0 and len(qa_pairs) >= 3:
-                dist = qa_pairs[(idx + max(1, len(qa_pairs) // 3)) % len(qa_pairs)]
-                o_clip = " ".join(p["passage"].split()[:110])
-                d_clip = " ".join(dist["passage"].split()[:90])
+            if idx % 2 == 0 and len(qa_pairs) >= 4:
+                bg1 = qa_pairs[(idx + max(1, len(qa_pairs) // 3)) % len(qa_pairs)]
+                bg2 = qa_pairs[(idx + max(2, (2 * len(qa_pairs)) // 3)) % len(qa_pairs)]
+                b1_clip = " ".join(bg1["passage"].split()[:90])
+                b2_clip = " ".join(bg2["passage"].split()[:90])
                 sys_use = (
-                    f"{sys_prompt}\n\nVerified Verbatim Witnesses:\n"
-                    f"[1] ({p['work_title']} — {p['section']}): {o_clip}\n"
-                    f"[2] ({dist['work_title']} — {dist['section']}): {d_clip}"
+                    f"{sys_prompt}\n\nBackground Archive Notes (do not copy verbatim; ignore if off-topic):\n"
+                    f"[1] ({bg1['work_title']}, {bg1['section']}): {b1_clip}\n"
+                    f"[2] ({bg2['work_title']}, {bg2['section']}): {b2_clip}"
                 )
             row = {
                 "messages": [
@@ -271,7 +276,6 @@ def build_mlx_dataset(
                     {"role": "assistant", "content": p["answer"]},
                 ]
             }
-            # Repeat clean Q&A pairs so conversational response dominates over raw monologue recitation!
             for _ in range(3):
                 qa_rows.append(row)
 
