@@ -313,6 +313,93 @@ def synthesize_local_conversational_qa(
     return out_pairs
 
 
+CLEAN_CHATML_TEMPLATE = (
+    "{%- for message in messages -%}"
+    "<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n"
+    "{%- endfor -%}"
+    "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}"
+)
+
+
+def run_mlx_lora_clean_chatml(
+    model_id: str,
+    data_dir: Path,
+    adapter_dir: Path,
+    cfg_yaml: Path,
+    batch_size: int,
+    num_layers: int,
+    iters: int,
+    lr: float,
+    max_seq_length: int,
+    seed: int,
+    offline: bool,
+) -> None:
+    """
+    Run `mlx_lm.lora` with a clean non-thinking ChatML template override so Qwen3-4B-Instruct-2507's
+    broken HuggingFace `chat_template` CANNOT inject `<think>\\n\\n</think>\\n\\n` into assistant
+    training targets (and verify token-0 alignment before step 1!).
+    """
+    if offline:
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
+    import types
+    import mlx.core as mx
+    import mlx_lm.lora as mlx_lora
+    from mlx_lm.tuner.datasets import ChatDataset, load_dataset
+    from mlx_lm.utils import load as mlx_load
+
+    # Load model + tokenizer and patch `chat_template` in memory (never mutates HF cache!)
+    mx.random.seed(seed)
+    model, tokenizer = mlx_load(model_id)
+    tokenizer.chat_template = CLEAN_CHATML_TEMPLATE
+
+    # Hard structural invariant check: verify first target token is real prose, NEVER `<think>` or `<|im_start|>`!
+    first_row = json.loads((data_dir / "train.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    check_ds = ChatDataset([first_row], tokenizer, chat_key="messages", mask_prompt=True)
+    toks, offset = check_ds.process(first_row)
+    head_txt = tokenizer.decode(toks[offset : offset + 6])
+    for forbidden in ("<think>", "</think>", "<tool_call>", "<|im_start|>"):
+        if forbidden in head_txt:
+            raise RuntimeError(f"TOKEN-0 ALIGNMENT GUARD FAILED: found `{forbidden}` in target head {head_txt!r}")
+    print(f"  [token-0 guard PASS] clean target head: {head_txt!r}")
+
+    import yaml
+    cfg_dict = yaml.safe_load(cfg_yaml.read_text(encoding="utf-8")) or {}
+    merged = dict(mlx_lora.CONFIG_DEFAULTS)
+    merged.update(
+        {
+            "model": model_id,
+            "train": True,
+            "data": str(data_dir),
+            "fine_tune_type": "lora",
+            "optimizer": "adamw",
+            "seed": seed,
+            "num_layers": num_layers,
+            "batch_size": batch_size,
+            "iters": iters,
+            "val_batches": 25,
+            "learning_rate": lr,
+            "steps_per_report": 10,
+            "steps_per_eval": 50,
+            "resume_adapter_file": None,
+            "adapter_path": str(adapter_dir),
+            "save_every": 50,
+            "test": False,
+            "max_seq_length": max_seq_length,
+            "config": str(cfg_yaml),
+            "grad_checkpoint": True,
+            "grad_accumulation_steps": 4,
+            "lr_schedule": None,
+            "lora_parameters": cfg_dict.get("lora_parameters", {"rank": 16, "scale": 1.5, "dropout": 0.05}),
+            "mask_prompt": True,
+        }
+    )
+    args = types.SimpleNamespace(**merged)
+    train_set, valid_set, _test_set = load_dataset(args, tokenizer)
+    mlx_lora.train_model(args, model, train_set, valid_set)
+
+
 def build_mlx_dataset(
     meta: Dict[str, str],
     witnesses: List[Dict[str, Any]],
@@ -339,20 +426,14 @@ def build_mlx_dataset(
     qa_rows: List[Dict[str, Any]] = []
     voice_rows: List[Dict[str, Any]] = []
 
-    def format_clean_pair(sys_c: str, user_c: str, asst_c: str) -> Dict[str, str]:
-        """
-        Emit explicit `prompt`/`completion` format (mlx-lm `CompletionsDataset`) so Qwen3's
-        ChatDataset CANNOT inject `<think>\\n\\n</think>\\n\\n` / stray `<tool_call>` tokens
-        into the unmasked assistant target!
-        """
-        sys_block = f"<|im_start|>system\n{strip_stray_special_tokens(sys_c)}<|im_end|>\n" if sys_c.strip() else ""
-        prompt = (
-            f"{sys_block}"
-            f"<|im_start|>user\n{strip_stray_special_tokens(user_c)}<|im_end|>\n"
-            f"<|im_start|>assistant\n"
-        )
-        completion = f"{strip_leading_noise(asst_c)}<|im_end|>\n"
-        return {"prompt": prompt, "completion": completion}
+    def format_clean_pair(sys_c: str, user_c: str, asst_c: str) -> Dict[str, Any]:
+        """Emit pure `{"messages": [...]}` (`ChatDataset`); clean ChatML template is enforced by `run_mlx_lora_clean_chatml`."""
+        msgs: List[Dict[str, str]] = []
+        if sys_c.strip():
+            msgs.append({"role": "system", "content": strip_stray_special_tokens(sys_c)})
+        msgs.append({"role": "user", "content": strip_stray_special_tokens(user_c)})
+        msgs.append({"role": "assistant", "content": strip_leading_noise(asst_c)})
+        return {"messages": msgs}
 
     if qa_pairs:
         for idx, p in enumerate(qa_pairs):
@@ -399,7 +480,7 @@ def build_mlx_dataset(
             seen_v: set[str] = set()
             uniq_voice: List[Dict[str, str]] = []
             for vr in voice_rows:
-                key = vr["completion"][:160]
+                key = vr["messages"][-1]["content"][:160]
                 if key not in seen_v:
                     seen_v.add(key)
                     uniq_voice.append(vr)
@@ -607,15 +688,22 @@ def main() -> None:
     print(f"  Iterations : {eff_iters} (batch={args.batch_size}, grad_accum=4, grad_checkpoint=ON)")
 
     if args.dry_run:
-        print("  [dry-run] Command:", " ".join(cmd))
+        print("  [dry-run] Ready for clean ChatML MLX LoRA training (dry-run skipped).")
         return
 
-    env = os.environ.copy()
-    if args.offline:
-        env["HF_HUB_OFFLINE"] = "1"
-        env["TRANSFORMERS_OFFLINE"] = "1"
-
-    subprocess.run(cmd, env=env, check=True)
+    run_mlx_lora_clean_chatml(
+        model_id=args.model,
+        data_dir=data_dir,
+        adapter_dir=adapter_dir,
+        cfg_yaml=cfg_yaml,
+        batch_size=args.batch_size,
+        num_layers=args.num_layers,
+        iters=eff_iters,
+        lr=args.lr,
+        max_seq_length=args.max_seq_length,
+        seed=args.seed,
+        offline=args.offline,
+    )
     embedded = embed_adapters_into_mind(args.mind_file, adapter_dir, base_model=args.model)
     print(f"[OK] Embedded local MLX adapter into `{args.mind_file}` -> {json.dumps(embedded)}")
 

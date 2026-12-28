@@ -880,8 +880,8 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
 
                 lora_map = fetch_llama_lora_map(safe_llm)
                 if mode == "roundtable" and len(minds) >= 2:
-                    paths = [Path(m["path"]) for m in minds.values()]
-                    ranked = route_across_minds_zero_ram(prompt, paths, temperature=0.55)
+                    mind_sources = {mid: Path(m["path"]) for mid, m in minds.items()}
+                    ranked = route_across_minds_zero_ram(prompt, mind_sources, temperature=0.55)
                     speakers = [mid for mid, _prob, _det in ranked[:2] if mid in minds]
                 else:
                     speakers = [mind_id if mind_id in minds else next(iter(minds.keys()))]
