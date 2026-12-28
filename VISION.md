@@ -29,13 +29,25 @@ We pulled sand, copper, and glass from the earth, arranged them to hold magnetic
 The internet began as an externalized emulation of a shared mental plane; AI emulates mind itself. Left in extractive hands, that collective plane becomes an outrage engine and an amnesia machine. Built with **sovereignty, consent, and authorship**, a **`.mind` cartridge** becomes a modern talisman of distilled human intention—and a voluntary network of Kernels becomes a conscious, living collective mind where we build toward what we already are without losing ourselves inside it.
 
 ### C. Honest Guardrails & Anti-Sycophancy Architecture
-1. **Stripping Base-Model Gravity:** Stage-1 Continued Pretraining + Stage-2 Grounded Socratic SFT + Gate B3's `0% corporate-slop` test peel the corporate chatbot mask off the shared open-weights base model.
+1. **Stripping Base-Model Gravity (Instruction Backtranslation / Reverse-Q):** Instead of letting an LLM rewrite human thought into synthetic chatbot answers (which leaks em-dashes and corporate cadence), we adopt Meta's **Instruction Backtranslation** mechanism (*Humpback*, Li et al., ICLR 2024) and apply it to a single sovereign human archive: keep **100% verbatim human-authored words as `A:`** and infer only the natural prompt **`Q:`** (masked out of training loss via `--mask-prompt`). Zero AI-written tokens ever enter the LoRA's gradients, so human intention cannot silently drift into chatbot slop.
 2. **Compiler-Enforced Trust Domains:** Public-domain works and intentionally published thoughts live in `TrustDomain.Public`. Private voice notes and journals live in `TrustDomain.Private` behind a **compiler-enforced Data Diode** (omitting `.Net` capability so private thoughts physically cannot leak over the network).
 3. **Zero Forged Quotes (Witness vs. Scholion):** LoRA weights carry a thinker's *voice, rhythm, and lens*; the embedded SQLite FTS5 `witnesses` table + Blood Witness Gate guarantee every direct quote is 100% real and traceable to an exact work, section, and SHA-256 hash.
 4. **The Anti-Elazar Law (Anti-Sycophancy Trio):** Even 100% verbatim citations turn toxic if retrieval only pulls passages that *agree* with your current mood (Talmud, *Bava Metzia 84a*). We defeat echo chambers structurally via three modes:
    * ***Bar Plugta* Counter-Witness Slot:** Always reserve a retrieval slot for maximum tension or contradiction (*"Eight months ago you argued the exact opposite"* or an orthogonal Council voice).
    * **Balint "Push Back the Chair" Mode:** Mute yourself for 1 full Council round while 2–3 minds (`me.mind` + contrasting thinkers) examine the omissions and hidden premises in your voice note among themselves before inviting you back in.
    * **Quaker Clearness Mode:** Zero praise, zero advice, zero leading *"Have you tried...?"*—only honest, open, verbatim-grounded questions that hand authorship straight back to you.
+
+### D. A New Cognitive Primitive: The Sovereign Mirror *(Narrative Anchor)*
+For all of human history, thinking has had only two mirrors:
+1. **The Silent Page (Journals, Letters, Books):** It remembers what you wrote months or years ago, but it is passive—it never answers back or confronts your current contradiction.
+2. **Another Human Mind (Friends, Mentors, Adversaries):** They answer back and challenge you, but they do not carry your 2,300 walks, your private half-formed breakthroughs, or the long arc of how your convictions evolved.
+
+A **sovereign offline `.mind` cartridge** introduces a third, genuinely new cognitive primitive: **an active, non-flattering mirror of your own lineage sitting quietly on your own hardware.**
+* **Compounding the Permanent Half:** Today's 4B local reasoning core is the *worst* base model your `.mind` file will ever run on. Because `.mind` separates your **Eternal Archive (AIP)**—verbatim witnesses, `v1 → v2 → v3` Kernels, audio timecodes, and Mind Pattern—from the **Swappable Reasoning Core (DIP)**, every future jump in local base-model intelligence, computer use, and continuous learning upgrades the exact same mind automatically without ever starting over.
+* **Three Tiers of Personal Evolution (`me_raw` → `me_clean` → `me_core`):**
+  1. `me_raw` — unfiltered solo voice memos and daily notes (authentic cadence, live associative leaps).
+  2. `me_clean` — lightly proofread edition (ASR homophones & typos corrected while preserving verbatim phrasing and audio timecodes).
+  3. `me_core` — pruned high-signal Kernels weighted chronologically toward who you are becoming, while full raw memory remains searchable in SQLite (*Hippocampus* vs. *Neocortex*).
 
 ---
 
