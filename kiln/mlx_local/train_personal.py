@@ -736,9 +736,10 @@ def run_mlx_lora_clean_chatml(
             pass
 
         def on_val_loss_report(self, info: Dict[str, Any]) -> None:
-            it = int(info.get("iteration", 0))
+            # mlx_lm passes `iteration = it - 1`, whereas saved files are named `{it:07d}_adapters.safetensors`
+            it = int(info.get("iteration", 0)) + 1
             vl = float(info.get("val_loss", float("inf")))
-            if it > 0 and math.isfinite(vl) and vl < self.best_val:
+            if it > 1 and math.isfinite(vl) and vl < self.best_val:
                 self.best_val = vl
                 self.best_iter = it
 
