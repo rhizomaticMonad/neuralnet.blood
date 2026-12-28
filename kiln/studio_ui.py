@@ -620,8 +620,8 @@ function updateMetaBar() {
     return;
   }
   const wits = Number(cur.witnesses || 0).toLocaleString();
-  $('cartridgeMeta').innerHTML = `<strong>${escapeHtml(cur.file_name || cur.mind_id + '.mind')}</strong> · ${cur.size_mb ?? '?'} MB · ${wits} witnesses`;
-  $('emptySigil').textContent = `${cur.file_name || cur.mind_id} · ${cur.trust_domain} · ${wits} WITNESSES`;
+  $('cartridgeMeta').innerHTML = `<strong>${escapeHtml(cur.file_name || cur.mind_id + '.mind')}</strong> · ${cur.size_mb ?? '?'} MB · ${wits} notes &amp; memos`;
+  $('emptySigil').textContent = `${cur.file_name || cur.mind_id} · ${cur.trust_domain} · ${wits} NOTES & MEMOS`;
 }
 
 async function boot() {
@@ -687,20 +687,35 @@ function addUserTurn(text) {
   $('feed').scrollTop = $('feed').scrollHeight;
 }
 
+function cleanSourceTitle(raw) {
+  let s = String(raw || '').replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+  // Collapse duplicated leading date prefixes like "2026 10 31 2026 10 31 ..."
+  s = s.replace(/^(20\d{2}) (\d{2}) (\d{2})(?: \1 \2 \3)?\s*/, '$1-$2-$3 · ');
+  // Strip trailing 6-8 char hex hash suffix
+  s = s.replace(/\s+[0-9a-f]{6,8}$/i, '').trim();
+  return s || 'Archive passage';
+}
+
 function addMindTurn(speaker, gateObj, body, witnesses) {
   clearEmpty();
   const el = document.createElement('article');
   el.className = 'turn-mind';
-  const ok = !gateObj || gateObj.cockpit_state === 'DARK_NOMINAL';
-  const gateText = ok ? 'VERIFIED · NOMINAL' : `SCHOLION · ${gateObj.unverified_count} UNVERIFIED`;
+  const unv = gateObj ? Number(gateObj.unverified_count || 0) : 0;
+  const ver = gateObj ? Number(gateObj.verified_count || 0) : 0;
+  const ok = unv === 0;
+  const gateText = !ok
+    ? `${unv} Unverified Quote${unv === 1 ? '' : 's'}`
+    : (ver > 0
+        ? `${ver} Verbatim Quote${ver === 1 ? '' : 's'} Verified`
+        : 'Grounded · Zero Forged Quotes');
   let witHtml = '';
   if (witnesses && witnesses.length) {
     const items = witnesses.map(w => {
-      const cleanSrc = escapeHtml((w.work || '').replace(/_/g, ' '));
+      const cleanSrc = escapeHtml(cleanSourceTitle(w.work));
       const clip = escapeHtml((w.text || '').slice(0, 220));
       return `<div class="wit-item"><span class="wit-src">${cleanSrc}</span>"${clip}${w.text.length > 220 ? '…' : ''}"</div>`;
     }).join('');
-    witHtml = `<details class="witnesses"><summary>▸ ${witnesses.length} Witness${witnesses.length === 1 ? '' : 'es'} Grounded</summary><div class="wit-list">${items}</div></details>`;
+    witHtml = `<details class="witnesses"><summary>▸ ${witnesses.length} source passage${witnesses.length === 1 ? '' : 's'} from your archive</summary><div class="wit-list">${items}</div></details>`;
   }
   el.innerHTML = `
     <div class="turn-head">
