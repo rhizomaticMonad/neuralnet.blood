@@ -132,6 +132,9 @@ def call_local_llm(
         "model": model,
         "messages": msgs,
         "temperature": temperature,
+        "top_p": 0.9,
+        "min_p": 0.05,
+        "repetition_penalty": 1.12,
         "max_tokens": max_tokens,
     }
     if lora_scales:
