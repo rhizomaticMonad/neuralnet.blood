@@ -1459,8 +1459,9 @@ def route_across_minds_zero_ram(
 
 
 def _norm_quote(s: str) -> str:
-    # Strip inline scripture verse numbers (`[1:2]` or `1:2`) so continuous multi-verse quotes verify cleanly!
-    no_cv = re.sub(r"\[?\b\d{1,3}:\d{1,3}\b\]?", " ", s)
+    # Strip inline scripture verse numbers (`[1:2]`, `Psalm 23:1]`, `1:2`) so continuous multi-verse quotes verify cleanly!
+    no_cv = re.sub(r"^\s*(?:[1-3]\s+)?[A-Za-z]+\s+\d{1,3}:\d{1,3}\s*[\]\):\-]*\s*", "", s)
+    no_cv = re.sub(r"\[?\b\d{1,3}:\d{1,3}\b\]?", " ", no_cv)
     return re.sub(r"[^a-z0-9]+", " ", no_cv.lower()).strip()
 
 
@@ -1475,9 +1476,8 @@ def verify_reply_citations(
       - Exact substring match in normalized witness -> `VERIFIED_WITNESS` (with canonical URN!)
       - Otherwise -> downgraded to `SCHOLION_UNVERIFIED` + lights the Dark Cockpit amber lamp!
     """
-    # Match ALL paired quotes from length 1 first (never skip short quotes like "Word" in the regex,
-    # or the regex pairs the closing quote of "Word" with the opening quote of the next quote!)
-    raw_quotes = re.findall(r'["“]([^"”]{1,320})["”]', reply_text)
+    # Match ALL paired quotes from length 1 up to 1200 chars (covers full multi-verse psalms!)
+    raw_quotes = re.findall(r'["“]([^"”]{1,1200})["”]', reply_text)
     norm_witnesses = [
         (w, _norm_quote(str(w.get("full_text") or w.get("text") or ""))) for w in witnesses
     ]
