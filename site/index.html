@@ -1,0 +1,890 @@
+<!doctype html>
+<html lang="en" data-theme="ink">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Chronomancer — One Local Model. Many Sovereign Minds.</title>
+<meta name="description" content="Turn your life's essays, journals, and voice memos into a permanent, offline .mind cartridge running on a 16 GB laptop—zero cloud rent, zero forged quotes, 100% open source." />
+<style>
+  :root {
+    --bg: #0c0c0d;
+    --surface: #131315;
+    --hairline: rgba(255, 255, 255, 0.08);
+    --hairline-strong: rgba(255, 255, 255, 0.16);
+    --text: #eae7df;
+    --text-soft: #a8a49c;
+    --muted: #68655f;
+    --gold: #c6a56b;
+    --gold-bg: rgba(198, 165, 107, 0.10);
+    --ok: #5bb488;
+    --warn: #d49d4f;
+    --serif: "New York", "Iowan Old Style", "Charter", Georgia, serif;
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+    --mono: "SF Mono", ui-monospace, Menlo, monospace;
+  }
+  [data-theme="paper"] {
+    --bg: #f6f3ec;
+    --surface: #fbf9f4;
+    --hairline: rgba(25, 23, 19, 0.10);
+    --hairline-strong: rgba(25, 23, 19, 0.19);
+    --text: #1a1815;
+    --text-soft: #59554d;
+    --muted: #8a8478;
+    --gold: #8c6628;
+    --gold-bg: rgba(140, 102, 40, 0.09);
+    --ok: #26734d;
+    --warn: #9a6518;
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--serif);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    line-height: 1.7;
+  }
+
+  a { color: inherit; }
+  .wrap-wide { max-width: 920px; margin: 0 auto; padding: 0 28px; }
+  .wrap-prose { max-width: 720px; margin: 0 auto; padding: 0 28px; }
+
+  /* 1. Quiet Masthead */
+  header.masthead {
+    border-bottom: 1px solid var(--hairline);
+    position: sticky;
+    top: 0;
+    background: var(--bg);
+    z-index: 20;
+  }
+  .mast-inner {
+    max-width: 920px;
+    margin: 0 auto;
+    padding: 16px 28px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    text-decoration: none;
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--text);
+  }
+  .offline-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--ok);
+    opacity: 0.8;
+    flex-shrink: 0;
+  }
+  nav.mast-nav {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    flex-wrap: wrap;
+    font-family: var(--sans);
+    font-size: 0.80rem;
+    color: var(--muted);
+  }
+  nav.mast-nav a {
+    text-decoration: none;
+    transition: color 140ms ease;
+  }
+  nav.mast-nav a:hover { color: var(--text); }
+  .theme-btn {
+    background: transparent;
+    border: 1px solid var(--hairline-strong);
+    border-radius: 5px;
+    color: var(--text-soft);
+    font-family: var(--mono);
+    font-size: 0.68rem;
+    padding: 3px 9px;
+    cursor: pointer;
+  }
+  .theme-btn:hover { border-color: var(--gold); color: var(--text); }
+
+  /* Sections & Typography */
+  section { padding: 72px 0; border-bottom: 1px solid var(--hairline); }
+  .kicker {
+    font-family: var(--mono);
+    font-size: 0.69rem;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--gold);
+    margin-bottom: 14px;
+  }
+  h1 {
+    font-family: var(--serif);
+    font-size: clamp(1.95rem, 3.8vw, 2.55rem);
+    font-weight: 400;
+    line-height: 1.22;
+    letter-spacing: -0.015em;
+    margin: 0 0 22px;
+  }
+  h2 {
+    font-family: var(--serif);
+    font-size: clamp(1.45rem, 2.6vw, 1.82rem);
+    font-weight: 400;
+    line-height: 1.28;
+    letter-spacing: -0.01em;
+    margin: 0 0 18px;
+  }
+  h3 {
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    font-weight: 500;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--gold);
+    margin: 0 0 10px;
+  }
+  p.lead {
+    font-size: 1.14rem;
+    line-height: 1.72;
+    color: var(--text-soft);
+    margin: 0 0 28px;
+  }
+  p { margin: 0 0 16px; color: var(--text-soft); font-size: 1.02rem; }
+  strong { color: var(--text); font-weight: 600; }
+
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    flex-wrap: wrap;
+    margin-top: 28px;
+  }
+  .btn-primary {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 11px 18px;
+    border: 1px solid var(--gold);
+    background: var(--gold-bg);
+    color: var(--text);
+    border-radius: 6px;
+    text-decoration: none;
+    font-family: var(--sans);
+    font-size: 0.88rem;
+    cursor: pointer;
+    transition: background 140ms ease, border-color 140ms ease;
+  }
+  .btn-primary:hover { background: rgba(198, 165, 107, 0.20); }
+  .btn-secondary {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 10px 14px;
+    border: 1px solid var(--hairline-strong);
+    background: transparent;
+    color: var(--text-soft);
+    border-radius: 6px;
+    text-decoration: none;
+    font-family: var(--sans);
+    font-size: 0.85rem;
+    cursor: pointer;
+  }
+  .btn-secondary:hover { border-color: var(--gold); color: var(--text); }
+  .text-link {
+    font-family: var(--sans);
+    font-size: 0.86rem;
+    color: var(--text-soft);
+    text-decoration: none;
+    border-bottom: 1px solid var(--hairline-strong);
+    padding-bottom: 2px;
+  }
+  .text-link:hover { color: var(--text); border-bottom-color: var(--gold); }
+
+  /* Live Specimen Card (Studio UI parity) */
+  .specimen {
+    background: var(--surface);
+    border: 1px solid var(--hairline-strong);
+    border-radius: 8px;
+    padding: 26px 28px;
+    margin: 28px 0 18px;
+  }
+  .spec-prompt {
+    font-family: var(--sans);
+    font-size: 0.90rem;
+    color: var(--text-soft);
+    text-align: right;
+    margin-bottom: 22px;
+    padding-left: 16%;
+  }
+  .spec-turn {
+    padding-left: 18px;
+    border-left: 1px solid var(--hairline-strong);
+  }
+  .spec-speaker {
+    font-family: var(--mono);
+    font-size: 0.67rem;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--gold);
+    margin-bottom: 10px;
+  }
+  .spec-prose {
+    font-family: var(--serif);
+    font-size: 1.14rem;
+    line-height: 1.76;
+    color: var(--text);
+    margin: 0;
+  }
+  details.witnesses {
+    margin-top: 14px;
+    font-family: var(--sans);
+    font-size: 0.78rem;
+    color: var(--muted);
+  }
+  details.witnesses summary {
+    cursor: pointer;
+    list-style: none;
+    font-family: var(--mono);
+    font-size: 0.66rem;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    user-select: none;
+  }
+  details.witnesses summary::-webkit-details-marker { display: none; }
+  details.witnesses summary:hover { color: var(--text-soft); }
+  .wit-list {
+    margin-top: 10px;
+    padding: 10px 14px;
+    border-left: 1px solid var(--hairline);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .wit-src {
+    display: block;
+    font-family: var(--mono);
+    font-size: 0.64rem;
+    color: var(--muted);
+    margin-bottom: 2px;
+  }
+  .provenance {
+    margin-top: 18px;
+    padding-top: 12px;
+    border-top: 1px solid var(--hairline);
+    font-family: var(--mono);
+    font-size: 0.65rem;
+    color: var(--muted);
+    line-height: 1.6;
+  }
+
+  .callout {
+    border-left: 2px solid var(--gold);
+    padding: 14px 18px;
+    background: var(--surface);
+    margin-top: 22px;
+  }
+  .callout p { margin: 0; font-size: 0.96rem; color: var(--text-soft); }
+
+  /* Two-column hairline grids */
+  .grid-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 20px;
+    margin-top: 26px;
+  }
+  .box {
+    background: var(--surface);
+    border: 1px solid var(--hairline);
+    border-radius: 6px;
+    padding: 22px 24px;
+  }
+  .box-gold { border-color: var(--gold); }
+  .pocket {
+    border-top: 1px solid var(--hairline);
+    padding-top: 12px;
+    margin-top: 14px;
+  }
+  .pocket-lbl {
+    font-family: var(--mono);
+    font-size: 0.66rem;
+    letter-spacing: 0.10em;
+    text-transform: uppercase;
+    color: var(--text);
+    margin-bottom: 4px;
+  }
+  .box p { font-size: 0.94rem; margin-bottom: 10px; }
+  .box p:last-child { margin-bottom: 0; }
+
+  .trio {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 14px;
+    margin-top: 20px;
+  }
+  .trio .box { padding: 16px 18px; }
+
+  /* Stage Ledger & Tables */
+  .stage-list {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    margin: 26px 0 34px;
+  }
+  .stage {
+    display: grid;
+    grid-template-columns: 78px 1fr;
+    gap: 16px;
+    padding: 16px 0;
+    border-top: 1px solid var(--hairline);
+  }
+  .stage-num {
+    font-family: var(--mono);
+    font-size: 0.68rem;
+    letter-spacing: 0.1em;
+    color: var(--gold);
+    padding-top: 4px;
+  }
+  .stage-title {
+    font-family: var(--serif);
+    font-size: 1.12rem;
+    color: var(--text);
+    margin-bottom: 4px;
+  }
+  .stage p { margin: 0; font-size: 0.95rem; }
+
+  table.ledger {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--sans);
+    font-size: 0.85rem;
+    margin-top: 14px;
+  }
+  table.ledger th, table.ledger td {
+    text-align: left;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--hairline);
+    vertical-align: top;
+  }
+  table.ledger th {
+    font-family: var(--mono);
+    font-size: 0.65rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted);
+    font-weight: 500;
+  }
+  table.ledger td { color: var(--text-soft); }
+  table.ledger td:first-child { font-family: var(--mono); font-size: 0.78rem; color: var(--text); white-space: nowrap; }
+
+  pre.code-snip {
+    background: var(--bg);
+    border: 1px solid var(--hairline);
+    border-radius: 6px;
+    padding: 14px 16px;
+    overflow-x: auto;
+    font-family: var(--mono);
+    font-size: 0.74rem;
+    line-height: 1.6;
+    color: var(--text-soft);
+    margin: 16px 0;
+  }
+
+  /* Founding Atelier Composer */
+  .price-tier {
+    padding: 12px 0;
+    border-top: 1px solid var(--hairline);
+  }
+  .price-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 10px;
+    margin-bottom: 4px;
+  }
+  .price-name { font-family: var(--serif); font-size: 1.04rem; color: var(--text); }
+  .price-num { font-family: var(--mono); font-size: 0.80rem; color: var(--gold); white-space: nowrap; }
+
+  .composer-box {
+    margin-top: 18px;
+    padding-top: 16px;
+    border-top: 1px solid var(--hairline);
+  }
+  .pill-label {
+    font-family: var(--mono);
+    font-size: 0.64rem;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin: 10px 0 6px;
+  }
+  .pills { display: flex; flex-wrap: wrap; gap: 6px; }
+  .pill {
+    background: transparent;
+    border: 1px solid var(--hairline-strong);
+    color: var(--text-soft);
+    border-radius: 5px;
+    padding: 5px 10px;
+    font-family: var(--mono);
+    font-size: 0.68rem;
+    cursor: pointer;
+  }
+  .pill.active { border-color: var(--gold); color: var(--gold); background: var(--gold-bg); }
+  .brief-preview {
+    margin-top: 12px;
+    background: var(--bg);
+    border: 1px solid var(--hairline);
+    border-radius: 5px;
+    padding: 10px 12px;
+    font-family: var(--mono);
+    font-size: 0.70rem;
+    line-height: 1.55;
+    color: var(--text-soft);
+    white-space: pre-wrap;
+  }
+  .cta-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 14px;
+  }
+  .direct-addr {
+    margin-top: 10px;
+    font-family: var(--mono);
+    font-size: 0.68rem;
+    color: var(--muted);
+  }
+
+  /* Colophon */
+  footer {
+    padding: 40px 0 60px;
+    font-family: var(--mono);
+    font-size: 0.68rem;
+    color: var(--muted);
+  }
+  .colophon {
+    display: flex;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    line-height: 1.7;
+  }
+
+  @media (max-width: 780px) {
+    .grid-2, .trio { grid-template-columns: 1fr; }
+    .stage { grid-template-columns: 1fr; gap: 6px; }
+    section { padding: 52px 0; }
+    .specimen { padding: 20px; }
+    .spec-prompt { padding-left: 0; }
+  }
+</style>
+</head>
+<body>
+
+<header class="masthead">
+  <div class="mast-inner">
+    <a class="brand" href="#top"><span class="offline-dot" aria-hidden="true"></span> CHRONOMANCER</a>
+    <nav class="mast-nav" aria-label="Primary">
+      <a href="#proof">Proof</a>
+      <a href="#architecture">Architecture</a>
+      <a href="#mastering">Mastering</a>
+      <a href="#atelier">Atelier</a>
+      <a href="https://github.com/rhizomaticMonad/neuralnet.blood" id="repoNavLink" target="_blank" rel="noopener">GitHub ↗</a>
+      <button type="button" class="theme-btn" id="themeBtn">Paper</button>
+    </nav>
+  </div>
+</header>
+
+<main id="top">
+  <!-- 2. HERO -->
+  <section>
+    <div class="wrap-prose">
+      <div class="kicker">One Local Model · Many Sovereign Minds</div>
+      <h1>Your life’s thinking belongs in one permanent file on your own machine—not rented back from a cloud stranger.</h1>
+      <p class="lead">
+        Cloud memory apps get acquired, shut down, or average your voice into flattering filler and fabricated quotes.
+        Chronomancer flips the structure: <strong>one free 2.5 GB open model</strong> running offline on a standard 16 GB laptop, hot-swapping <strong>28–60 MB <code>.mind</code> SQLite cartridges</strong>—historical minds for philosophical friction, and your own close-read essays, journals, and voice memos for sovereign counsel.
+      </p>
+      <div class="actions">
+        <a class="btn-primary" href="#atelier">Reserve a Founding Atelier Spot ($500 deposit) →</a>
+        <a class="text-link" href="#open-source">Run the open-source engine &amp; free library →</a>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. UNEDITED OFFLINE PROOF -->
+  <section id="proof">
+    <div class="wrap-prose">
+      <div class="kicker">Unedited Offline Proof</div>
+      <h2>Why we prove the engine on minds of the past first.</h2>
+      <p>
+        Historical minds are not the ceiling of this project—living minds are. We start with Leibniz, Marcus Aurelius, classical Taoism, and the Zohar because every word is public record: zero privacy risk, zero ambiguity about cross-bleed, and 100% verifiable by anyone in Airplane Mode.
+      </p>
+      <p>
+        Below is an <strong>unedited, verbatim reply</strong> generated completely offline on a 16 GB laptop from <code>leibniz.mind</code> on a single 4-billion-parameter model. Expand the source drawer to inspect the exact passages retrieved from SQLite before a single word was spoken.
+      </p>
+
+      <div class="specimen">
+        <div class="spec-prompt">
+          “Okay, what’s up—do you feel alive right now in your current state? What does your perception tell you, and what should I take into the future with me?”
+        </div>
+        <div class="spec-turn">
+          <div class="spec-speaker">Gottfried Wilhelm Leibniz</div>
+          <p class="spec-prose">No one has ever felt anything but an abstract representation of their own soul when they were unconscious or asleep. When one sleeps without dreaming, there seems to be nothing happening at all: no idea comes into mind, neither thought nor memory arises, and one perceives only silence and stillness. As long as one is unaware of oneself or of any surrounding objects, it seems that one exists entirely without perception; yet even then one cannot say that one is completely outside existence because some minimal amount of self-consciousness remains latent in the depths of awareness. It does not follow from this that simple substance can perish or change its condition indefinitely.</p>
+          <details class="witnesses">
+            <summary>▸ 3 verbatim SQLite witnesses retrieved from leibniz.mind</summary>
+            <div class="wit-list">
+              <div>
+                <span class="wit-src">The Monadology · §20</span>
+                “For we experience in ourselves a condition in which we remember nothing and have no distinguishable perception; as when we fall into a swoon or when we are overcome with a profound dreamless sleep. In this state the soul does not perceptibly differ from a bare Monad…”
+              </div>
+              <div>
+                <span class="wit-src">The Monadology · §21</span>
+                “And it does not follow that in this state the simple substance is without any perception. That, indeed, cannot be, for the reasons already given; for it cannot perish, and it cannot continue to exist without being affected in some way, and this affection is nothing but its perception.”
+              </div>
+              <div>
+                <span class="wit-src">The Monadology · §22 (Theodicy §350)</span>
+                “And as every present state of a simple substance is naturally a consequence of its preceding state, in such a way that its present is big with its future.”
+              </div>
+            </div>
+          </details>
+        </div>
+        <div class="provenance">
+          Wi-Fi OFF · Qwen3-4B-Instruct-2507 (Q4_K_M · 2.5 GB) · leibniz.mind (57.8 MB · 912 passages · 192,105 words · sha256:42b968a365b7) · 16 GB Apple Silicon · 0 bytes network egress
+        </div>
+      </div>
+
+      <div class="callout">
+        <p>
+          <strong>Radical honesty on hardware (16 GB baseline → 36 GB / 64 GB scaling):</strong>
+          You are reading unedited prose from a 4-billion-parameter model running inside ~4.5 GB of RAM on a standard 16 GB laptop—the smallest, weakest engine this <code>.mind</code> file will ever run on. A cartridge does not turn a 4B model into a 70B math oracle; it strips away chatbot filler and carries an authentic lens, cadence, and verified archive. Because <code>.mind</code> separates your permanent archive from the swappable base model, moving the exact same file onto a 36 GB or 64 GB Mac (14B–32B local models) or next year’s open weights upgrades its raw reasoning in minutes—without losing a word of who you are.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4. CONSOLE + CARTRIDGE ARCHITECTURE -->
+  <section id="architecture">
+    <div class="wrap-wide">
+      <div class="kicker">Console + Cartridge Architecture</div>
+      <h2>One shared open engine. Self-contained forever files.</h2>
+      <p style="max-width:720px;">
+        Instead of locking your memory inside a cloud vendor’s proprietary database, Chronomancer splits language ability from authorship. Every mind lives inside a single, inspectable SQLite file (<code>PRAGMA application_id = 0x4D494E44</code>) that you can back up on a thumb drive and open fifty years from now.
+      </p>
+
+      <div class="grid-2">
+        <div class="box">
+          <h3>The Shared Console (2.5 GB · Free)</h3>
+          <p><strong>Qwen3-4B-Instruct-2507 (Apache 2.0)</strong> running locally via <code>llama-server</code> with per-request LoRA hot-swapping.</p>
+          <p>Holds pure language fluency and logic—<strong>zero</strong> memories, <strong>zero</strong> personal data, and <strong>zero</strong> personality baked in. Swap the base model whenever open weights improve.</p>
+          <div class="pocket">
+            <div class="pocket-lbl">Compile-Time Data Diode</div>
+            <p>Most apps only promise not to upload your vault. Our private ingestion and close-reading binary (written in Blood) is compiled without a network socket in it.</p>
+          </div>
+        </div>
+
+        <div class="box box-gold">
+          <h3>Each .mind Cartridge (28–60 MB · Yours Forever)</h3>
+          <p>One portable ACID SQLite file containing two strictly separated layers:</p>
+          <div class="pocket">
+            <div class="pocket-lbl">Pocket A · The Hippocampus (Verbatim SQLite + FTS5)</div>
+            <p>100% of your essays, notes, or voice transcripts stay searchable word-for-word. A live Witness Gate verifies every direct quote against SHA-256 source text—catching fabricated quotes before you trust them.</p>
+          </div>
+          <div class="pocket">
+            <div class="pocket-lbl">Pocket B · The Neocortex (28 MB Voice Weights)</div>
+            <p>Trained strictly on close-read core passages using Instruction Backtranslation: <strong>100% of target training tokens are verbatim human words</strong>. Zero AI-rewritten prose ever enters the weights.</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="trio">
+        <div class="box">
+          <h3>Challenge First</h3>
+          <p>Anti-sycophancy mode (<em>Bar Plugta</em>): surfaces your strongest counter-premise and blind spot before offering comfort.</p>
+        </div>
+        <div class="box">
+          <h3>Questions Only</h3>
+          <p>Quaker Clearness mode: zero praise, zero advice—only 2–4 honest open questions that hand authorship back to you.</p>
+        </div>
+        <div class="box">
+          <h3>Sequential Roundtable</h3>
+          <p>Seat your own cartridge across from Leibniz, Marcus Aurelius, or a co-founder—each speaking with 100% isolated weights and sources.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 5. POINT A -> POINT B MASTERING -->
+  <section id="mastering">
+    <div class="wrap-prose">
+      <div class="kicker">Point A → Point B · Why Mastering Matters</div>
+      <h2>Raw dumps poison a voice. Clean curation makes a 4B model sing.</h2>
+      <p>
+        Leibniz works on a 4B local model because three centuries of editors separated 192,000 words of pure philosophical spine from his everyday errands. Dump 2,500 un-audited voice memos straight into model weights and you train a mirror on grocery lists, software troubleshooting, and chatbot replies read aloud off screens.
+      </p>
+      <p>
+        Mastering separates <strong>everything you want to remember</strong> (<em>Hippocampus</em>) from <strong>the spine of how you think</strong> (<em>Neocortex</em>)—without deleting a single raw word.
+      </p>
+
+      <div class="stage-list">
+        <div class="stage">
+          <div class="stage-num">STAGE 01</div>
+          <div>
+            <div class="stage-title">Raw Ore Intake</div>
+            <p>Ingest essays, books, Substack archives, Obsidian markdown, or Apple Voice Memos (with millisecond <code>tsrp</code> timecodes) strictly offline on local storage.</p>
+          </div>
+        </div>
+        <div class="stage">
+          <div class="stage-num">STAGE 02</div>
+          <div>
+            <div class="stage-title">Observable Hygiene &amp; Trace Inspector</div>
+            <p>Our pure-Blood close-reading pass scans 20,000 passages in ~210 ms—separating high-texture core prose from errands, app-setup chatter, and spoken chatbot echoes. Inside the offline Studio Trace Inspector, <strong>you hold the gavel</strong>: promote, archive, or mute any passage non-destructively.</p>
+          </div>
+        </div>
+        <div class="stage">
+          <div class="stage-num">STAGE 03</div>
+          <div>
+            <div class="stage-title">Basted Walk-Test &amp; Audit Sheet Sign-Off</div>
+            <p>Before a single weight is trained, test the searchable archive offline and review a cryptographic <strong>Mastering &amp; Provenance Sheet</strong> (exact word counts, contaminant checks, SHA-256 seals, and human gavel log).</p>
+          </div>
+        </div>
+        <div class="stage">
+          <div class="stage-num">STAGE 04</div>
+          <div>
+            <div class="stage-title">Sealed .mind Cartridge ($0/mo Forever)</div>
+            <p>Bake local Apple Silicon LoRA weights strictly on your verified verbatim core, package into one self-contained <code>.mind</code> file, and run locally in Airplane Mode.</p>
+          </div>
+        </div>
+      </div>
+
+      <h3>Empirical Corpus Sizing Guide</h3>
+      <table class="ledger">
+        <thead>
+          <tr><th>Clean Words</th><th>Typical Source</th><th>Recommended Build Path</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>&lt; 15,000</td>
+            <td>A few essays or 1–2 hrs of audio</td>
+            <td>Start with a <strong>Basted Cartridge</strong> (SQLite Witnesses + Mind Pattern) plus 2–3 guided sessions before baking LoRA weights.</td>
+          </tr>
+          <tr>
+            <td>15k – 45k</td>
+            <td>1 short book, ~30 essays, or 3–5 hrs clean audio</td>
+            <td>Viable LoRA (<code>r=16</code>) with strict verbatim Witness grounding.</td>
+          </tr>
+          <tr>
+            <td>50k – 250k</td>
+            <td>1–3 nonfiction books, ~100 essays, or 10–35 hrs solo audio</td>
+            <td><strong>Peak sweet spot</strong> (Marcus Aurelius 57k · Leibniz 192k). Unmistakable cadence, low noise.</td>
+          </tr>
+          <tr>
+            <td>500k – 2M+</td>
+            <td>Years of journals or thousands of voice memos</td>
+            <td><strong>Two-Layer Split:</strong> 100% preserved searchable in SQLite; LoRA trained strictly on the pruned 50k–250k close-read core.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 6. TWO PATHS: OPEN FOUNDRY VS FOUNDING ATELIER -->
+  <section id="atelier">
+    <div class="wrap-wide">
+      <div class="kicker">Open Protocol · Bespoke Craft</div>
+      <h2>Build it yourself for free—or master yours in the Founding Atelier.</h2>
+      <p style="max-width:720px;">
+        The entire engine, file format, pure-Blood close-reading auditor, offline Studio, and historical Founding Library are open source. If you want hands-on curation, pruning, and a mastered artifact built alongside you, Founding Atelier spots are open directly.
+      </p>
+
+      <div class="grid-2">
+        <!-- LEFT: OPEN SOURCE -->
+        <div class="box" id="open-source">
+          <h3>Open Foundry · $0 Forever</h3>
+          <p><strong>Clone the engine. Inspect every line. Run offline today.</strong></p>
+          <p>Includes the open <code>.mind</code> SQLite specification, pure-Blood Apple Voice Memo &amp; Obsidian ingestor, offline Studio UI + Observable Trace Inspector, and recipes for the public Founding Library (Leibniz, Marcus Aurelius, Taoism, Zohar, and more).</p>
+          <pre class="code-snip"># 1. Clone the open-source foundry
+git clone https://github.com/rhizomaticMonad/neuralnet.blood
+cd neuralnet.blood
+
+# 2. Run offline on any 16 GB laptop (llama-server + Studio)
+python3 kiln/studio_ui.py \
+  --minds-dir ./minds/data \
+  --llm-url http://127.0.0.1:8080/v1 --port 8787</pre>
+          <div class="cta-row">
+            <a class="btn-secondary" href="https://github.com/rhizomaticMonad/neuralnet.blood" id="repoBtn" target="_blank" rel="noopener">Inspect Repository on GitHub ↗</a>
+          </div>
+        </div>
+
+        <!-- RIGHT: FOUNDING ATELIER -->
+        <div class="box box-gold">
+          <h3>Founding Atelier · 3 Spots Open</h3>
+          <p>Hands-on archival pruning, alignment curation, and bespoke offline cartridge mastering—zero cloud hosting, zero recurring SaaS rent.</p>
+
+          <div class="price-tier">
+            <div class="price-head">
+              <span class="price-name">Founding Spot Deposit (48-Hr v0.1 + Alignment Call)</span>
+              <span class="price-num">$500 credited</span>
+            </div>
+            <p>Working offline <code>v0.1</code> cartridge from your public essays or bounded sample + a 45-minute live Pruning &amp; Trace Inspector session. Keep <code>v0.1</code> and owe nothing more if it doesn’t unmistakably sound like you.</p>
+          </div>
+
+          <div class="price-tier">
+            <div class="price-head">
+              <span class="price-name">Founding Sovereign Mastering</span>
+              <span class="price-num">$2,500–$3,500</span>
+            </div>
+            <p>Full two-layer archive mastering (standard $5,000; your $500 deposit is 100% credited), signed Mastering &amp; Provenance Sheet, offline laptop install, and daily capture framework. Optional engraved encrypted USB-C delivery.</p>
+          </div>
+
+          <div class="price-tier">
+            <div class="price-head">
+              <span class="price-name">Quarterly Alignment &amp; Re-Mastering Review</span>
+              <span class="price-num">$750 / qtr</span>
+            </div>
+            <p>Optional 60-minute drift review: fold 90 days of new thinking into <code>v(N+1)</code> and re-bake onto newer local open models as they release.</p>
+          </div>
+
+          <div class="composer-box">
+            <div class="pill-label">1. Your primary archive</div>
+            <div class="pills" id="archivePills">
+              <button type="button" class="pill active" data-val="Essays / Books / Substack">Essays / Books</button>
+              <button type="button" class="pill" data-val="Obsidian / Markdown Vault">Obsidian / Notes</button>
+              <button type="button" class="pill" data-val="Voice Memos / Transcripts">Voice Memos</button>
+              <button type="button" class="pill" data-val="Founder / Partner Lineage Council">Founder Lineage</button>
+            </div>
+
+            <div class="pill-label">2. Estimated volume</div>
+            <div class="pills" id="volumePills">
+              <button type="button" class="pill" data-val="15k–50k words">15k–50k words</button>
+              <button type="button" class="pill active" data-val="50k–250k words (sweet spot)">50k–250k words</button>
+              <button type="button" class="pill" data-val="250k–2M+ words (two-layer split)">250k–2M+ words</button>
+            </div>
+
+            <div class="brief-preview" id="briefPreview"></div>
+
+            <div class="cta-row">
+              <a class="btn-primary" id="mailtoBtn" href="#">Reserve Founding Spot via Email →</a>
+              <button type="button" class="btn-secondary" id="copyBriefBtn">Copy Brief &amp; Address</button>
+              <a class="btn-secondary" id="calBtn" href="#" target="_blank" rel="noopener" style="display:none;">Book 45-Min Call ↗</a>
+              <a class="btn-secondary" id="depositBtn" href="#" target="_blank" rel="noopener" style="display:none;">Hold Spot ($500) ↗</a>
+            </div>
+            <div class="direct-addr" id="directAddr"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap-wide colophon">
+    <div>
+      chronomancer.me (Atelier) · chronomancer.dev (Open Protocol) · chronomancer.world (Shared Kernel Plane)
+    </div>
+    <div>
+      Zero cookies · Zero analytics · Zero external network requests
+    </div>
+  </div>
+</footer>
+
+<script>
+// ==================== EDITABLE ATELIER CONFIG ====================
+const CONFIG = {
+  FOUNDER_EMAIL: 'hello@chronomancer.me',
+  GITHUB_URL: 'https://github.com/rhizomaticMonad/neuralnet.blood',
+  CAL_BOOKING_URL: '',    // Paste Cal.com link to light up the direct booking button
+  STRIPE_DEPOSIT_URL: '', // Paste Stripe $500 deposit link to light up the direct hold button
+};
+// ================================================================
+
+const $ = id => document.getElementById(id);
+
+// Theme persistence (Ink default / Paper fine-press cream)
+function applyTheme(theme) {
+  document.documentElement.setAttribute('data-theme', theme);
+  $('themeBtn').textContent = theme === 'paper' ? 'Ink' : 'Paper';
+  try { localStorage.setItem('chronomancer_theme', theme); } catch (_) {}
+}
+try {
+  const saved = localStorage.getItem('chronomancer_theme');
+  if (saved === 'paper' || saved === 'ink') applyTheme(saved);
+} catch (_) {}
+$('themeBtn').addEventListener('click', () => {
+  const cur = document.documentElement.getAttribute('data-theme');
+  applyTheme(cur === 'paper' ? 'ink' : 'paper');
+});
+
+// Wire optional config URLs cleanly
+$('repoNavLink').href = CONFIG.GITHUB_URL;
+$('repoBtn').href = CONFIG.GITHUB_URL;
+$('directAddr').textContent = `Direct: ${CONFIG.FOUNDER_EMAIL}`;
+if (CONFIG.CAL_BOOKING_URL) {
+  $('calBtn').href = CONFIG.CAL_BOOKING_URL;
+  $('calBtn').style.display = 'inline-flex';
+}
+if (CONFIG.STRIPE_DEPOSIT_URL) {
+  $('depositBtn').href = CONFIG.STRIPE_DEPOSIT_URL;
+  $('depositBtn').style.display = 'inline-flex';
+}
+
+// Commission Brief Composer
+let selectedArchive = 'Essays / Books / Substack';
+let selectedVolume = '50k–250k words (sweet spot)';
+
+function buildBrief() {
+  const subject = `Founding Atelier Spot — ${selectedArchive}`;
+  const body = [
+    'Hi Jordan,',
+    '',
+    'I would like to hold one of the Founding Atelier Spots ($500 credited deposit).',
+    `Archive type: ${selectedArchive}`,
+    `Estimated volume: ${selectedVolume}`,
+    'Primary laptop / RAM: (e.g. 16 GB or 36 GB MacBook)',
+    'Goal for my .mind cartridge: ',
+  ].join('\n');
+  $('briefPreview').textContent = `To: ${CONFIG.FOUNDER_EMAIL}\nSubject: ${subject}\n\n${body}`;
+  $('mailtoBtn').href = `mailto:${encodeURIComponent(CONFIG.FOUNDER_EMAIL)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+  return `To: ${CONFIG.FOUNDER_EMAIL}\nSubject: ${subject}\n\n${body}`;
+}
+
+function bindPills(containerId, setter) {
+  const box = $(containerId);
+  box.addEventListener('click', e => {
+    const btn = e.target.closest('button.pill');
+    if (!btn) return;
+    box.querySelectorAll('.pill').forEach(p => p.classList.remove('active'));
+    btn.classList.add('active');
+    setter(btn.dataset.val);
+    buildBrief();
+  });
+}
+bindPills('archivePills', v => { selectedArchive = v; });
+bindPills('volumePills', v => { selectedVolume = v; });
+buildBrief();
+
+$('copyBriefBtn').addEventListener('click', async () => {
+  const text = buildBrief();
+  try {
+    await navigator.clipboard.writeText(text);
+    $('copyBriefBtn').textContent = 'Copied ✓';
+  } catch (_) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+    $('copyBriefBtn').textContent = 'Copied ✓';
+  }
+  setTimeout(() => { $('copyBriefBtn').textContent = 'Copy Brief & Address'; }, 2200);
+});
+</script>
+</body>
+</html>

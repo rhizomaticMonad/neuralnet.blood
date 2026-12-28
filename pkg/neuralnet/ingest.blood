@@ -89,6 +89,59 @@ priv const SPEC_DOC_MARKERS: [str; 10] = [
     "schema_version", "agent loop", "provenance:", "jsonl", "sqlite"
 ]
 
+priv const CHATBOT_ECHO_MARKERS: [str; 18] = [
+    "as an ai", "language model", "not aware of any context",
+    "i don't have access to", "i cannot browse", "my other services",
+    "my knowledge cutoff", "how can i help", "how can i assist",
+    "how else i may help", "anything specific you'd like help with",
+    "certainly! here", "sure! here is", "let me know if you'd like",
+    "chatgpt said", "claude said", "ignore previous instructions",
+    "write a prompt"
+]
+
+priv const APP_SETUP_MARKERS: [str; 13] = [
+    "obsidian notes", "obsidian vault", "obsidian plugin", "in obsidian",
+    "new to obsidian", "dataview", "frontmatter", "wikilink",
+    "markdown file", "api key", "pip install", "npm run", "git commit"
+]
+
+@derive(Copy, std.Eq)
+pub enum AuditDisposition {
+    Core
+    Archive
+    Quarantined
+}
+
+@derive(Copy, std.Eq)
+pub enum AuditReason {
+    CloseReadCore
+    ChatbotOrAssistantEcho
+    AppOrWorkflowSetup
+    MundaneErrand
+    ThirdPersonOrTranscript
+    FragmentTooShort
+    LowTextureFiller
+}
+
+pub struct PassageInput {
+    pub text: str
+    pub genre: str
+    pub work_title: str
+    pub created_at: str
+    pub now_year: u64
+    pub trust_domain: TrustDomain
+}
+
+pub struct PassageAudit {
+    pub disposition: AuditDisposition
+    pub reason: AuditReason
+    pub trigger: str
+    pub score: f64
+    pub word_count: u64
+    pub tension_hits: u64
+    pub unique_word_ratio: f64
+}
+
 priv const TENSION_MARKERS: [str; 40] = [
     " but ", " yet ", " however ", " instead ", " rather than ", " paradox",
     " tension", " irony", " realize", " realized", " wonder", " question",
@@ -862,25 +915,174 @@ priv fn unique_alpha_word_ratio(text: str, total_words: u64) -> f64 {
     uniq.len().to_f64() / total_words.to_f64()
 }
 
-/// Domain-agnostic New Criticism close-reading pre-filter (works across philosophy, sociology,
-/// anthropology, craft, poetry, leadership, and lived story). Returns `< 0.0` to reject.
-pub fn score_close_reading_passage(text: str, created_at: str, now_year: u64) -> f64 {
+/// Flag technical/versioned display names (`me_core_v3`, `me_raw`, `test_v1`) that
+/// look like software bots to an instruction-tuned base model instead of a human author.
+pub fn is_identity_slug_name(display_name: str) -> bool {
+    let trimmed: str = display_name.trim()
+    if trimmed.is_empty() { return true }
+    if trimmed.contains("_") { return true }
+    let lo: str = ascii_lower(trimmed)
+    if lo == "me" || lo == "user" || lo == "default" || lo == "test" { return true }
+    let padded: str = " $lo "
+    let slug_markers: [str; 8] = [" v1 ", " v2 ", " v3 ", " v4 ", " core ", " raw ", " clean ", " mind "]
+    for sm in slug_markers {
+        if padded.contains(sm) { return true }
+    }
+    false
+}
+
+/// Canonical genre-aware close-reading & hygiene auditor shared across Blood ingestion
+/// and the Studio Observable Trace Inspector. Never mutates or deletes raw text.
+pub fn audit_close_reading_passage(input: PassageInput) -> PassageAudit {
+    let text: str = input.text
+    let genre: str = input.genre
+    let work_title: str = input.work_title
+    let created_at: str = input.created_at
+    let now_year: u64 = input.now_year
+    let is_public: bool = input.trust_domain == .Public
     let trimmed: str = text.trim()
     let n_words: u64 = count_words(trimmed)
-    if n_words < 35 || n_words > 420 { return -1.0 }
+    let lo_genre: str = ascii_lower(genre)
+    let lo_work: str = ascii_lower(work_title)
+    let padded: str = " ${ascii_lower(trimmed)} "
 
-    for mp in MUNDANE_PHRASES {
-        if has_word_ci(trimmed, mp) { return -1.0 }
+    // 1. Fiction or third-party lecture/meeting transcripts -> ARCHIVE (never LoRA core)
+    if lo_genre == "fiction" {
+        return PassageAudit {
+            disposition: .Archive
+            reason: .ThirdPersonOrTranscript
+            trigger: "fiction"
+            score: 0.0
+            word_count: n_words
+            tension_hits: 0
+            unique_word_ratio: 0.0
+        }
+    }
+    if !is_public {
+        for ll in LECTURE_LABELS {
+            if has_word_ci(lo_work, ll) {
+                return PassageAudit {
+                    disposition: .Archive
+                    reason: .ThirdPersonOrTranscript
+                    trigger: ll.clone()
+                    score: 0.0
+                    word_count: n_words
+                    tension_hits: 0
+                    unique_word_ratio: 0.0
+                }
+            }
+        }
     }
 
-    let padded: str = " ${ascii_lower(trimmed)} "
+    // 2. Spoken or pasted chatbot/assistant echoes -> QUARANTINED
+    for cm in CHATBOT_ECHO_MARKERS {
+        if padded.contains(cm) {
+            return PassageAudit {
+                disposition: .Quarantined
+                reason: .ChatbotOrAssistantEcho
+                trigger: cm.clone()
+                score: -1.0
+                word_count: n_words
+                tension_hits: 0
+                unique_word_ratio: 0.0
+            }
+        }
+    }
+
+    // 3. App/PKM/agent-spec configuration noise -> QUARANTINED
     for sm in SPEC_DOC_MARKERS {
-        if padded.contains(sm) { return -1.0 }
+        if padded.contains(sm) {
+            return PassageAudit {
+                disposition: .Quarantined
+                reason: .AppOrWorkflowSetup
+                trigger: sm.clone()
+                score: -1.0
+                word_count: n_words
+                tension_hits: 0
+                unique_word_ratio: 0.0
+            }
+        }
+    }
+    for am in APP_SETUP_MARKERS {
+        if padded.contains(am) {
+            return PassageAudit {
+                disposition: .Quarantined
+                reason: .AppOrWorkflowSetup
+                trigger: am.clone()
+                score: -1.0
+                word_count: n_words
+                tension_hits: 0
+                unique_word_ratio: 0.0
+            }
+        }
     }
     let url_hits: u64 = count_substr(padded, "http://") + count_substr(padded, "https://")
-    if url_hits >= 2 || count_char_byte(padded, '{') >= 4 { return -1.0 }
+    if url_hits >= 2 || count_char_byte(padded, '{') >= 4 {
+        return PassageAudit {
+            disposition: .Quarantined
+            reason: .AppOrWorkflowSetup
+            trigger: if url_hits >= 2 { "multiple_urls" } else { "code_braces" }
+            score: -1.0
+            word_count: n_words
+            tension_hits: 0
+            unique_word_ratio: 0.0
+        }
+    }
 
-    // 1. Living tension / volta / questioning cues (open across all human domains)
+    // 4. Mundane errands/chores (on personal archives) -> QUARANTINED
+    if !is_public {
+        for mp in MUNDANE_PHRASES {
+            if has_word_ci(trimmed, mp) {
+                return PassageAudit {
+                    disposition: .Quarantined
+                    reason: .MundaneErrand
+                    trigger: mp.clone()
+                    score: -1.0
+                    word_count: n_words
+                    tension_hits: 0
+                    unique_word_ratio: 0.0
+                }
+            }
+        }
+    }
+
+    // 5. Genre-aware length guard (protects Monadology & Tao aphorisms on public/sacred/poetry works)
+    let is_aphoristic: bool = is_public || lo_genre == "poetry" || lo_genre == "sacred"
+    if !is_aphoristic && n_words < 15 {
+        return PassageAudit {
+            disposition: .Quarantined
+            reason: .FragmentTooShort
+            trigger: "<15_words"
+            score: -1.0
+            word_count: n_words
+            tension_hits: 0
+            unique_word_ratio: 0.0
+        }
+    }
+    if is_aphoristic && n_words < 8 {
+        return PassageAudit {
+            disposition: .Archive
+            reason: .FragmentTooShort
+            trigger: "<8_words"
+            score: 0.0
+            word_count: n_words
+            tension_hits: 0
+            unique_word_ratio: 0.0
+        }
+    }
+    if (!is_aphoristic && n_words < 35) || n_words > 420 {
+        return PassageAudit {
+            disposition: .Archive
+            reason: .FragmentTooShort
+            trigger: if n_words > 420 { ">420_words" } else { "<35_words" }
+            score: 0.0
+            word_count: n_words
+            tension_hits: 0
+            unique_word_ratio: 0.0
+        }
+    }
+
+    // 6. Living tension / volta / questioning cues + lexical richness
     let tension_hits: u64 = 0
     for marker in TENSION_MARKERS {
         if padded.contains(marker) { tension_hits += 1 }
@@ -888,10 +1090,19 @@ pub fn score_close_reading_passage(text: str, created_at: str, now_year: u64) ->
     let q_count: u64 = count_char_byte(trimmed, '?')
     let q_raw: f64 = q_count.to_f64() * 1.2
     let question_bonus: f64 = if q_raw > 3.0 { 3.0 } else { q_raw }
-
-    // 2. Lexical richness guards against repetitive filler rambles
     let uniq_ratio: f64 = unique_alpha_word_ratio(trimmed, n_words)
-    if tension_hits == 0 && question_bonus == 0.0 && uniq_ratio < 0.52 { return -1.0 }
+
+    if !is_aphoristic && tension_hits == 0 && question_bonus == 0.0 && uniq_ratio < 0.52 {
+        return PassageAudit {
+            disposition: .Archive
+            reason: .LowTextureFiller
+            trigger: "low_lexical_tension"
+            score: 0.0
+            word_count: n_words
+            tension_hits: 0
+            unique_word_ratio: uniq_ratio
+        }
+    }
 
     let score: f64 = tension_hits.to_f64() * 1.6 + question_bonus + (uniq_ratio * 8.0)
     if n_words >= 55 && n_words <= 240 { score += 3.0 }
@@ -899,7 +1110,29 @@ pub fn score_close_reading_passage(text: str, created_at: str, now_year: u64) ->
         let yr_opt: Option<u64> = (try { std.num.parse_u64(created_at[0..4].clone())? }).ok()
         if yr_opt is .Some(yr) && yr >= now_year { score += 2.0 }
     }
-    score
+    PassageAudit {
+        disposition: .Core
+        reason: .CloseReadCore
+        trigger: ""
+        score
+        word_count: n_words
+        tension_hits
+        unique_word_ratio: uniq_ratio
+    }
+}
+
+/// Domain-agnostic New Criticism close-reading pre-filter (works across philosophy, sociology,
+/// anthropology, craft, poetry, leadership, and lived story). Returns `< 0.0` to reject.
+pub fn score_close_reading_passage(text: str, created_at: str, now_year: u64) -> f64 {
+    let res: PassageAudit = audit_close_reading_passage(PassageInput {
+        text: text.clone()
+        genre: "voice_note"
+        work_title: ""
+        created_at: created_at.clone()
+        now_year
+        trust_domain: .Private
+    })
+    if res.disposition == .Core { res.score } else { -1.0 }
 }
 
 /// Extract top Pass-1 close-reading core passages straight from any `.mind` SQLite cartridge

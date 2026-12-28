@@ -6,17 +6,14 @@ Chronomancer Airplane-Mode Local Studio UI (`kiln/studio_ui.py`)
 Zero-dependency (Python stdlib only!), zero-CDN, 100% offline browser UI for
 Client #0 and paying Client #1 commissions on any 16 GB Mac, Windows, or Linux laptop.
 
-Features:
-  - Hard Loopback Data Diode: ONLY talks to `127.0.0.1` / `localhost` / `[::1]`.
-  - Connects to `llama-server` (`llama.cpp` GGUF with per-request `lora: [{id, scale}]`
-    hot-swapping!) or `mlx_lm.server`.
-  - 4 Philosophically Grounded Modes:
-      1. Solo Mind (100% pinned mind + verified SQLite witnesses)
-      2. Sequential Roundtable Council (top 2-3 minds speak in turn with 100% unblended
-         LoRA per speaker + isolated per-speaker witnesses -- zero cross-bleed!)
-      3. Bar Plugta (Anti-Elazar) toggle -- forces sharpest counter-premise first
-      4. Quaker Clearness toggle -- zero praise, zero advice, only honest open questions
-  - Live Philology Witness Gate on every response (`DARK_NOMINAL` green vs `AMBER` badge).
+Two Calm Surfaces in One Offline App:
+  1. Desk (Talk): Minimalist monastic dialogue with Solo Minds or Sequential Roundtable,
+     Bar Plugta (Challenge first), Quaker Clearness (Questions only), and Live Witness Gate.
+  2. Trace Inspector (Lens -> Inspect cartridge): Non-destructive corpus observability,
+     pure-Blood-equivalent hygiene audit (chatbot echoes, PKM setup noise, errands, slug check),
+     Human Gavel overrides (`Core | Archive | Quarantine`) wired directly into live Desk
+     retrieval via `<name>.mind.curation.json` sidecar, and standalone HTML/Markdown Client
+     Mastering & Audit Sheet export.
 
 Usage:
   python3 kiln/studio_ui.py --minds-dir ./minds/data --llm-url http://127.0.0.1:8080/v1 --port 8787
@@ -33,14 +30,24 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "minds"))
+sys.path.insert(0, str(REPO_ROOT / "kiln"))
+from audit_sheet import render_audit_sheet_html, render_audit_sheet_markdown  # noqa: E402
 from cartridge import (  # noqa: E402
     retrieve_witnesses,
     route_across_minds_zero_ram,
     verify_reply_citations,
+)
+from hygiene import (  # noqa: E402
+    VALID_DISPOSITIONS,
+    audit_cartridge,
+    curation_sidecar_path,
+    is_identity_slug_name,
+    load_curation,
+    save_curation_atomic,
 )
 
 
@@ -55,13 +62,47 @@ def assert_loopback_url(url: str) -> str:
     return url.rstrip("/")
 
 
+# Lightweight mtime-keyed cache so 20k-passage audits stay instant across pagination & Desk asks
+_AUDIT_CACHE: Dict[str, Tuple[Tuple[float, float], Dict[str, Any]]] = {}
+
+
+def get_cached_audit(mind_path: Path, compute_file_sha: bool = False) -> Dict[str, Any]:
+    real = mind_path.resolve()
+    sp = curation_sidecar_path(real)
+    sig = (
+        real.stat().st_mtime if real.exists() else 0.0,
+        sp.stat().st_mtime if sp.exists() else 0.0,
+    )
+    key = str(real)
+    cached = _AUDIT_CACHE.get(key)
+    if cached and cached[0] == sig and (not compute_file_sha or cached[1].get("file_sha256")):
+        return cached[1]
+    rep = audit_cartridge(real, compute_file_sha=compute_file_sha)
+    _AUDIT_CACHE[key] = (sig, rep)
+    return rep
+
+
+def invalidate_audit_cache(mind_path: Path) -> None:
+    _AUDIT_CACHE.pop(str(mind_path.resolve()), None)
+
+
+def get_muted_urns(mind_path: Path) -> Set[str]:
+    rep = get_cached_audit(mind_path, compute_file_sha=False)
+    return {
+        item["urn"]
+        for item in rep.get("items") or []
+        if item.get("effective_disposition") == "QUARANTINED"
+    }
+
+
 def discover_minds(minds_dir: Path) -> Dict[str, Dict[str, Any]]:
     found: Dict[str, Dict[str, Any]] = {}
     if not minds_dir.exists():
         return found
     candidates: List[Path] = list(minds_dir.glob("*.mind")) + list(minds_dir.glob("*/*.mind"))
     for p in sorted(candidates):
-        conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+        real = p.resolve()
+        conn = sqlite3.connect(f"file:{real}?mode=ro", uri=True)
         try:
             meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
             w_cnt = conn.execute("SELECT COUNT(*) FROM witnesses").fetchone()[0]
@@ -71,10 +112,16 @@ def discover_minds(minds_dir: Path) -> Dict[str, Dict[str, Any]]:
         finally:
             conn.close()
         mid = meta.get("mind_id") or p.stem.replace(".private", "")
-        size_mb = round(p.stat().st_size / (1024 * 1024), 1)
+        raw_display = meta.get("display_name", mid)
+        cur = load_curation(real)
+        ov_display = str((cur.get("meta_overrides") or {}).get("display_name") or "").strip()
+        eff_display = ov_display or raw_display
+        size_mb = round(real.stat().st_size / (1024 * 1024), 1)
         found[mid] = {
             "mind_id": mid,
-            "display_name": meta.get("display_name", mid),
+            "display_name": eff_display,
+            "raw_display_name": raw_display,
+            "identity_slug_warn": is_identity_slug_name(eff_display),
             "tradition": meta.get("tradition", ""),
             "voice_notes": meta.get("voice_notes", ""),
             "trust_domain": meta.get("trust_domain", "PRIVATE"),
@@ -88,25 +135,34 @@ def discover_minds(minds_dir: Path) -> Dict[str, Dict[str, Any]]:
     return found
 
 
-def fetch_recent_anchor_witnesses(mind_path: Path, limit: int = 2) -> List[Dict[str, Any]]:
-    """Fallback when keyword search returns 0 hits: pull recent substantive passages so the voice never reverts to generic AI filler."""
-    conn = sqlite3.connect(f"file:{mind_path}?mode=ro", uri=True)
+def fetch_recent_anchor_witnesses(
+    mind_path: Path,
+    limit: int = 2,
+    excluded_urns: Optional[Set[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Fallback when keyword search returns 0 hits: pull recent clean passages (respecting Quarantine gavel)."""
+    real = mind_path.resolve()
+    conn = sqlite3.connect(f"file:{real}?mode=ro", uri=True)
     try:
         rows = conn.execute(
             "SELECT urn, work_title, section, para_idx, text FROM witnesses "
             "WHERE genre != 'fiction' AND word_count >= 40 "
             "ORDER BY created_at DESC, id DESC LIMIT ?",
-            (limit,),
+            (max(limit * 10, 24),),
         ).fetchall()
     except Exception:
         return []
     finally:
         conn.close()
-    return [
-        {"urn": r[0], "work": r[1] or "", "section": r[2] or "", "para_idx": r[3] or 0, "text": r[4] or ""}
-        for r in rows
-        if r[4]
-    ]
+    excluded = excluded_urns or set()
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        if not r[4] or r[0] in excluded:
+            continue
+        out.append({"urn": r[0], "work": r[1] or "", "section": r[2] or "", "para_idx": r[3] or 0, "text": r[4] or ""})
+        if len(out) >= limit:
+            break
+    return out
 
 
 def fetch_llama_lora_map(llm_base_url: str) -> Dict[str, int]:
@@ -231,9 +287,11 @@ INDEX_HTML = r"""<!doctype html>
     --text-soft: #a8a49c;
     --muted: #68655f;
     --gold: #c6a56b;
+    --gold-bg: rgba(198, 165, 107, 0.12);
     --warn: #d49d4f;
-    --warn-bg: rgba(212, 157, 79, 0.12);
+    --warn-bg: rgba(212, 157, 79, 0.14);
     --ok: #5bb488;
+    --ok-bg: rgba(91, 180, 136, 0.12);
     --serif: "New York", "Iowan Old Style", "Charter", Georgia, serif;
     --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
     --mono: "SF Mono", ui-monospace, Menlo, monospace;
@@ -247,9 +305,11 @@ INDEX_HTML = r"""<!doctype html>
     --text-soft: #59554d;
     --muted: #8a8478;
     --gold: #8c6628;
+    --gold-bg: rgba(140, 102, 40, 0.10);
     --warn: #9a6518;
-    --warn-bg: rgba(154, 101, 24, 0.10);
+    --warn-bg: rgba(154, 101, 24, 0.12);
     --ok: #26734d;
+    --ok-bg: rgba(38, 115, 77, 0.10);
   }
 
   * { box-sizing: border-box; }
@@ -264,8 +324,13 @@ INDEX_HTML = r"""<!doctype html>
     flex-direction: column;
   }
 
+  /* View toggling: Desk remains 100% pure & uncluttered */
+  body[data-view="desk"] #traceView { display: none; }
+  body[data-view="trace"] #deskHeader,
+  body[data-view="trace"] #deskMain { display: none; }
+
   /* Disciplined single-line header: one voice picker, one quiet Lens menu, one offline dot */
-  header {
+  header#deskHeader {
     width: 100%;
     max-width: 720px;
     margin: 0 auto;
@@ -289,7 +354,7 @@ INDEX_HTML = r"""<!doctype html>
     opacity: 0.72;
     flex-shrink: 0;
   }
-  #voiceSelect {
+  select.clean-select {
     appearance: none;
     background: transparent;
     color: var(--text);
@@ -306,7 +371,7 @@ INDEX_HTML = r"""<!doctype html>
     background-size: 5px 5px, 5px 5px;
     background-repeat: no-repeat;
   }
-  #voiceSelect option {
+  select.clean-select option {
     background: var(--surface);
     color: var(--text);
   }
@@ -343,7 +408,7 @@ INDEX_HTML = r"""<!doctype html>
     position: absolute;
     top: calc(100% + 10px);
     right: 0;
-    width: 236px;
+    width: 244px;
     background: var(--surface);
     border: 1px solid var(--hairline-strong);
     border-radius: 10px;
@@ -381,15 +446,21 @@ INDEX_HTML = r"""<!doctype html>
     margin: 6px 4px;
   }
   .pop-meta {
+    width: 100%;
+    background: transparent;
+    border: none;
+    text-align: left;
+    cursor: pointer;
     padding: 6px 10px 4px;
     font-family: var(--mono);
     font-size: 0.66rem;
     color: var(--muted);
     line-height: 1.5;
   }
+  .pop-meta:hover { color: var(--text-soft); }
 
   /* Centered quiet study column */
-  main {
+  main#deskMain {
     flex: 1;
     width: 100%;
     max-width: 720px;
@@ -423,7 +494,6 @@ INDEX_HTML = r"""<!doctype html>
     letter-spacing: -0.01em;
   }
 
-  /* User prompt — minimal quiet right-aligned line, zero bubble bloat */
   .turn-user {
     align-self: flex-end;
     max-width: 82%;
@@ -434,7 +504,6 @@ INDEX_HTML = r"""<!doctype html>
     text-align: right;
   }
 
-  /* Mind prose — fine-press dialogue */
   .turn-mind {
     padding-left: 18px;
     border-left: 1px solid var(--hairline-strong);
@@ -453,7 +522,6 @@ INDEX_HTML = r"""<!doctype html>
     text-transform: uppercase;
     color: var(--gold);
   }
-  /* Dark Cockpit: silent when clean, amber only on unverified quote */
   .gate-warn {
     font-family: var(--mono);
     font-size: 0.65rem;
@@ -509,7 +577,6 @@ INDEX_HTML = r"""<!doctype html>
     margin-bottom: 2px;
   }
 
-  /* Minimal single-border composer — zero footer telemetry */
   .composer {
     display: flex;
     align-items: flex-end;
@@ -532,7 +599,7 @@ INDEX_HTML = r"""<!doctype html>
     padding: 2px 0;
   }
   textarea::placeholder { color: var(--muted); }
-  #send {
+  #send, .line-btn {
     flex-shrink: 0;
     background: transparent;
     color: var(--text-soft);
@@ -540,11 +607,12 @@ INDEX_HTML = r"""<!doctype html>
     border-radius: 6px;
     padding: 5px 11px;
     font-family: var(--mono);
-    font-size: 0.82rem;
+    font-size: 0.75rem;
     cursor: pointer;
+    text-decoration: none;
     transition: border-color 140ms ease, color 140ms ease;
   }
-  #send:hover { border-color: var(--gold); color: var(--text); }
+  #send:hover, .line-btn:hover { border-color: var(--gold); color: var(--text); }
   #send:disabled { opacity: 0.32; cursor: wait; }
 
   .thinking {
@@ -554,13 +622,230 @@ INDEX_HTML = r"""<!doctype html>
     padding-left: 18px;
     border-left: 1px solid var(--hairline);
   }
+
+  /* ==================== OBSERVABLE TRACE INSPECTOR VIEW ==================== */
+  #traceView {
+    flex: 1;
+    width: 100%;
+    max-width: 980px;
+    margin: 0 auto;
+    padding: 20px 28px 40px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    overflow-y: auto;
+  }
+  .trace-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--hairline);
+    flex-wrap: wrap;
+  }
+  .trace-top-left, .trace-top-right {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .slug-banner {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 12px 14px;
+    border: 1px solid var(--warn);
+    background: var(--warn-bg);
+    border-radius: 6px;
+    font-family: var(--sans);
+    font-size: 0.82rem;
+    color: var(--text);
+    flex-wrap: wrap;
+  }
+  .slug-banner.show { display: flex; }
+  .slug-form {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .text-in {
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid var(--hairline-strong);
+    border-radius: 5px;
+    padding: 6px 10px;
+    font-family: var(--sans);
+    font-size: 0.82rem;
+    outline: none;
+  }
+  .text-in:focus { border-color: var(--gold); }
+
+  .ledger-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 10px;
+  }
+  .ledger-cell {
+    background: var(--surface);
+    border: 1px solid var(--hairline);
+    border-radius: 6px;
+    padding: 12px 14px;
+    text-align: left;
+    cursor: pointer;
+    color: inherit;
+    transition: border-color 140ms ease;
+  }
+  .ledger-cell:hover, .ledger-cell.active { border-color: var(--gold); }
+  .ledger-lbl {
+    font-family: var(--mono);
+    font-size: 0.64rem;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .ledger-val {
+    font-family: var(--serif);
+    font-size: 1.45rem;
+    color: var(--text);
+    margin-top: 4px;
+  }
+  .ledger-sub {
+    font-family: var(--mono);
+    font-size: 0.67rem;
+    color: var(--text-soft);
+    margin-top: 2px;
+  }
+
+  .trace-meta-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    font-family: var(--mono);
+    font-size: 0.68rem;
+    color: var(--muted);
+  }
+
+  .filter-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .pills {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .pill {
+    background: transparent;
+    border: 1px solid var(--hairline);
+    color: var(--text-soft);
+    border-radius: 5px;
+    padding: 4px 10px;
+    font-family: var(--mono);
+    font-size: 0.68rem;
+    cursor: pointer;
+  }
+  .pill:hover { border-color: var(--hairline-strong); color: var(--text); }
+  .pill.active { border-color: var(--gold); color: var(--gold); background: var(--gold-bg); }
+
+  .trace-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .trace-row {
+    background: var(--surface);
+    border: 1px solid var(--hairline);
+    border-left: 2px solid var(--hairline-strong);
+    border-radius: 6px;
+    padding: 13px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .trace-row.disp-CORE { border-left-color: var(--ok); }
+  .trace-row.disp-QUARANTINED { border-left-color: var(--warn); }
+  .trace-row-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .trace-row-meta {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-family: var(--mono);
+    font-size: 0.67rem;
+    color: var(--muted);
+  }
+  .tag-ok { color: var(--ok); }
+  .tag-warn { color: var(--warn); background: var(--warn-bg); padding: 1px 6px; border-radius: 3px; }
+  .tag-gavel { color: var(--gold); background: var(--gold-bg); padding: 1px 6px; border-radius: 3px; }
+  .trace-text {
+    font-family: var(--serif);
+    font-size: 0.98rem;
+    line-height: 1.62;
+    color: var(--text);
+    white-space: pre-wrap;
+  }
+  .trace-text mark {
+    background: var(--warn-bg);
+    color: var(--warn);
+    padding: 0 3px;
+    border-radius: 2px;
+  }
+  .gavel-group {
+    display: inline-flex;
+    align-items: center;
+    border: 1px solid var(--hairline-strong);
+    border-radius: 5px;
+    overflow: hidden;
+  }
+  .gavel-btn {
+    background: transparent;
+    border: none;
+    border-right: 1px solid var(--hairline);
+    color: var(--muted);
+    padding: 4px 9px;
+    font-family: var(--mono);
+    font-size: 0.65rem;
+    cursor: pointer;
+  }
+  .gavel-btn:last-child { border-right: none; }
+  .gavel-btn:hover { color: var(--text); background: var(--hairline); }
+  .gavel-btn.on-CORE { color: var(--ok); background: var(--ok-bg); }
+  .gavel-btn.on-ARCHIVE { color: var(--text); background: var(--hairline); }
+  .gavel-btn.on-QUARANTINED { color: var(--warn); background: var(--warn-bg); }
+
+  .pager {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-top: 8px;
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    color: var(--muted);
+  }
+  @media (max-width: 720px) {
+    .ledger-grid { grid-template-columns: repeat(2, 1fr); }
+  }
 </style>
 </head>
-<body>
-<header>
+<body data-view="desk">
+<header id="deskHeader">
   <div class="voice-wrap">
     <span class="offline-dot" title="100% offline loopback · zero cloud egress"></span>
-    <select id="voiceSelect" aria-label="Active mind or roundtable"></select>
+    <select id="voiceSelect" class="clean-select" aria-label="Active mind or roundtable"></select>
   </div>
   <div class="header-right">
     <span class="active-modes" id="activeModes"></span>
@@ -576,6 +861,9 @@ INDEX_HTML = r"""<!doctype html>
         <span>Raw weights</span><span class="state">off</span>
       </button>
       <div class="pop-sep"></div>
+      <button type="button" class="pop-item" id="openTrace">
+        <span>Inspect cartridge</span><span class="state">→</span>
+      </button>
       <button type="button" class="pop-item" id="themeToggle">
         <span>Theme</span><span class="state">ink</span>
       </button>
@@ -583,12 +871,12 @@ INDEX_HTML = r"""<!doctype html>
         <span>Clear desk</span><span class="state">↵</span>
       </button>
       <div class="pop-sep"></div>
-      <div class="pop-meta" id="cartridgeMeta">loading…</div>
+      <button type="button" class="pop-meta" id="cartridgeMeta" title="Open Trace Inspector">loading…</button>
     </div>
   </div>
 </header>
 
-<main>
+<main id="deskMain">
   <div id="feed">
     <div class="empty-state" id="emptyState">
       <p class="empty-title" id="emptyTitle">Begin.</p>
@@ -601,6 +889,78 @@ INDEX_HTML = r"""<!doctype html>
   </div>
 </main>
 
+<section id="traceView" aria-label="Observable Trace Inspector">
+  <div class="trace-top">
+    <div class="trace-top-left">
+      <button type="button" class="line-btn" id="backToDesk">← Desk</button>
+      <select id="traceMindSelect" class="clean-select" aria-label="Cartridge to inspect"></select>
+      <span id="traceDomain" style="font-family:var(--mono);font-size:0.66rem;color:var(--muted);"></span>
+    </div>
+    <div class="trace-top-right">
+      <a class="line-btn" id="exportHtmlBtn" target="_blank" rel="noopener">Audit Sheet (.html)</a>
+      <a class="line-btn" id="exportMdBtn">Audit Sheet (.md)</a>
+    </div>
+  </div>
+
+  <div class="slug-banner" id="slugBanner">
+    <span>
+      <strong>Identity check:</strong> <code id="slugCurrent"></code> looks like a software/version slug to the base model (can wake up chatbot reflexes). Set a human author name for live Desk replies:
+    </span>
+    <div class="slug-form">
+      <input type="text" id="displayNameInput" class="text-in" placeholder="e.g. Jordan" />
+      <button type="button" class="line-btn" id="saveDisplayNameBtn">Set Name</button>
+    </div>
+  </div>
+
+  <div class="ledger-grid">
+    <button type="button" class="ledger-cell" data-filter="core" id="cellCore">
+      <div class="ledger-lbl">Core · Neocortex</div>
+      <div class="ledger-val" id="valCore">–</div>
+      <div class="ledger-sub" id="subCore">–</div>
+    </button>
+    <button type="button" class="ledger-cell" data-filter="archive" id="cellArchive">
+      <div class="ledger-lbl">Archive · Hippocampus</div>
+      <div class="ledger-val" id="valArchive">–</div>
+      <div class="ledger-sub" id="subArchive">–</div>
+    </button>
+    <button type="button" class="ledger-cell" data-filter="quarantined" id="cellQuar">
+      <div class="ledger-lbl">Quarantined · Muted</div>
+      <div class="ledger-val" id="valQuar">–</div>
+      <div class="ledger-sub" id="subQuar">0 raw bytes deleted</div>
+    </button>
+    <button type="button" class="ledger-cell" data-filter="overridden" id="cellGavel">
+      <div class="ledger-lbl">Human Gavel</div>
+      <div class="ledger-val" id="valGavel">–</div>
+      <div class="ledger-sub">sidecar overrides</div>
+    </button>
+  </div>
+
+  <div class="trace-meta-bar" id="traceMetaBar">Loading cartridge…</div>
+
+  <div class="filter-bar">
+    <div class="pills" id="filterPills">
+      <button type="button" class="pill active" data-filter="all">All</button>
+      <button type="button" class="pill" data-filter="core">Core</button>
+      <button type="button" class="pill" data-filter="quarantined">Quarantined</button>
+      <button type="button" class="pill" data-filter="echoes">Chatbot &amp; App Echoes</button>
+      <button type="button" class="pill" data-filter="errands">Errands</button>
+      <button type="button" class="pill" data-filter="archive">Archive</button>
+      <button type="button" class="pill" data-filter="overridden">Overridden</button>
+    </div>
+    <input type="search" id="traceSearch" class="text-in" placeholder="Filter passages or sources…" style="min-width:220px;" />
+  </div>
+
+  <div class="trace-list" id="traceList"></div>
+
+  <div class="pager">
+    <span id="pagerInfo">–</span>
+    <div style="display:flex;gap:8px;">
+      <button type="button" class="line-btn" id="prevPage">← Prev</button>
+      <button type="button" class="line-btn" id="nextPage">Next →</button>
+    </div>
+  </div>
+</section>
+
 <script>
 const $ = id => document.getElementById(id);
 let MINDS = [];
@@ -609,8 +969,27 @@ let rawWeightsOn = false;
 let barPlugtaOn = false;
 let clearnessOn = false;
 
+let traceState = {
+  mindId: '',
+  filter: 'all',
+  q: '',
+  offset: 0,
+  limit: 50,
+  totalFiltered: 0,
+};
+
 function escapeHtml(s) {
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+function highlightTrigger(text, trigger) {
+  const esc = escapeHtml(text);
+  if (!trigger || trigger.startsWith('<') || trigger.startsWith('>') || trigger.includes('_')) return esc;
+  const needle = escapeHtml(trigger.trim());
+  if (needle.length < 2) return esc;
+  const idx = esc.toLowerCase().indexOf(needle.toLowerCase());
+  if (idx < 0) return esc;
+  return esc.slice(0, idx) + '<mark>' + esc.slice(idx, idx + needle.length) + '</mark>' + esc.slice(idx + needle.length);
 }
 
 function updateChrome() {
@@ -632,10 +1011,12 @@ function updateChrome() {
   }
 }
 
-async function boot() {
+async function boot(preserveSelected) {
+  const prevVoice = preserveSelected ? $('voiceSelect').value : '';
   const res = await fetch('/api/minds');
   const data = await res.json();
   MINDS = data.minds || [];
+
   const sel = $('voiceSelect');
   sel.innerHTML = '';
   for (const m of MINDS) {
@@ -650,8 +1031,200 @@ async function boot() {
     opt.textContent = 'Roundtable';
     sel.appendChild(opt);
   }
+  if (prevVoice && Array.from(sel.options).some(o => o.value === prevVoice)) {
+    sel.value = prevVoice;
+  }
+
+  const tsel = $('traceMindSelect');
+  tsel.innerHTML = '';
+  for (const m of MINDS) {
+    const opt = document.createElement('option');
+    opt.value = m.mind_id;
+    opt.textContent = `${m.display_name} (${m.file_name})`;
+    tsel.appendChild(opt);
+  }
+  if (traceState.mindId && MINDS.some(m => m.mind_id === traceState.mindId)) {
+    tsel.value = traceState.mindId;
+  } else if (MINDS.length) {
+    traceState.mindId = MINDS[0].mind_id;
+    tsel.value = traceState.mindId;
+  }
   updateChrome();
+
+  if (location.hash === '#trace' && document.body.getAttribute('data-view') !== 'trace') {
+    openTraceView();
+  }
 }
+
+function setView(view) {
+  document.body.setAttribute('data-view', view);
+  if (view === 'trace') {
+    history.replaceState(null, '', '#trace');
+  } else {
+    history.replaceState(null, '', location.pathname);
+    ta.focus();
+  }
+}
+
+function openTraceView() {
+  $('lensMenu').classList.remove('open');
+  $('lensBtn').classList.remove('open');
+  const selVal = $('voiceSelect').value;
+  if (selVal && selVal !== '__roundtable__' && MINDS.some(m => m.mind_id === selVal)) {
+    traceState.mindId = selVal;
+    $('traceMindSelect').value = selVal;
+  }
+  traceState.offset = 0;
+  setView('trace');
+  loadTrace();
+}
+
+async function loadTrace() {
+  if (!traceState.mindId) return;
+  const qs = new URLSearchParams({
+    mind_id: traceState.mindId,
+    filter: traceState.filter,
+    q: traceState.q,
+    offset: String(traceState.offset),
+    limit: String(traceState.limit),
+  });
+  const res = await fetch('/api/trace?' + qs.toString());
+  const d = await res.json();
+  if (!res.ok) {
+    $('traceList').innerHTML = `<div class="trace-row">${escapeHtml(d.error || 'Audit failed')}</div>`;
+    return;
+  }
+  traceState.totalFiltered = d.total_filtered || 0;
+
+  $('traceDomain').textContent = `${d.trust_domain} · ${d.size_mb} MB · ?mode=ro`;
+  $('exportHtmlBtn').href = `/api/audit-sheet?mind_id=${encodeURIComponent(d.mind_id)}&format=html`;
+  $('exportMdBtn').href = `/api/audit-sheet?mind_id=${encodeURIComponent(d.mind_id)}&format=md`;
+
+  const banner = $('slugBanner');
+  banner.classList.toggle('show', Boolean(d.identity_slug_warn));
+  $('slugCurrent').textContent = d.display_name;
+  $('displayNameInput').value = d.identity_slug_warn ? '' : d.display_name;
+
+  $('valCore').textContent = Number(d.counts.CORE || 0).toLocaleString();
+  $('subCore').textContent = `${Number(d.words.CORE || 0).toLocaleString()} words`;
+  $('valArchive').textContent = Number(d.counts.ARCHIVE || 0).toLocaleString();
+  $('subArchive').textContent = `${Number(d.words.ARCHIVE || 0).toLocaleString()} words`;
+  $('valQuar').textContent = Number(d.counts.QUARANTINED || 0).toLocaleString();
+  $('subQuar').textContent = `${Number(d.words.QUARANTINED || 0).toLocaleString()} words muted`;
+  $('valGavel').textContent = Number(d.overridden_count || 0).toLocaleString();
+
+  $('traceMetaBar').textContent =
+    `${d.total_passages.toLocaleString()} preserved passages (${d.total_words.toLocaleString()} words) · ${d.sizing_band} · corpus sha:${(d.corpus_sha256 || '').slice(0,10)}`;
+
+  document.querySelectorAll('#filterPills .pill, .ledger-cell').forEach(el => {
+    el.classList.toggle('active', el.dataset.filter === traceState.filter);
+  });
+
+  const list = $('traceList');
+  if (!d.items || !d.items.length) {
+    list.innerHTML = `<div class="trace-row" style="color:var(--muted);font-family:var(--sans);font-size:0.86rem;">No passages match this filter.</div>`;
+  } else {
+    list.innerHTML = d.items.map(it => {
+      const eff = it.effective_disposition;
+      const reasonHtml = it.reason === 'CLOSE_READ_CORE'
+        ? `<span class="tag-ok">${escapeHtml(it.reason_label)} · score ${it.score}</span>`
+        : `<span class="tag-warn">${escapeHtml(it.reason_label)}${it.trigger ? ' · ' + escapeHtml(it.trigger) : ''}</span>`;
+      const gavelTag = it.overridden ? `<span class="tag-gavel">gavel</span>` : '';
+      const resetBtn = it.overridden
+        ? `<button type="button" class="gavel-btn" data-urn="${escapeHtml(it.urn)}" data-status="RESET" title="Reset to automatic audit">↺</button>`
+        : '';
+      return `
+        <article class="trace-row disp-${eff}">
+          <div class="trace-row-head">
+            <div class="trace-row-meta">
+              <span>${escapeHtml(cleanSourceTitle(it.work))}</span>
+              <span>${it.word_count}w</span>
+              ${reasonHtml}
+              ${gavelTag}
+            </div>
+            <div class="gavel-group">
+              <button type="button" class="gavel-btn ${eff === 'CORE' ? 'on-CORE' : ''}" data-urn="${escapeHtml(it.urn)}" data-status="CORE">Core</button>
+              <button type="button" class="gavel-btn ${eff === 'ARCHIVE' ? 'on-ARCHIVE' : ''}" data-urn="${escapeHtml(it.urn)}" data-status="ARCHIVE">Archive</button>
+              <button type="button" class="gavel-btn ${eff === 'QUARANTINED' ? 'on-QUARANTINED' : ''}" data-urn="${escapeHtml(it.urn)}" data-status="QUARANTINED">Quarantine</button>
+              ${resetBtn}
+            </div>
+          </div>
+          <div class="trace-text">${highlightTrigger(it.text.slice(0, 620), it.trigger)}${it.text.length > 620 ? '…' : ''}</div>
+        </article>`;
+    }).join('');
+  }
+
+  const start = traceState.totalFiltered ? traceState.offset + 1 : 0;
+  const end = Math.min(traceState.offset + traceState.limit, traceState.totalFiltered);
+  $('pagerInfo').textContent = `Showing ${start}–${end} of ${traceState.totalFiltered.toLocaleString()}`;
+  $('prevPage').disabled = traceState.offset <= 0;
+  $('nextPage').disabled = end >= traceState.totalFiltered;
+}
+
+$('traceList').addEventListener('click', async e => {
+  const btn = e.target.closest('button.gavel-btn');
+  if (!btn) return;
+  const urn = btn.dataset.urn;
+  const status = btn.dataset.status;
+  await fetch('/api/curation', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mind_id: traceState.mindId, urn, status }),
+  });
+  await loadTrace();
+});
+
+$('saveDisplayNameBtn').addEventListener('click', async () => {
+  const val = $('displayNameInput').value.trim();
+  if (!val) return;
+  await fetch('/api/curation', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mind_id: traceState.mindId, display_name: val }),
+  });
+  await boot(true);
+  await loadTrace();
+});
+
+$('openTrace').addEventListener('click', openTraceView);
+$('cartridgeMeta').addEventListener('click', openTraceView);
+$('backToDesk').addEventListener('click', () => setView('desk'));
+$('traceMindSelect').addEventListener('change', () => {
+  traceState.mindId = $('traceMindSelect').value;
+  traceState.offset = 0;
+  loadTrace();
+});
+document.querySelectorAll('#filterPills .pill, .ledger-cell').forEach(el => {
+  el.addEventListener('click', () => {
+    traceState.filter = el.dataset.filter || 'all';
+    traceState.offset = 0;
+    loadTrace();
+  });
+});
+let searchTimer = null;
+$('traceSearch').addEventListener('input', () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => {
+    traceState.q = $('traceSearch').value.trim();
+    traceState.offset = 0;
+    loadTrace();
+  }, 160);
+});
+$('prevPage').addEventListener('click', () => {
+  traceState.offset = Math.max(0, traceState.offset - traceState.limit);
+  loadTrace();
+});
+$('nextPage').addEventListener('click', () => {
+  if (traceState.offset + traceState.limit < traceState.totalFiltered) {
+    traceState.offset += traceState.limit;
+    loadTrace();
+  }
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && document.body.getAttribute('data-view') === 'trace') {
+    setView('desk');
+  }
+});
 
 $('voiceSelect').addEventListener('change', updateChrome);
 
@@ -806,11 +1379,36 @@ async function submitPrompt() {
   }
 }
 
-boot();
+boot(false);
 </script>
 </body>
 </html>
 """
+
+
+def _filter_trace_items(items: List[Dict[str, Any]], filt: str, query: str) -> List[Dict[str, Any]]:
+    f = (filt or "all").lower()
+    q = (query or "").strip().lower()
+    out: List[Dict[str, Any]] = []
+    for it in items:
+        eff = it["effective_disposition"]
+        rsn = it["reason"]
+        if f == "core" and eff != "CORE":
+            continue
+        elif f == "archive" and eff != "ARCHIVE":
+            continue
+        elif f == "quarantined" and eff != "QUARANTINED":
+            continue
+        elif f == "echoes" and rsn not in ("CHATBOT_OR_ASSISTANT_ECHO", "APP_OR_WORKFLOW_SETUP"):
+            continue
+        elif f == "errands" and rsn != "MUNDANE_ERRAND":
+            continue
+        elif f == "overridden" and not it.get("overridden"):
+            continue
+        if q and q not in it["text"].lower() and q not in it["work"].lower() and q not in it["trigger"].lower():
+            continue
+        out.append(it)
+    return out
 
 
 def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) -> None:
@@ -822,31 +1420,128 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
         def log_message(self, fmt: str, *args: Any) -> None:
             pass
 
-        def _send_json(self, code: int, obj: Dict[str, Any]) -> None:
-            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        def _send_bytes(self, code: int, content_type: str, raw: bytes, extra_headers: Optional[Dict[str, str]] = None) -> None:
             self.send_response(code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(raw)))
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
             self.end_headers()
             self.wfile.write(raw)
 
+        def _send_json(self, code: int, obj: Dict[str, Any]) -> None:
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self._send_bytes(code, "application/json; charset=utf-8", raw)
+
         def do_GET(self) -> None:
-            if self.path == "/" or self.path == "/index.html":
-                raw = INDEX_HTML.encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            if path == "/" or path == "/index.html":
+                self._send_bytes(200, "text/html; charset=utf-8", INDEX_HTML.encode("utf-8"))
                 return
-            if self.path == "/api/minds":
+
+            if path == "/api/minds":
                 minds = discover_minds(minds_dir)
                 self._send_json(200, {"minds": list(minds.values()), "llm_url": safe_llm, "model": model})
                 return
+
+            if path == "/api/trace":
+                minds = discover_minds(minds_dir)
+                mid = (qs.get("mind_id") or [""])[0]
+                if mid not in minds:
+                    self._send_json(404, {"error": f"Unknown mind_id `{mid}`"})
+                    return
+                rep = get_cached_audit(Path(minds[mid]["path"]), compute_file_sha=False)
+                filt = (qs.get("filter") or ["all"])[0]
+                q = (qs.get("q") or [""])[0]
+                offset = max(0, int((qs.get("offset") or ["0"])[0] or "0"))
+                limit = min(200, max(1, int((qs.get("limit") or ["50"])[0] or "50")))
+                filtered = _filter_trace_items(rep["items"], filt, q)
+                payload = {k: v for k, v in rep.items() if k != "items"}
+                payload["total_filtered"] = len(filtered)
+                payload["offset"] = offset
+                payload["limit"] = limit
+                payload["items"] = filtered[offset : offset + limit]
+                self._send_json(200, payload)
+                return
+
+            if path == "/api/audit-sheet":
+                minds = discover_minds(minds_dir)
+                mid = (qs.get("mind_id") or [""])[0]
+                fmt = (qs.get("format") or ["html"])[0].lower()
+                if mid not in minds:
+                    self._send_json(404, {"error": f"Unknown mind_id `{mid}`"})
+                    return
+                rep = get_cached_audit(Path(minds[mid]["path"]), compute_file_sha=True)
+                if fmt == "md":
+                    md = render_audit_sheet_markdown(rep).encode("utf-8")
+                    self._send_bytes(
+                        200,
+                        "text/markdown; charset=utf-8",
+                        md,
+                        {"Content-Disposition": f'attachment; filename="{mid}_audit_sheet.md"'},
+                    )
+                    return
+                page = render_audit_sheet_html(rep).encode("utf-8")
+                self._send_bytes(200, "text/html; charset=utf-8", page)
+                return
+
             self._send_json(404, {"error": "not found"})
 
         def do_POST(self) -> None:
-            if self.path != "/api/ask":
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/api/curation":
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    req_obj = json.loads(self.rfile.read(length).decode("utf-8"))
+                    mid = str(req_obj.get("mind_id", ""))
+                    minds = discover_minds(minds_dir)
+                    if mid not in minds:
+                        self._send_json(404, {"error": f"Unknown mind_id `{mid}`"})
+                        return
+                    mpath = Path(minds[mid]["path"])
+                    cur = load_curation(mpath)
+                    if "display_name" in req_obj:
+                        new_name = str(req_obj.get("display_name") or "").strip()
+                        if new_name:
+                            cur.setdefault("meta_overrides", {})["display_name"] = new_name
+                        else:
+                            (cur.get("meta_overrides") or {}).pop("display_name", None)
+                    if "urn" in req_obj:
+                        urn = str(req_obj.get("urn") or "").strip()
+                        status = str(req_obj.get("status") or "").strip().upper()
+                        note = str(req_obj.get("note") or "Human gavel override").strip()
+                        if urn:
+                            if status == "RESET":
+                                (cur.get("dispositions") or {}).pop(urn, None)
+                            elif status in VALID_DISPOSITIONS:
+                                cur.setdefault("dispositions", {})[urn] = {"status": status, "note": note}
+                            else:
+                                self._send_json(400, {"error": f"Invalid status `{status}`"})
+                                return
+                    save_curation_atomic(mpath, mid, cur)
+                    invalidate_audit_cache(mpath)
+                    rep = get_cached_audit(mpath, compute_file_sha=False)
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "mind_id": mid,
+                            "display_name": rep["display_name"],
+                            "identity_slug_warn": rep["identity_slug_warn"],
+                            "counts": rep["counts"],
+                            "words": rep["words"],
+                            "overridden_count": rep["overridden_count"],
+                        },
+                    )
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if parsed.path != "/api/ask":
                 self._send_json(404, {"error": "not found"})
                 return
             try:
@@ -877,9 +1572,15 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                 prior: List[Tuple[str, str]] = []
                 for spk in speakers:
                     info = minds[spk]
-                    wits = [] if raw_weights else retrieve_witnesses(Path(info["path"]), prompt, limit=3, allow_fiction=False)
-                    if not raw_weights and not wits:
-                        wits = fetch_recent_anchor_witnesses(Path(info["path"]), limit=2)
+                    mpath = Path(info["path"])
+                    if raw_weights:
+                        wits = []
+                    else:
+                        muted = get_muted_urns(mpath)
+                        raw_wits = retrieve_witnesses(mpath, prompt, limit=12, allow_fiction=False)
+                        wits = [w for w in raw_wits if w.get("urn") not in muted][:3]
+                        if not wits:
+                            wits = fetch_recent_anchor_witnesses(mpath, limit=2, excluded_urns=muted)
                     sys_p = build_mind_system_prompt(
                         info, wits, clearness, bar_plugta, raw_weights=raw_weights, prior_council_turns=prior
                     )

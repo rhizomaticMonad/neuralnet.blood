@@ -1,4 +1,7 @@
 .blood/
+*.private.mind
+*.mind.curation.json
+*.mind.curation.json.tmp
 *.safetensors
 runs.jsonl
 minds/raw/

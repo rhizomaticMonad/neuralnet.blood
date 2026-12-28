@@ -530,3 +530,59 @@ Um, I realized that [[Monadology|living mirrors]] reflect [[culture]] yet stay d
         assert ok.is_some()
     }
 }
+
+test "Blood hygiene auditor catches spoken chatbot/app echoes while protecting public aphorisms" {
+    // 1. Spoken chatbot + Obsidian readout -> QUARANTINED
+    let echo: PassageAudit = audit_close_reading_passage(PassageInput {
+        text: "Okay, so now, it asks if there's anything specific you'd like help with. Or if you want to say I'm new to obsidian what could I use it for."
+        genre: "voice_note"
+        work_title: "2026_02_11_memo"
+        created_at: "2026-02-11"
+        now_year: 2026
+        trust_domain: .Private
+    })
+    assert echo.disposition == .Quarantined
+    assert echo.reason == .ChatbotOrAssistantEcho
+
+    // 2. Spoken Obsidian setup chatter -> QUARANTINED
+    let app_noise: PassageAudit = audit_close_reading_passage(PassageInput {
+        text: "I am setting up my obsidian notes and obsidian plugin with frontmatter and wikilink templates today so everything syncs."
+        genre: "voice_note"
+        work_title: "2026_02_12_memo"
+        created_at: "2026-02-12"
+        now_year: 2026
+        trust_domain: .Private
+    })
+    assert app_noise.disposition == .Quarantined
+    assert app_noise.reason == .AppOrWorkflowSetup
+
+    // 3. Short 22-word Monadology thesis on PUBLIC cartridge -> CORE (never falsely quarantined!)
+    let monad: PassageAudit = audit_close_reading_passage(PassageInput {
+        text: "22. And as every present state of a simple substance is naturally a consequence of its preceding state, its present is big with its future."
+        genre: "essay"
+        work_title: "The Monadology"
+        created_at: "1714"
+        now_year: 2026
+        trust_domain: .Public
+    })
+    assert monad.disposition == .Core
+    assert monad.reason == .CloseReadCore
+
+    // 4. Short 7-word voice mic check -> QUARANTINED fragment
+    let mic_check: PassageAudit = audit_close_reading_passage(PassageInput {
+        text: "Testing one two three can you hear me"
+        genre: "voice_note"
+        work_title: "2026_03_01_memo"
+        created_at: "2026-03-01"
+        now_year: 2026
+        trust_domain: .Private
+    })
+    assert mic_check.disposition == .Quarantined
+    assert mic_check.reason == .FragmentTooShort
+
+    // 5. Slug identity validator catches `me_core_v3`, passes human names
+    assert is_identity_slug_name("me_core_v3")
+    assert is_identity_slug_name("me")
+    assert !is_identity_slug_name("Jordan")
+    assert !is_identity_slug_name("Gottfried Wilhelm Leibniz")
+}
