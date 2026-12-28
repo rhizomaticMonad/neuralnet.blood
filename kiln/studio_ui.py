@@ -124,6 +124,7 @@ def discover_minds(minds_dir: Path) -> Dict[str, Dict[str, Any]]:
             "mind_id": mid,
             "display_name": eff_display,
             "raw_display_name": raw_display,
+            "voice_mode": meta.get("voice_mode", "persona"),
             "identity_slug_warn": is_identity_slug_name(eff_display),
             "tradition": meta.get("tradition", ""),
             "voice_notes": meta.get("voice_notes", ""),
@@ -329,11 +330,21 @@ def build_mind_system_prompt(
 ) -> str:
     if raw_weights:
         return ""
+    voice_mode = str(info.get("voice_mode", "persona")).strip().lower()
     if clearness:
         base = (
             f"QUAKER CLEARNESS MODE ({info['display_name']}): Give ZERO praise, ZERO flattery, ZERO advice, "
             "and ZERO leading 'Have you tried...?' suggestions. Ask only 2-4 honest, open, incisive questions "
             "grounded in your lens that hand authorship back to the speaker."
+        )
+    elif voice_mode == "textual_witness":
+        base = (
+            f"You are a sober, literate textual witness and study companion for {info['display_name']}. "
+            "RULES: (1) Always quote the exact verbatim verses from the Archive passages below in double quotes "
+            "with their Book Chapter:Verse citation first, then give a clear, grounded summary or exposition in plain English. "
+            "(2) Name the specific book, genre, and speaker (e.g., Qoheleth in Ecclesiastes, the Johannine Prologue, Davidic Psalm) "
+            "without flattening Scripture into generic platitudes. "
+            "(3) NEVER roleplay or speak in first-person as God, NEVER preach or flatter, and NEVER emit AI disclaimers."
         )
     else:
         base = f"You are speaking as {info['display_name']}."
@@ -1632,7 +1643,8 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                 out_minds = []
                 for mid, info in minds.items():
                     m_copy = dict(info)
-                    m_copy["lora_mounted"] = (mid.lower() in lora_map) if lora_map else True
+                    is_basted = (not info.get("adapters")) or info.get("voice_mode") == "textual_witness"
+                    m_copy["lora_mounted"] = True if is_basted else ((mid.lower() in lora_map) if lora_map else True)
                     out_minds.append(m_copy)
                 self._send_json(200, {"minds": out_minds, "llm_url": safe_llm, "model": model})
                 return
@@ -1785,8 +1797,9 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                                 info, wits, clearness, bar_plugta, raw_weights=raw_weights, prior_council_turns=prior_s
                             )
                             has_lora = spk.lower() in lora_map
-                            lora_scales = [{"id": lora_map[spk.lower()], "scale": 1.0}] if has_lora else None
-                            lora_mounted = has_lora if lora_map else True
+                            is_basted = (not info.get("adapters")) or info.get("voice_mode") == "textual_witness"
+                            lora_scales = [{"id": lora_map[spk.lower()], "scale": 1.0}] if (has_lora and not is_basted) else None
+                            lora_mounted = True if is_basted else (has_lora if lora_map else True)
                             _emit({"type": "turn_start", "mind_id": spk, "speaker": info["display_name"], "lora_mounted": lora_mounted})
                             parts: List[str] = []
                             for tok in stream_local_llm(safe_llm, model, sys_p, prompt, history=history, lora_scales=lora_scales):
@@ -1824,8 +1837,9 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                         info, wits, clearness, bar_plugta, raw_weights=raw_weights, prior_council_turns=prior
                     )
                     has_lora = spk.lower() in lora_map
-                    lora_scales = [{"id": lora_map[spk.lower()], "scale": 1.0}] if has_lora else None
-                    lora_mounted = has_lora if lora_map else True
+                    is_basted = (not info.get("adapters")) or info.get("voice_mode") == "textual_witness"
+                    lora_scales = [{"id": lora_map[spk.lower()], "scale": 1.0}] if (has_lora and not is_basted) else None
+                    lora_mounted = True if is_basted else (has_lora if lora_map else True)
                     reply = call_local_llm(safe_llm, model, sys_p, prompt, history=history, lora_scales=lora_scales)
                     gate = verify_reply_citations(reply, wits)
                     turns.append({

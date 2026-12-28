@@ -944,6 +944,109 @@ def _extract_date_like_patterns(query_text: str, now_dt: Optional[dt.datetime] =
     return list(dict.fromkeys(patterns))
 
 
+# Canonical 66-book aliases -> OSIS id (numbered books matched before bare names)
+_SCRIPTURE_ALIASES: List[Tuple[str, str]] = [
+    ("1 samuel", "1sam"), ("1 sam", "1sam"), ("i samuel", "1sam"), ("first samuel", "1sam"),
+    ("2 samuel", "2sam"), ("2 sam", "2sam"), ("ii samuel", "2sam"), ("second samuel", "2sam"),
+    ("1 kings", "1kgs"), ("1 kgs", "1kgs"), ("i kings", "1kgs"), ("first kings", "1kgs"),
+    ("2 kings", "2kgs"), ("2 kgs", "2kgs"), ("ii kings", "2kgs"), ("second kings", "2kgs"),
+    ("1 chronicles", "1chr"), ("1 chron", "1chr"), ("1 chr", "1chr"), ("i chronicles", "1chr"),
+    ("2 chronicles", "2chr"), ("2 chron", "2chr"), ("2 chr", "2chr"), ("ii chronicles", "2chr"),
+    ("1 corinthians", "1cor"), ("1 cor", "1cor"), ("i corinthians", "1cor"), ("first corinthians", "1cor"),
+    ("2 corinthians", "2cor"), ("2 cor", "2cor"), ("ii corinthians", "2cor"), ("second corinthians", "2cor"),
+    ("1 thessalonians", "1thess"), ("1 thess", "1thess"), ("i thessalonians", "1thess"),
+    ("2 thessalonians", "2thess"), ("2 thess", "2thess"), ("ii thessalonians", "2thess"),
+    ("1 timothy", "1tim"), ("1 tim", "1tim"), ("i timothy", "1tim"),
+    ("2 timothy", "2tim"), ("2 tim", "2tim"), ("ii timothy", "2tim"),
+    ("1 peter", "1pet"), ("1 pet", "1pet"), ("i peter", "1pet"),
+    ("2 peter", "2pet"), ("2 pet", "2pet"), ("ii peter", "2pet"),
+    ("1 john", "1john"), ("1 jn", "1john"), ("i john", "1john"), ("first john", "1john"),
+    ("2 john", "2john"), ("2 jn", "2john"), ("ii john", "2john"), ("second john", "2john"),
+    ("3 john", "3john"), ("3 jn", "3john"), ("iii john", "3john"), ("third john", "3john"),
+    ("song of solomon", "song"), ("song of songs", "song"), ("canticles", "song"),
+    ("genesis", "gen"), ("gen", "gen"),
+    ("exodus", "exod"), ("exod", "exod"), ("ex", "exod"),
+    ("leviticus", "lev"), ("lev", "lev"),
+    ("numbers", "num"), ("num", "num"),
+    ("deuteronomy", "deut"), ("deut", "deut"),
+    ("joshua", "josh"), ("josh", "josh"),
+    ("judges", "judg"), ("judg", "judg"),
+    ("ruth", "ruth"),
+    ("ezra", "ezra"),
+    ("nehemiah", "neh"), ("neh", "neh"),
+    ("esther", "esth"), ("esth", "esth"),
+    ("job", "job"),
+    ("psalms", "ps"), ("psalm", "ps"), ("psa", "ps"), ("ps", "ps"),
+    ("proverbs", "prov"), ("prov", "prov"),
+    ("ecclesiastes", "eccl"), ("eccl", "eccl"), ("ecc", "eccl"), ("qoheleth", "eccl"),
+    ("isaiah", "isa"), ("isa", "isa"),
+    ("jeremiah", "jer"), ("jer", "jer"),
+    ("lamentations", "lam"), ("lam", "lam"),
+    ("ezekiel", "ezek"), ("ezek", "ezek"),
+    ("daniel", "dan"), ("dan", "dan"),
+    ("hosea", "hos"), ("hos", "hos"),
+    ("joel", "joel"),
+    ("amos", "amos"),
+    ("obadiah", "obad"), ("obad", "obad"),
+    ("jonah", "jonah"),
+    ("micah", "mic"), ("mic", "mic"),
+    ("nahum", "nah"), ("nah", "nah"),
+    ("habakkuk", "hab"), ("hab", "hab"),
+    ("zephaniah", "zeph"), ("zeph", "zeph"),
+    ("haggai", "hag"), ("hag", "hag"),
+    ("zechariah", "zech"), ("zech", "zech"),
+    ("malachi", "mal"), ("mal", "mal"),
+    ("matthew", "matt"), ("matt", "matt"),
+    ("mark", "mark"),
+    ("luke", "luke"),
+    ("john", "john"), ("jn", "john"),
+    ("acts", "acts"),
+    ("romans", "rom"), ("rom", "rom"),
+    ("galatians", "gal"), ("gal", "gal"),
+    ("ephesians", "eph"), ("eph", "eph"),
+    ("philippians", "phil"), ("phil", "phil"),
+    ("colossians", "col"), ("col", "col"),
+    ("titus", "titus"),
+    ("philemon", "phlm"), ("phlm", "phlm"),
+    ("hebrews", "heb"), ("heb", "heb"),
+    ("james", "jas"), ("jas", "jas"),
+    ("jude", "jude"),
+    ("revelations", "rev"), ("revelation", "rev"), ("rev", "rev"),
+]
+_SINGLE_CHAPTER_BOOKS = frozenset({"obad", "phlm", "2john", "3john", "jude"})
+_ALIAS_MAP = dict(_SCRIPTURE_ALIASES)
+_SCRIPTURE_REF_RE = re.compile(
+    r"\b("
+    + "|".join(re.escape(k) for k, _ in sorted(_SCRIPTURE_ALIASES, key=lambda kv: -len(kv[0])))
+    + r")\.?\s+(?:chapter\s+)?(\d{1,3})(?:\s*[:\.]\s*(\d{1,3})(?:\s*[-–]\s*(\d{1,3}))?)?\b",
+    re.I,
+)
+
+
+def _extract_scripture_refs(query_text: str) -> List[Tuple[str, int, Optional[int], Optional[int]]]:
+    """Parse exact scripture references ('John 1:1', 'Psalm 23', 'Ecclesiastes 3:1-8', '1 Cor 13')."""
+    out: List[Tuple[str, int, Optional[int], Optional[int]]] = []
+    seen: set[Tuple[str, int, Optional[int], Optional[int]]] = set()
+    for m in _SCRIPTURE_REF_RE.finditer(query_text or ""):
+        alias = " ".join(m.group(1).lower().split())
+        osis = _ALIAS_MAP.get(alias)
+        if not osis:
+            continue
+        ch = int(m.group(2))
+        v1 = int(m.group(3)) if m.group(3) else None
+        v2 = int(m.group(4)) if m.group(4) else v1
+        if osis in _SINGLE_CHAPTER_BOOKS and v1 is None:
+            # e.g. "Jude 24" -> chapter 1, verse 24
+            ch, v1, v2 = 1, ch, ch
+        if v1 is not None and v2 is not None and v2 < v1:
+            v1, v2 = v2, v1
+        ref = (osis, ch, v1, v2)
+        if ref not in seen:
+            seen.add(ref)
+            out.append(ref)
+    return out
+
+
 def retrieve_witnesses(
     db_path: Path,
     query_text: str,
@@ -965,12 +1068,14 @@ def retrieve_witnesses(
         return []
     uniq = list(dict.fromkeys(tokenize_terms(query_text)))[:12]
     date_patterns = _extract_date_like_patterns(query_text)
-    if not uniq and not date_patterns:
+    scripture_refs = _extract_scripture_refs(query_text)
+    if not uniq and not date_patterns and not scripture_refs:
         return []
     fts_expr = " OR ".join(f'"{k}"' for k in uniq) if uniq else ""
 
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     dated_rows: List[Tuple[Any, ...]] = []
+    scripture_candidates: List[Tuple[float, Dict[str, Any]]] = []
     try:
         tables = {
             r[0]
@@ -978,6 +1083,116 @@ def retrieve_witnesses(
         }
         is_mind = "witnesses" in tables and "witnesses_fts" in tables
         fetch_k = max(limit * 8, 24)
+
+        # Deterministic exact Book Ch:V resolution BEFORE BM25 for Scripture cartridges!
+        if "verses" in tables and scripture_refs:
+            for osis, ch, v1, v2 in scripture_refs:
+                if v1 is not None and v2 == v1:
+                    exact = conn.execute(
+                        "SELECT work_title, chapter, verse, urn, text FROM verses WHERE osis = ? AND chapter = ? AND verse = ? LIMIT 1",
+                        (osis, ch, v1),
+                    ).fetchone()
+                    if exact:
+                        wt, c_n, v_n, u_n, txt = exact
+                        scripture_candidates.append((
+                            85.0,
+                            {
+                                "urn": u_n,
+                                "work": wt,
+                                "section": f"{c_n}:{v_n}",
+                                "para": str(v_n),
+                                "genre": "sacred",
+                                "created_at": "",
+                                "text": f"[{c_n}:{v_n}] {txt}",
+                                "full_text": f"[{c_n}:{v_n}] {txt}",
+                                "score": 85.0,
+                                "term_hits": 2,
+                            },
+                        ))
+                    ctx_rows = conn.execute(
+                        "SELECT work_title, chapter, verse, urn, text FROM verses WHERE osis = ? AND chapter = ? AND verse BETWEEN ? AND ? ORDER BY verse ASC",
+                        (osis, ch, max(1, v1 - 2), v1 + 4),
+                    ).fetchall()
+                    if len(ctx_rows) > 1:
+                        wt = ctx_rows[0][0]
+                        sec = f"{ch}:{ctx_rows[0][2]}-{ctx_rows[-1][2]}"
+                        joined = " ".join(f"[{r[1]}:{r[2]}] {r[4]}" for r in ctx_rows)
+                        scripture_candidates.append((
+                            70.0,
+                            {
+                                "urn": f"urn:bible:kjv:{osis}:{sec}",
+                                "work": wt,
+                                "section": sec,
+                                "para": str(ctx_rows[0][2]),
+                                "genre": "sacred",
+                                "created_at": "",
+                                "text": joined,
+                                "full_text": joined,
+                                "score": 70.0,
+                                "term_hits": 2,
+                            },
+                        ))
+                else:
+                    if v1 is not None:
+                        v_rows = conn.execute(
+                            "SELECT work_title, chapter, verse, urn, text FROM verses WHERE osis = ? AND chapter = ? AND verse BETWEEN ? AND ? ORDER BY verse ASC",
+                            (osis, ch, v1, v2),
+                        ).fetchall()
+                    else:
+                        v_rows = conn.execute(
+                            "SELECT work_title, chapter, verse, urn, text FROM verses WHERE osis = ? AND chapter = ? ORDER BY verse ASC",
+                            (osis, ch),
+                        ).fetchall()
+                    if v_rows:
+                        # Chunk long chapters into clean ~200-word pericope witnesses so nothing clips
+                        cur_b: List[Tuple[Any, ...]] = []
+                        cur_w = 0
+                        chunk_i = 0
+                        for vr in v_rows:
+                            vw = len(vr[4].split())
+                            if cur_b and cur_w + vw > 200:
+                                wt = cur_b[0][0]
+                                sec = f"{ch}:{cur_b[0][2]}-{cur_b[-1][2]}"
+                                joined = " ".join(f"[{r[1]}:{r[2]}] {r[4]}" for r in cur_b)
+                                sc = 80.0 - chunk_i * 0.5
+                                scripture_candidates.append((
+                                    sc,
+                                    {
+                                        "urn": f"urn:bible:kjv:{osis}:{sec}",
+                                        "work": wt,
+                                        "section": sec,
+                                        "para": str(cur_b[0][2]),
+                                        "genre": "sacred",
+                                        "created_at": "",
+                                        "text": joined,
+                                        "full_text": joined,
+                                        "score": sc,
+                                        "term_hits": 2,
+                                    },
+                                ))
+                                cur_b, cur_w, chunk_i = [], 0, chunk_i + 1
+                            cur_b.append(vr)
+                            cur_w += vw
+                        if cur_b:
+                            wt = cur_b[0][0]
+                            sec = f"{ch}:{cur_b[0][2]}" if len(cur_b) == 1 else f"{ch}:{cur_b[0][2]}-{cur_b[-1][2]}"
+                            joined = " ".join(f"[{r[1]}:{r[2]}] {r[4]}" for r in cur_b)
+                            sc = 80.0 - chunk_i * 0.5
+                            scripture_candidates.append((
+                                sc,
+                                {
+                                    "urn": f"urn:bible:kjv:{osis}:{sec}",
+                                    "work": wt,
+                                    "section": sec,
+                                    "para": str(cur_b[0][2]),
+                                    "genre": "sacred",
+                                    "created_at": "",
+                                    "text": joined,
+                                    "full_text": joined,
+                                    "score": sc,
+                                    "term_hits": 2,
+                                },
+                            ))
 
         # Temporal date-column lookup first when query references a specific date or "last year"
         if "witnesses" in tables and date_patterns:
@@ -1062,14 +1277,14 @@ def retrieve_witnesses(
     finally:
         conn.close()
 
-    if not rows and not dated_rows:
+    if not rows and not dated_rows and not scripture_candidates:
         return []
 
     query_set = set(uniq)
     topic_terms = {t for t in query_set if t not in _DATE_NOISE_WORDS and not t.isdigit()}
     now_year = dt.datetime.now(dt.timezone.utc).year
-    candidates: List[Tuple[float, Dict[str, Any]]] = []
-    seen_out: set[str] = set()
+    candidates: List[Tuple[float, Dict[str, Any]]] = list(scripture_candidates)
+    seen_out: set[str] = {c["urn"] for _, c in scripture_candidates}
 
     # Joint Date + Topic scoring: if user asks "what did I say about monads last December?",
     # passages matching BOTH the date AND topic keywords outrank date-only passages!
@@ -1244,7 +1459,9 @@ def route_across_minds_zero_ram(
 
 
 def _norm_quote(s: str) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
+    # Strip inline scripture verse numbers (`[1:2]` or `1:2`) so continuous multi-verse quotes verify cleanly!
+    no_cv = re.sub(r"\[?\b\d{1,3}:\d{1,3}\b\]?", " ", s)
+    return re.sub(r"[^a-z0-9]+", " ", no_cv.lower()).strip()
 
 
 def verify_reply_citations(
