@@ -824,6 +824,63 @@ def verify_peft_mlx_f32_parity(peft_bytes: bytes, mlx_bytes: bytes, peft_cfg: Di
 # =============================================================================
 
 
+_MONTH_MAP: Dict[str, str] = {
+    "january": "01", "jan": "01",
+    "february": "02", "feb": "02",
+    "march": "03", "mar": "03",
+    "april": "04", "apr": "04",
+    "may": "05",
+    "june": "06", "jun": "06",
+    "july": "07", "jul": "07",
+    "august": "08", "aug": "08",
+    "september": "09", "sep": "09", "sept": "09",
+    "october": "10", "oct": "10",
+    "november": "11", "nov": "11",
+    "december": "12", "dec": "12",
+}
+
+
+def _extract_date_like_patterns(query_text: str, now_dt: Optional[dt.datetime] = None) -> List[str]:
+    """
+    Parse natural temporal references ("December 28th", "last year", "December 2025", "2025-12-28")
+    into ordered SQLite `created_at LIKE` patterns (exact day first, then month/year fallback).
+    """
+    now = now_dt or dt.datetime.now()
+    lo = (query_text or "").lower()
+    patterns: List[str] = []
+
+    # 1. Explicit ISO date (YYYY-MM-DD or YYYY-MM)
+    for m in re.finditer(r"\b(20\d{2}-\d{2}(?:-\d{2})?)\b", lo):
+        patterns.append(f"{m.group(1)}%")
+
+    # 2. Month name (+ optional day, + optional explicit year or "last year")
+    yr_match = re.search(r"\b(20\d{2})\b", lo)
+    explicit_year = int(yr_match.group(1)) if yr_match else None
+    wants_last_year = "last year" in lo or "a year ago" in lo or "year ago" in lo
+    target_year = explicit_year or (now.year - 1 if wants_last_year else None)
+
+    m_pat = r"\b(" + "|".join(_MONTH_MAP.keys()) + r")\b(?:\s+(\d{1,2})(?:st|nd|rd|th)?)?"
+    for m in re.finditer(m_pat, lo):
+        mm = _MONTH_MAP[m.group(1)]
+        dd = f"{int(m.group(2)):02d}" if m.group(2) and 1 <= int(m.group(2)) <= 31 else None
+        if target_year and dd:
+            patterns.append(f"{target_year}-{mm}-{dd}%")
+        if dd:
+            patterns.append(f"%-{mm}-{dd}%")
+        if target_year:
+            patterns.append(f"{target_year}-{mm}-%")
+        else:
+            patterns.append(f"%-{mm}-%")
+
+    # 3. Bare "last year" without month -> same month last year, then whole prior year
+    if wants_last_year and not patterns:
+        patterns.append(f"{now.year - 1}-{now.month:02d}-{now.day:02d}%")
+        patterns.append(f"{now.year - 1}-{now.month:02d}-%")
+        patterns.append(f"{now.year - 1}-%")
+
+    return list(dict.fromkeys(patterns))
+
+
 def retrieve_witnesses(
     db_path: Path,
     query_text: str,
@@ -833,21 +890,24 @@ def retrieve_witnesses(
     min_term_hits: int = 1,
 ) -> List[Dict[str, Any]]:
     """
-    Genre-aware, relevance-gated FTS5 witness retrieval supporting BOTH `.mind` cartridges
-    (table `witnesses` + `witnesses_fts`) AND legacy `memory.sqlite` (`passages` + `passages_fts`).
+    Genre-aware, date-aware, relevance-gated witness retrieval supporting BOTH `.mind` cartridges
+    (table `witnesses` + optional `witnesses_fts`) AND legacy `memory.sqlite` (`passages` + `passages_fts`).
+    - When the prompt asks about a specific date or "last year", queries `created_at` directly first
+      so temporal memory returns genuinely dated entries instead of random mentions of month words.
     - Prefers essays/philosophy/letters/voice notes; excludes fiction unless `allow_fiction=True`.
-    - Enforces a minimum lexical-overlap + BM25 relevance floor so off-topic novel characters
-      never hijack bereavement or life-advice prompts!
+    - Enforces a minimum lexical-overlap + BM25 relevance floor so off-topic passages never hijack prompts.
     - Applies a smooth recency boost for timestamped `voice_note` entries.
     """
     if not db_path.exists():
         return []
     uniq = list(dict.fromkeys(tokenize_terms(query_text)))[:12]
-    if not uniq:
+    date_patterns = _extract_date_like_patterns(query_text)
+    if not uniq and not date_patterns:
         return []
-    fts_expr = " OR ".join(f'"{k}"' for k in uniq)
+    fts_expr = " OR ".join(f'"{k}"' for k in uniq) if uniq else ""
 
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    dated_rows: List[Tuple[Any, ...]] = []
     try:
         tables = {
             r[0]
@@ -855,7 +915,32 @@ def retrieve_witnesses(
         }
         is_mind = "witnesses" in tables and "witnesses_fts" in tables
         fetch_k = max(limit * 8, 24)
-        if is_mind:
+
+        # Temporal date-column lookup first when query references a specific date or "last year"
+        if "witnesses" in tables and date_patterns:
+            seen_urns: set[str] = set()
+            g_clause = "" if allow_fiction else "genre != 'fiction' AND "
+            for pat in date_patterns:
+                d_hits = conn.execute(
+                    f"""
+                    SELECT urn, work_title, section, para_idx, genre, created_at, text
+                    FROM witnesses
+                    WHERE {g_clause}created_at LIKE ? AND word_count >= 15
+                    ORDER BY created_at DESC, word_count DESC
+                    LIMIT ?
+                    """,
+                    (pat, limit * 4),
+                ).fetchall()
+                for r in d_hits:
+                    if r[0] not in seen_urns:
+                        seen_urns.add(r[0])
+                        dated_rows.append(r)
+                if len(dated_rows) >= limit * 4:
+                    break
+
+        if not uniq:
+            rows: List[Tuple[Any, ...]] = []
+        elif is_mind:
             rows = conn.execute(
                 """
                 SELECT w.urn, w.work_title, w.section, w.para_idx, w.genre, w.created_at, w.text,
@@ -914,14 +999,39 @@ def retrieve_witnesses(
     finally:
         conn.close()
 
-    if not rows:
+    if not rows and not dated_rows:
         return []
 
     query_set = set(uniq)
     now_year = dt.datetime.now(dt.timezone.utc).year
     candidates: List[Tuple[float, Dict[str, Any]]] = []
+    seen_out: set[str] = set()
+
+    # Prioritize exact/month dated witnesses cleanly when the user asks about a date
+    for idx_d, (urn, work, section, para_idx, genre, created_at, text) in enumerate(dated_rows):
+        seen_out.add(urn)
+        score = 50.0 - idx_d * 0.5
+        candidates.append(
+            (
+                score,
+                {
+                    "urn": urn,
+                    "work": work,
+                    "section": section,
+                    "para": str(para_idx),
+                    "genre": genre,
+                    "created_at": created_at,
+                    "text": text[:600],
+                    "full_text": text,
+                    "score": round(score, 3),
+                    "term_hits": max(1, len(query_set & set(tokenize_terms(text)))),
+                },
+            )
+        )
 
     for urn, work, section, para_idx, genre, created_at, text, bm25_raw in rows:
+        if urn in seen_out:
+            continue
         if genre == "fiction" and not allow_fiction:
             continue
         passage_terms = set(tokenize_terms(text))

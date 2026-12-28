@@ -22,6 +22,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import sqlite3
 import sys
@@ -266,8 +267,13 @@ def build_mind_system_prompt(
         prior_txt = "\n".join(f"- {speaker}: {reply}" for speaker, reply in prior_council_turns)
         base += "\n\nPrevious voices at this Roundtable:\n" + prior_txt
     if witnesses:
-        cited = "\n".join(f"[{i}] ({w['work']}, {w['section']}): \"{w['text']}\"" for i, w in enumerate(witnesses, 1))
-        base += "\n\nArchive passages:\n" + cited
+        today_str = dt.datetime.now().strftime("%A, %B %d, %Y")
+        def _fmt_w(idx: int, w: Dict[str, Any]) -> str:
+            when = str(w.get("created_at") or "").strip()
+            lbl = f"{when} · {w['work']}" if when else f"{w['work']}, {w['section']}"
+            return f"[{idx}] ({lbl}): \"{w['text']}\""
+        cited = "\n".join(_fmt_w(i, w) for i, w in enumerate(witnesses, 1))
+        base += f"\n\nToday is {today_str}. Archive passages:\n" + cited
     return base
 
 
