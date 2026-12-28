@@ -26,17 +26,50 @@ Think of a `.mind` file as having **two pockets** modeled on how human memory wo
 │  <name>.mind  (Single Portable SQLite File · 0 cloud dependency)     │
 │                                                                      │
 │  POCKET A — The Hippocampus (Verbatim Searchable Archive)            │
-│    • Every essay, note, or voice transcript preserved word-for-word  │
-│    • Indexed with SQLite FTS5 + date (`created_at`) + SHA-256 hash   │
-│    • Can hold 20,000+ passages (~75 MB) with <10 ms lookup           │
+│    • Every essay, verse, or voice transcript preserved word-for-word │
+│    • Dual offline scouts running in < 8 ms with zero ML daemon:      │
+│        1. Keyword Scout: SQLite FTS5 + archaic/register synonyms     │
+│           + `created_at` date index + exact `Book Ch:V` verse index  │
+│        2. Semantic Index (`witness_embeddings`): 256-byte `int8`     │
+│           meaning fingerprints (static `potion-base-8M` lexicon)     │
+│    • Reciprocal Rank Fusion (RRF) + chapter diversity merges both    │
+│      scouts into the 5 sharpest passages (skipping Quarantined URNs) │
 │                                                                      │
-│  POCKET B — The Neocortex (28–56 MB LoRA Voice Weights)              │
+│  POCKET B — The Neocortex (31.5 MB LoRA Voice Weights)               │
 │    • Tiny mathematical lens ("Low-Rank Adapter") trained ONLY on     │
 │      your sharpest, close-read Core passages                         │
 │    • Teaches the Console your rhythm, worldview, and cadence—        │
 │      WITHOUT filling the weights with errands or app-setup chatter   │
+│    • (Optional: `0 MB` for `textual_witness` corpora like the Bible) │
 └──────────────────────────────────────────────────────────────────────┘
 ```
+
+### How the Semantic Index Works (And How Pocket A + Pocket B Team Up)
+Keyword search alone is like the alphabetical index in the back of a textbook: unbeatable for exact names (`Joseph`, `Benjamin`), dates (`December 2025`), or technical terms (`thing in itself`), but blind when you ask about *"burnout"* and Isaiah wrote *"faint and weary"*, or *"worrying about what people think"* and Marcus Aurelius wrote *"regard other men's opinions"*.
+
+Chronomancer's offline Semantic Index ([kiln/semantic_index.py](../kiln/semantic_index.py)) solves this without running PyTorch, ONNX, or any cloud embedding API:
+1. **One `8.73 MB` static lexicon (`~/.chronomancer/models/semantic_lexicon.sqlite`):** Built once from MIT-licensed `potion-base-8M`. Every English word/subword already has a pre-computed 256-coordinate "meaning compass."
+2. **One `256`-byte fingerprint per passage (`witness_embeddings` inside each `.mind` file):** Indexing averages a passage's word coordinates into a tiny `int8` vector stored right beside its verbatim text (`~1.6 MB` for all 6,483 Bible pericopes; `~0.4 MB` for Kant).
+3. **Two scouts, one shortlist (RRF):** On every question, Pocket A runs **Keyword + Semantic** in parallel (`< 8 ms` warm) and fuses both rankings via Reciprocal Rank Fusion (`k=60`) plus per-chapter diversity decay—so exact hits and conceptual/metaphorical hits lift each other cleanly.
+4. **Clean relay to Pocket B:**
+
+```text
+Your question
+   │
+   ▼
+[Pocket A: Keyword Scout + Offline Semantic Index]  (~5–8 ms, 100% offline)
+   │  hands the 5 sharpest verbatim passages right beside your question
+   ▼
+[Console (Qwen3-4B) + Pocket B (Mind's LoRA Voice)]
+   │  reads those 5 passages with strict Evidence Contract & speaks in voice
+   ▼
+[Witness Gate]
+   │  checks every quote AND every Book Ch:V / date back against Pocket A
+   ▼
+Reply on your Desk (quiet when clean · amber badge if unverified/unretrieved)
+```
+
+- **Zero retraining required:** Upgrading Pocket A's search never touches Pocket B's trained LoRA weights—every existing `.mind` file gets sharper immediately, and upgrading from 4B to 14B/32B later carries both your verbatim archive and semantic fingerprints along in the same file.
 
 ### Why Two Layers Matter (And Why Raw Dumps Fail)
 - **Leibniz works on a tiny 4B laptop model** because three centuries of editors separated `192,000` words of pure philosophical writing from his everyday errands.
@@ -68,17 +101,17 @@ Think of a `.mind` file as having **two pockets** modeled on how human memory wo
   - Chronomancer reverses it: your **100% untouched human words** stay as the **Answer (`A:`)**, and the local model only generates the natural **Question (`Q:`)** that would have prompted that passage.
   - Training masks out `Q:` so gradient updates **only learn from verbatim human tokens**. Zero AI-authored words enter your weights.
 - **Clean ChatML Guard:** We strip hidden `<think>` tags and split chunks strictly at complete sentence boundaries so token #0 never starts mid-word or fires stray special tokens.
-- **Speed & Cost:** Trains locally on a 16 GB Apple Silicon MacBook via MLX in **~4–6 minutes for `$0`**, then converts in `< 1` second via [mlx_to_gguf.py](../kiln/mlx_to_gguf.py) into a portable `28 MB` `adapter.gguf`.
+- **Speed & Cost:** Trains locally on a 16 GB Apple Silicon MacBook via MLX in **~4–7 minutes for `$0`**, then converts in `< 1` second via [mlx_to_gguf.py](../kiln/mlx_to_gguf.py) into a portable `31.5 MB` `adapter.gguf` (all 36 layers @ `r=8`).
 
 ### Stage 4 — Offline Inference, Multi-Mind Hot-Swapping & Verification
 When you send a message in the offline Studio (`http://127.0.0.1:8787`):
 1. **Loopback Data Diode:** Studio only talks to `127.0.0.1` (`llama-server` on port `8080`). Zero external network requests; works with Wi-Fi completely turned off.
-2. **Per-Request LoRA Isolation:** `llama-server` loads all mounted `28 MB` cartridges once in RAM and activates **only** the requested mind's adapter (`scale=1.0`, every other adapter strictly `0.0`) on each request. In **Sequential Roundtable**, Mind A speaks with 100% Mind A weights + Mind A sources, then Mind B responds with 100% Mind B weights + Mind B sources—**zero cross-bleed**.
-3. **Witness Retrieval (Pocket A):** SQLite searches your cartridge (filtering out `QUARANTINED` URNs) and hands the model up to 3 verbatim dated source passages alongside your prompt.
+2. **Per-Request LoRA Isolation:** `llama-server` loads all mounted `31.5 MB` cartridges once in RAM and activates **only** the requested mind's adapter (`scale=1.0`, every other adapter strictly `0.0`; `textual_witness` cartridges explicitly zero all LoRAs) on each request. In **Sequential Roundtable**, Mind A speaks with 100% Mind A weights + Mind A sources, then Mind B responds with 100% Mind B weights + Mind B sources—**zero cross-bleed**.
+3. **Hybrid Witness Retrieval + Recency Placement (Pocket A):** SQLite runs FTS5 + Offline Semantic Index (`RRF`) filtering out `QUARANTINED` URNs, carries forward prior *user* topic anchors on pushbacks (`"I thought..."`, `"Wait..."`), quarantines any amber-flagged or pushed-back prior assistant reply so Turn-1 mistakes can't poison Turn 2, and places the **5 verbatim passages directly beside your current question** under a strict Evidence Contract (`temp=0.15` for `textual_witness`, `0.55` for `persona`).
 4. **Anti-Sycophancy Modes:**
    - *Challenge first (Bar Plugta):* surfaces your strongest hidden premise and blind spot first.
    - *Questions only (Quaker Clearness):* zero praise, zero advice—2–4 honest open questions.
-5. **Verbatim Witness Citation Gate:** After the reply generates, every quoted span is verified sub-millisecond against the actual SQLite source passages. Silent when clean; flags amber only if the model invents a quote.
+5. **Verbatim Witness & Citation Gate + 1-Click Trace Export:** After the reply generates, every quoted span is verified verbatim against SQLite **and** the entire reply (quoted and unquoted) is scanned for any `Book Ch:V`, ISO date, or `[N]` index absent from the retrieved passages (`AMBER: UNRETRIEVED_CITATION`). Inside each turn's collapsible `N sources` drawer, **`Copy trace`** (and **`Lens → Copy thread trace (.md)`**) copies the full diagnostic bundle in one click.
 
 ---
 

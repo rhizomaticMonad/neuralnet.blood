@@ -23,11 +23,11 @@ Never pretend you invented LoRAs, SQLite, or RAG. Naming what already exists—a
 Chronomancer is not "another prompt wrapper" and not "another fine-tune script." Its innovation is **the unified sovereign artifact and craft system**:
 
 1. **The Single-File `.mind` Cartridge (`PRAGMA application_id = 0x4D494E44`):**
-   One portable, self-contained SQLite file (no `-wal` sidecars, SHA-256 verifiable) holding **both** **Pocket A** (*Hippocampus* — 100% verbatim FTS5 + date-indexed primary sources + provenance lineage) **and Pocket B** (*Neocortex* — portable `28 MB` GGUF + MLX LoRA voice weights). Copy one ~60 MB file to a USB drive or a bigger Mac in 2029, swap the base model underneath, and your mind upgrades without losing a single word.
+   One portable, self-contained SQLite file (no `-wal` sidecars, SHA-256 verifiable) holding **both** **Pocket A** (*Hippocampus* — 100% verbatim FTS5 + `created_at` date index + offline `256`-dim `int8` static semantic index `witness_embeddings` fused via RRF in `< 8 ms` with zero ML daemon) **and Pocket B** (*Neocortex* — portable `31.5 MB` GGUF + MLX LoRA voice weights, or `0 MB` for canonical `textual_witness` corpora). Copy one ~60–100 MB file to a USB drive or a bigger Mac in 2029, swap the base model underneath, and your mind upgrades without losing a single word.
 2. **100%-Verbatim Human Reverse-Q Voice Training:**
    Adapts Instruction Backtranslation strictly for **authorship preservation**: every target training token is **100% untouched human text** (`A:`), while the local model only infers the prompting question (`Q:`, masked out during loss). Zero AI-rewritten prose ever enters the weights.
-3. **Live Verbatim Witness Gate + Observable Trace Inspector:**
-   - Every direct quote is verified sub-millisecond against SHA-256 source text (silent when clean; amber only on unverified quotes).
+3. **Live Verbatim Witness & Citation Gate + Observable Trace Inspector:**
+   - Every direct quote is verified verbatim against SHA-256 source text **and** the full reply (quoted and unquoted) is audited for unretrieved `Book Ch:V` citations, ISO dates, or `[N]` indices (`AMBER: UNRETRIEVED_CITATION`); amber or user-pushed-back turns are automatically quarantined from poisoning Turn 2.
    - Every raw archive stays untouched (`?mode=ro`, `0` raw bytes ever deleted). Pure Blood separates high-texture Core prose from errands, Obsidian/PKM setup noise, and spoken chatbot echoes—while **the human holds the gavel** (`Core | Archive | Quarantine`) in a visual Trace Inspector that governs live Desk retrieval in `< 1` second and exports a cryptographic **Mastering & Provenance Audit Sheet**.
 4. **One Local `2.5 GB` Model, Many Unblended Minds (16 GB Laptop Baseline):**
    Per-request LoRA isolation on `llama-server` (`Qwen3-4B-Instruct-2507`, Apache 2.0) runs a full Sequential Roundtable—seating your own mind across from Leibniz, Wittgenstein, Nietzsche, Marcus Aurelius, or Laozi in `~4.5 GB` RAM with **zero cross-bleed** and **Wi-Fi turned off**.
@@ -92,9 +92,9 @@ Different people care about different truths of the same system. Never flatten t
 ## 6. Hugging Face Release Playbook (How Open Proof Fuels Bespoke Craft)
 
 - **Never re-upload Qwen's 2.5 GB base weights.** Link `base_model: Qwen/Qwen3-4B-Instruct-2507` in each Hugging Face `README.md` YAML header so Hugging Face automatically attaches your cartridges to Qwen3-4B's official Model Tree for free discovery.
-- **Ship 6 verified, worldwide Public Domain minds for v1** (individual thinkers, 100% pre-1929 Public Domain: `leibniz`, `wittgenstein`, `nietzsche`, `hegel`, `marcus_aurelius`, `taoism`), each repo containing:
+- **Ship 6 verified, worldwide Public Domain philosopher minds + `bible.mind` for v1** (100% pre-1929 Public Domain: `marcus_aurelius`, `leibniz`, `kant`, `hegel`, `nietzsche`, `wittgenstein`, plus canonical 66-book KJV `bible.mind`), each repo containing:
   1. `README.md` (technical breakdown + unedited blind eval + 2-command `llama.cpp` / Ollama / Studio launch),
-  2. `adapter.gguf` (`~28 MB`, works anywhere `llama.cpp` or Ollama runs),
+  2. `adapter.gguf` (`~31.5 MB` for persona minds; works anywhere `llama.cpp` or Ollama runs),
   3. `adapters.safetensors` (Apple Silicon MLX),
-  4. `<mind_id>.mind` (complete portable SQLite cartridge with **both** `gguf` + `mlx` embedded + verbatim witnesses).
+  4. `<mind_id>.mind` (complete portable SQLite cartridge with **both** `gguf` + `mlx` embedded + FTS5 + offline `256d int8` semantic index + verbatim witnesses).
 - **Why open-sourcing the engine + historical minds strengthens paid Mastering:** Anyone skeptical can verify the technology in 60 seconds with Wi-Fi off—turning builders into your megaphone while authors, founders, and biographers hire you for the irreducibly human craft of pruning, mastering, and aligning *their own* living mind.
