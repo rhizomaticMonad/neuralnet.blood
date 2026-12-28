@@ -91,8 +91,8 @@ def detect_repetition_loop(text: str, ngram: int = 7, threshold: int = 3) -> int
 
 
 def count_non_latin_glitches(text: str) -> int:
-    # Detect stray Thai / CJK / Cyrillic tokens that shouldn't appear in English speech
-    return len(re.findall(r"[\u0400-\u04FF\u0E00-\u0E7F\u4E00-\u9FFF]", text))
+    # Detect stray Thai / Korean Hangul / CJK / Cyrillic tokens that shouldn't appear in English speech
+    return len(re.findall(r"[\u0400-\u04FF\u0E00-\u0E7F\uAC00-\uD7AF\u4E00-\u9FFF]", text))
 
 
 def query_studio(studio_url: str, mind_id: str, prompt: str, bar_plugta: bool = False) -> Dict[str, Any]:

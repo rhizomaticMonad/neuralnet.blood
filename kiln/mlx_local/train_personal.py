@@ -126,17 +126,53 @@ def strip_stray_special_tokens(text: str) -> str:
     return STRAY_SPECIAL_RE.sub("", text).strip()
 
 
-def chunk_words(text: str, max_words: int = 260, min_words: int = 18) -> List[str]:
-    """Split long voice-memo paragraphs cleanly so prompt+response NEVER exceeds max_seq_length (zero --mask-prompt NaN!)."""
-    text = strip_stray_special_tokens(text)
+LEADING_TS_RE = re.compile(
+    r"^\s*(?:\*?\s*\d{1,2}:\d{2}(?::\d{2})?(?:\s*[-–]\s*\d{1,2}:\d{2})?\s*(?:am|pm)?\s*\*?[\s,:\-\.]*|\.\.\.+\s*)",
+    re.I,
+)
+
+
+def strip_leading_noise(text: str) -> str:
+    """Strip leading timestamps/ellipses so token #0 of every training completion is a clean word."""
+    t = strip_stray_special_tokens(text).strip()
+    t = LEADING_TS_RE.sub("", t).strip()
+    return t
+
+
+def chunk_words(text: str, max_words: int = 240, min_words: int = 25) -> List[str]:
+    """
+    Split long voice-memo paragraphs ONLY at clean sentence boundaries so training
+    completions NEVER start mid-word or mid-sentence (prevents token-0 fragment glitches!).
+    """
+    text = strip_leading_noise(text)
     words = text.split()
+    if len(words) < min_words:
+        return []
     if len(words) <= max_words:
-        return [text] if len(words) >= min_words else []
+        return [text]
+
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
+    if len(sentences) <= 1:
+        return [" ".join(words[:max_words])]
+
     out: List[str] = []
-    for i in range(0, len(words), max_words):
-        seg = words[i : i + max_words]
-        if len(seg) >= min_words:
-            out.append(" ".join(seg))
+    cur: List[str] = []
+    cur_wc = 0
+    for sent in sentences:
+        sw = len(sent.split())
+        if sw > max_words:
+            if cur_wc >= min_words:
+                out.append(" ".join(cur))
+                cur, cur_wc = [], 0
+            continue
+        if cur_wc + sw > max_words and cur_wc >= min_words:
+            out.append(" ".join(cur))
+            cur, cur_wc = [sent], sw
+        else:
+            cur.append(sent)
+            cur_wc += sw
+    if cur_wc >= min_words:
+        out.append(" ".join(cur))
     return out
 
 
@@ -270,7 +306,7 @@ def build_mlx_dataset(
             f"<|im_start|>user\n{strip_stray_special_tokens(user_c)}<|im_end|>\n"
             f"<|im_start|>assistant\n"
         )
-        completion = f"{strip_stray_special_tokens(asst_c)}<|im_end|>\n"
+        completion = f"{strip_leading_noise(asst_c)}<|im_end|>\n"
         return {"prompt": prompt, "completion": completion}
 
     if qa_pairs:
