@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import re
 import sqlite3
 import sys
 import urllib.error
@@ -39,6 +40,7 @@ sys.path.insert(0, str(REPO_ROOT / "kiln"))
 from audit_sheet import render_audit_sheet_html, render_audit_sheet_markdown  # noqa: E402
 from cartridge import (  # noqa: E402
     _extract_date_like_patterns,
+    _strip_conversational_prefix,
     retrieve_witnesses,
     route_across_minds_zero_ram,
     tokenize_terms,
@@ -188,39 +190,110 @@ def fetch_llama_lora_map(llm_base_url: str) -> Dict[str, int]:
         return {}
 
 
-def build_retrieval_query(prompt: str, history: Optional[List[Dict[str, str]]]) -> str:
-    """Carry forward previous user topic/date on pronoun follow-ups ('tell me more about that')."""
-    if len(tokenize_terms(prompt)) >= 2 or _extract_date_like_patterns(prompt):
-        return prompt
-    if history:
-        for h in reversed(history):
-            if h.get("role") == "user":
-                prev = str(h.get("content", "")).strip()
-                if prev:
-                    return f"{prev} {prompt}"
-    return prompt
+_PUSHBACK_RE = re.compile(
+    r"^\s*(?:wait|hold on|actually|no\b|sorry|hmm+|really\??|are you sure|"
+    r"i\s+thought|didn'?t\s+(?:you|he|she|they|it)|wasn'?t\s+(?:he|she|there|it)|"
+    r"i\s+mean|that'?s\s+(?:not|wrong)|wrong\b|incorrect\b|check\s+again)",
+    re.I,
+)
+
+
+def is_pushback_prompt(prompt: str) -> bool:
+    return bool(_PUSHBACK_RE.search((prompt or "").strip()))
+
+
+def _extract_anchor_tokens(text: str) -> List[str]:
+    """Extract capitalized proper nouns and strong content words from a prior user prompt."""
+    proper = re.findall(r"(?<!^)\b[A-Z][a-z]{2,}\b", text or "")
+    toks = tokenize_terms(text or "")
+    out: List[str] = []
+    seen: Set[str] = set()
+    for w in [p.lower() for p in proper] + toks:
+        if w not in seen:
+            seen.add(w)
+            out.append(w)
+    return out[:6]
+
+
+def build_retrieval_query(prompt: str, history: Optional[List[Dict[str, Any]]]) -> str:
+    """
+    Carry forward prior USER topic anchors on pronoun follow-ups AND conversational
+    pushbacks/corrections ('I thought Joseph had a younger brother', 'Wait, are you sure?').
+    Never reads from prior assistant replies (prevents hallucination loops!).
+    """
+    cleaned = _strip_conversational_prefix(prompt) or prompt
+    p_toks = tokenize_terms(cleaned)
+    needs_anchor = (
+        (len(p_toks) < 2 and not _extract_date_like_patterns(prompt))
+        or is_pushback_prompt(prompt)
+    )
+    if not needs_anchor or not history:
+        return cleaned
+    for h in reversed(history):
+        if h.get("role") == "user":
+            prev = str(h.get("content", "")).strip()
+            if prev:
+                cur_set = set(p_toks)
+                carry = [a for a in _extract_anchor_tokens(prev) if a not in cur_set]
+                if carry:
+                    return f"{cleaned} {' '.join(carry[:4])}"
+                if len(p_toks) < 2:
+                    return f"{prev} {cleaned}"
+                return cleaned
+    return cleaned
 
 
 def _build_llm_payload(
     model: str,
     system_prompt: str,
     user_prompt: str,
-    history: Optional[List[Dict[str, str]]] = None,
+    history: Optional[List[Dict[str, Any]]] = None,
     lora_scales: Optional[List[Dict[str, Any]]] = None,
     max_tokens: int = 420,
-    temperature: float = 0.68,
+    temperature: float = 0.55,
     stream: bool = False,
-) -> Dict[str, Any]:
+    witness_block: str = "",
+    quarantine_last_assistant: bool = False,
+) -> Tuple[Dict[str, Any], int]:
+    """
+    Build loopback chat completion payload.
+    - Places fresh `witness_block` immediately adjacent to the active user prompt (after history!)
+      so recency attention focuses on verified SQLite passages, not stale turns.
+    - Quarantines prior assistant turns flagged `amber` OR immediately preceding a user pushback
+      so Turn-1 hallucinations never poison Turn 2!
+    """
     msgs: List[Dict[str, str]] = []
     if system_prompt.strip():
         msgs.append({"role": "system", "content": system_prompt})
+
+    quarantined_n = 0
     if history:
-        for h in history[-12:]:
-            role = h.get("role")
+        sliced = [h for h in history[-12:] if h.get("role") in ("user", "assistant") and str(h.get("content", "")).strip()]
+        last_asst_idx = -1
+        for i, h in enumerate(sliced):
+            if h.get("role") == "assistant":
+                last_asst_idx = i
+        for i, h in enumerate(sliced):
+            role = str(h.get("role"))
             content = str(h.get("content", "")).strip()
-            if role in ("user", "assistant") and content:
-                msgs.append({"role": role, "content": content})
-    msgs.append({"role": "user", "content": user_prompt})
+            if role == "assistant":
+                is_amber = bool(h.get("amber"))
+                is_pushed = quarantine_last_assistant and (i == last_asst_idx)
+                if is_amber or is_pushed:
+                    quarantined_n += 1
+                    msgs.append({
+                        "role": "assistant",
+                        "content": "[Previous unverified reply omitted — re-examining directly from retrieved archive passages.]",
+                    })
+                    continue
+            msgs.append({"role": role, "content": content})
+
+    if witness_block.strip():
+        final_user = f"{witness_block}\n\nQuestion:\n{user_prompt}"
+    else:
+        final_user = user_prompt
+    msgs.append({"role": "user", "content": final_user})
+
     payload: Dict[str, Any] = {
         "model": model,
         "messages": msgs,
@@ -237,7 +310,7 @@ def _build_llm_payload(
     }
     if lora_scales:
         payload["lora"] = lora_scales
-    return payload
+    return payload, quarantined_n
 
 
 def call_local_llm(
@@ -245,15 +318,18 @@ def call_local_llm(
     model: str,
     system_prompt: str,
     user_prompt: str,
-    history: Optional[List[Dict[str, str]]] = None,
+    history: Optional[List[Dict[str, Any]]] = None,
     lora_scales: Optional[List[Dict[str, Any]]] = None,
     max_tokens: int = 420,
-    temperature: float = 0.68,
-) -> str:
+    temperature: float = 0.55,
+    witness_block: str = "",
+    quarantine_last_assistant: bool = False,
+) -> Tuple[str, int]:
     url = f"{assert_loopback_url(llm_base_url)}/chat/completions"
-    payload = _build_llm_payload(
+    payload, q_n = _build_llm_payload(
         model, system_prompt, user_prompt, history=history, lora_scales=lora_scales,
         max_tokens=max_tokens, temperature=temperature, stream=False,
+        witness_block=witness_block, quarantine_last_assistant=quarantine_last_assistant,
     )
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
@@ -267,7 +343,7 @@ def call_local_llm(
         text = str(raw_content)
         for tok in ("<think>", "</think>", "<tool_call>", "</tool_call>"):
             text = text.replace(tok, "")
-        return text.strip()
+        return text.strip(), q_n
     except urllib.error.URLError as exc:
         raise RuntimeError(
             f"Local LLM server unreachable at {url} ({exc}). "
@@ -280,16 +356,19 @@ def stream_local_llm(
     model: str,
     system_prompt: str,
     user_prompt: str,
-    history: Optional[List[Dict[str, str]]] = None,
+    history: Optional[List[Dict[str, Any]]] = None,
     lora_scales: Optional[List[Dict[str, Any]]] = None,
     max_tokens: int = 420,
-    temperature: float = 0.68,
+    temperature: float = 0.55,
+    witness_block: str = "",
+    quarantine_last_assistant: bool = False,
 ):
     """Yield live SSE text deltas from local `llama-server` (`127.0.0.1` only)."""
     url = f"{assert_loopback_url(llm_base_url)}/chat/completions"
-    payload = _build_llm_payload(
+    payload, _q_n = _build_llm_payload(
         model, system_prompt, user_prompt, history=history, lora_scales=lora_scales,
         max_tokens=max_tokens, temperature=temperature, stream=True,
+        witness_block=witness_block, quarantine_last_assistant=quarantine_last_assistant,
     )
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
@@ -320,17 +399,32 @@ def stream_local_llm(
         ) from exc
 
 
-def build_mind_system_prompt(
+def build_mind_prompts(
     info: Dict[str, Any],
     witnesses: List[Dict[str, Any]],
     clearness: bool,
     bar_plugta: bool,
     raw_weights: bool = False,
     prior_council_turns: Optional[List[Tuple[str, str]]] = None,
-) -> str:
+) -> Tuple[str, str, float]:
+    """
+    Return `(system_prompt, witness_context_block, temperature)`.
+    - Enforces a strict Evidence-Sufficiency Contract across BOTH `textual_witness` and `persona` modes.
+    - Keeps `witness_context_block` separate so `_build_llm_payload` places it right beside the active question!
+    - Uses `temp=0.15` for `textual_witness` (factual scripture/reference rigor) and `0.55` for `persona`.
+    """
     if raw_weights:
-        return ""
+        return "", "", 0.55
     voice_mode = str(info.get("voice_mode", "persona")).strip().lower()
+    temperature = 0.15 if voice_mode == "textual_witness" else 0.55
+    evidence_rule = (
+        "EVIDENCE CONTRACT: The numbered Archive passages [1]..[N] attached to the current question are your "
+        "SOLE authorized source for specific counts, names, genealogies, dates, and Book Chapter:Verse citations. "
+        "NEVER guess, extrapolate, or cite a Book Chapter:Verse, date, list, or count that is not explicitly written "
+        "in [1]..[N]. Carefully distinguish who is speaking and whose father/brother/son is named in each verse. "
+        "If [1]..[N] do not explicitly state an exact answer, say plainly what the retrieved passages show and that "
+        "the exact detail is not stated in them."
+    )
     if clearness:
         base = (
             f"QUAKER CLEARNESS MODE ({info['display_name']}): Give ZERO praise, ZERO flattery, ZERO advice, "
@@ -340,14 +434,18 @@ def build_mind_system_prompt(
     elif voice_mode == "textual_witness":
         base = (
             f"You are a sober, literate textual witness and study companion for {info['display_name']}. "
-            "RULES: (1) Always quote the exact verbatim verses from the Archive passages below in double quotes "
-            "with their Book Chapter:Verse citation first, then give a clear, grounded summary or exposition in plain English. "
+            "RULES: (1) Quote the exact verbatim verses from the Archive passages attached to the question in double quotes "
+            "with their exact Book Chapter:Verse citation first, then give a clear, accurate answer in plain English. "
             "(2) Name the specific book, genre, and speaker (e.g., Qoheleth in Ecclesiastes, the Johannine Prologue, Davidic Psalm) "
             "without flattening Scripture into generic platitudes. "
-            "(3) NEVER roleplay or speak in first-person as God, NEVER preach or flatter, and NEVER emit AI disclaimers."
+            "(3) NEVER roleplay or speak in first-person as God, NEVER preach or flatter, and NEVER emit AI disclaimers.\n\n"
+            + evidence_rule
         )
     else:
-        base = f"You are speaking as {info['display_name']}."
+        base = (
+            f"You are speaking as {info['display_name']}.\n\n"
+            + evidence_rule
+        )
     if bar_plugta:
         base += (
             "\n\nBAR PLUGTA: Challenge the speaker's strongest hidden premise and name the sharpest blind spot first."
@@ -355,6 +453,7 @@ def build_mind_system_prompt(
     if prior_council_turns:
         prior_txt = "\n".join(f"- {speaker}: {reply}" for speaker, reply in prior_council_turns)
         base += "\n\nPrevious voices at this Roundtable:\n" + prior_txt
+
     today_str = dt.datetime.now().strftime("%A, %B %d, %Y")
     if witnesses:
         def _fmt_w(idx: int, w: Dict[str, Any]) -> str:
@@ -362,13 +461,13 @@ def build_mind_system_prompt(
             lbl = f"{when} · {w['work']}" if when else f"{w['work']}, {w['section']}"
             return f"[{idx}] ({lbl}): \"{w['text']}\""
         cited = "\n".join(_fmt_w(i, w) for i, w in enumerate(witnesses, 1))
-        base += f"\n\nToday is {today_str}. Archive passages:\n" + cited
+        witness_block = f"Today is {today_str}. Retrieved archive passages (cite ONLY from these):\n{cited}"
     else:
-        base += (
-            f"\n\nToday is {today_str}. No matching archive passages were found for this query. "
-            "Answer directly in your own voice, and if asked about a specific person, date, or event you do not recognize, say plainly that you do not know rather than inventing details."
+        witness_block = (
+            f"Today is {today_str}. No matching archive passages were retrieved for this question. "
+            "Do NOT invent specific quotes, counts, dates, or citations; if asked for a specific fact not in front of you, say plainly that it was not retrieved."
         )
-    return base
+    return base, witness_block, temperature
 
 
 INDEX_HTML = r"""<!doctype html>
@@ -676,6 +775,24 @@ INDEX_HTML = r"""<!doctype html>
     display: block;
     margin-bottom: 2px;
   }
+  .trace-actions {
+    margin-top: 8px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .copy-trace-btn {
+    background: transparent;
+    border: 1px solid var(--hairline);
+    color: var(--muted);
+    border-radius: 4px;
+    padding: 2px 8px;
+    font-family: var(--mono);
+    font-size: 0.62rem;
+    letter-spacing: 0.04em;
+    cursor: pointer;
+  }
+  .copy-trace-btn:hover { border-color: var(--gold); color: var(--text); }
 
   .composer {
     display: flex;
@@ -964,6 +1081,9 @@ INDEX_HTML = r"""<!doctype html>
       <button type="button" class="pop-item" id="openTrace">
         <span>Inspect cartridge</span><span class="state">→</span>
       </button>
+      <button type="button" class="pop-item" id="copyThreadTrace">
+        <span>Copy thread trace (.md)</span><span class="state">⎘</span>
+      </button>
       <button type="button" class="pop-item" id="themeToggle">
         <span>Theme</span><span class="state">ink</span>
       </button>
@@ -1138,9 +1258,10 @@ function restoreThread() {
     const obj = JSON.parse(raw);
     HISTORY = Array.isArray(obj.history) ? obj.history : [];
     SAVED_TURNS = Array.isArray(obj.turns) ? obj.turns : [];
-    for (const item of SAVED_TURNS) {
+    for (let i = 0; i < SAVED_TURNS.length; i++) {
+      const item = SAVED_TURNS[i];
       if (item.kind === 'user') addUserTurn(item.text);
-      else if (item.kind === 'mind') addMindTurn(item.speaker, item.gate, item.body, item.witnesses, item.loraMounted);
+      else if (item.kind === 'mind') addMindTurn(item.speaker, item.gate, item.body, item.witnesses, item.loraMounted, i);
     }
   } catch (_) {}
 }
@@ -1392,6 +1513,79 @@ $('themeToggle').addEventListener('click', () => {
   root.setAttribute('data-theme', next);
   $('themeToggle').querySelector('.state').textContent = next;
 });
+async function copyTextSafe(text, labelEl) {
+  try {
+    await navigator.clipboard.writeText(text);
+    if (labelEl) {
+      const prev = labelEl.textContent;
+      labelEl.textContent = 'copied';
+      setTimeout(() => { labelEl.textContent = prev; }, 1400);
+    }
+  } catch (_) {
+    const taTmp = document.createElement('textarea');
+    taTmp.value = text;
+    document.body.appendChild(taTmp);
+    taTmp.select();
+    document.execCommand('copy');
+    taTmp.remove();
+  }
+}
+
+function formatTurnTraceMarkdown(turnIdx) {
+  const item = SAVED_TURNS[turnIdx];
+  if (!item || item.kind !== 'mind') return '';
+  let userQ = '';
+  for (let i = turnIdx - 1; i >= 0; i--) {
+    if (SAVED_TURNS[i].kind === 'user') { userQ = SAVED_TURNS[i].text; break; }
+  }
+  const dbg = item.debug || {};
+  const gate = item.gate || {};
+  const lines = [
+    `## Chronomancer Diagnostic Trace — ${item.speaker}`,
+    `- **User prompt:** ${userQ}`,
+    `- **Retrieval query:** \`${dbg.retrieval_query || userQ}\``,
+    `- **Voice mode / temp:** \`${dbg.voice_mode || 'persona'}\` · \`temp=${dbg.temperature ?? '?'}\` · quarantined_history=\`${dbg.quarantined_history ?? 0}\``,
+    `- **Witness Gate:** \`${gate.cockpit_state || 'DARK_NOMINAL'}\` (verified=${gate.verified_count ?? 0}, unverified_quotes=${gate.unverified_count ?? 0}, unretrieved_citations=${gate.unretrieved_count ?? 0})`,
+  ];
+  if (Array.isArray(gate.annunciators) && gate.annunciators.length) {
+    lines.push(`- **Annunciators:** ${gate.annunciators.join(' | ')}`);
+  }
+  lines.push('', '### Retrieved Passages');
+  const wits = item.witnesses || [];
+  if (!wits.length) {
+    lines.push('_(none)_');
+  } else {
+    wits.forEach((w, i) => {
+      lines.push(`${i + 1}. **${w.work}${w.section ? ', ' + w.section : ''}** (\`${w.urn || ''}\`, score=${w.score ?? '?'}, mode=${w.retrieval_mode || 'bm25'}):`);
+      lines.push(`   > ${String(w.text || '').replace(/\n/g, ' ')}`);
+    });
+  }
+  lines.push('', '### Model Reply', item.body || '', '');
+  return lines.join('\n');
+}
+
+function formatThreadTraceMarkdown() {
+  const parts = [`# Chronomancer Thread Trace (${$('voiceSelect').value || 'desk'})`, ''];
+  SAVED_TURNS.forEach((it, idx) => {
+    if (it.kind === 'mind') parts.push(formatTurnTraceMarkdown(idx));
+  });
+  return parts.join('\n');
+}
+
+$('copyThreadTrace').addEventListener('click', async () => {
+  const md = formatThreadTraceMarkdown();
+  await copyTextSafe(md, $('copyThreadTrace').querySelector('.state'));
+});
+
+$('feed').addEventListener('click', async e => {
+  const btn = e.target.closest('button.copy-trace-btn');
+  if (!btn) return;
+  const idx = Number(btn.dataset.turnIdx);
+  if (!Number.isNaN(idx)) {
+    await copyTextSafe(formatTurnTraceMarkdown(idx), btn);
+  }
+});
+
 $('resetChat').addEventListener('click', () => {
   HISTORY = [];
   SAVED_TURNS = [];
@@ -1435,26 +1629,34 @@ function cleanSourceTitle(raw) {
   return s || 'Archive passage';
 }
 
-function renderWitnessDrawer(witnesses) {
-  if (!witnesses || !witnesses.length) return '';
-  const items = witnesses.map(w => {
+function renderWitnessDrawer(witnesses, turnIdx) {
+  const wits = witnesses || [];
+  const items = wits.map(w => {
     const dtTag = w.created_at ? `${escapeHtml(w.created_at)} · ` : '';
-    const cleanSrc = dtTag + escapeHtml(cleanSourceTitle(w.work));
+    const secTag = (!w.created_at && w.section && w.section !== 'Main') ? `, ${escapeHtml(w.section)}` : '';
+    const cleanSrc = dtTag + escapeHtml(cleanSourceTitle(w.work)) + secTag;
     const clip = escapeHtml((w.text || '').slice(0, 260));
     return `<div class="wit-item"><span class="wit-src">${cleanSrc}</span>"${clip}${w.text.length > 260 ? '…' : ''}"</div>`;
   }).join('');
-  return `<details class="witnesses"><summary>${witnesses.length} source${witnesses.length === 1 ? '' : 's'}</summary><div class="wit-list">${items}</div></details>`;
+  const copyBtn = (typeof turnIdx === 'number' && turnIdx >= 0)
+    ? `<div class="trace-actions"><button type="button" class="copy-trace-btn" data-turn-idx="${turnIdx}">Copy trace</button></div>`
+    : '';
+  const summaryLabel = wits.length ? `${wits.length} source${wits.length === 1 ? '' : 's'}` : 'trace';
+  if (!wits.length && !copyBtn) return '';
+  return `<details class="witnesses"><summary>${summaryLabel}</summary><div class="wit-list">${items}${copyBtn}</div></details>`;
 }
 
 function renderBadges(gateObj, loraMounted) {
   const badges = [];
   if (loraMounted === false) badges.push('<span class="gate-warn">base only · lora not mounted</span>');
   const unv = gateObj ? Number(gateObj.unverified_count || 0) : 0;
+  const unr = gateObj ? Number(gateObj.unretrieved_count || 0) : 0;
   if (unv > 0) badges.push(`<span class="gate-warn">${unv} unverified quote${unv === 1 ? '' : 's'}</span>`);
+  if (unr > 0) badges.push(`<span class="gate-warn">${unr} unretrieved citation${unr === 1 ? '' : 's'}</span>`);
   return badges.join(' ');
 }
 
-function addMindTurn(speaker, gateObj, body, witnesses, loraMounted) {
+function addMindTurn(speaker, gateObj, body, witnesses, loraMounted, turnIdx) {
   clearEmpty();
   const el = document.createElement('article');
   el.className = 'turn-mind';
@@ -1464,7 +1666,7 @@ function addMindTurn(speaker, gateObj, body, witnesses, loraMounted) {
       <span>${renderBadges(gateObj, loraMounted)}</span>
     </div>
     <div class="mind-prose">${escapeHtml(body)}</div>
-    ${renderWitnessDrawer(witnesses)}
+    ${renderWitnessDrawer(witnesses, turnIdx)}
   `;
   $('feed').appendChild(el);
   $('feed').scrollTop = $('feed').scrollHeight;
@@ -1542,10 +1744,10 @@ async function submitPrompt() {
           const finalTxt = (ev.reply || curText || '').trim() || '(no response)';
           curProse.textContent = finalTxt;
           curEl.querySelector('.turn-head span:last-child').innerHTML = renderBadges(ev.witness_gate, ev.lora_mounted);
-          const witHtml = renderWitnessDrawer(ev.witnesses);
-          if (witHtml) curEl.insertAdjacentHTML('beforeend', witHtml);
+          const turnIdx = SAVED_TURNS.length;
+          const isAmber = Boolean(ev.witness_gate && ev.witness_gate.cockpit_state === 'AMBER');
           if (finalTxt !== '(no response)') {
-            HISTORY.push({ role: 'assistant', content: finalTxt });
+            HISTORY.push({ role: 'assistant', content: finalTxt, amber: isAmber });
           }
           SAVED_TURNS.push({
             kind: 'mind',
@@ -1554,7 +1756,10 @@ async function submitPrompt() {
             body: finalTxt,
             witnesses: ev.witnesses || [],
             loraMounted: ev.lora_mounted,
+            debug: ev.debug || {},
           });
+          const witHtml = renderWitnessDrawer(ev.witnesses, turnIdx);
+          if (witHtml) curEl.insertAdjacentHTML('beforeend', witHtml);
           persistThread();
           $('feed').scrollTop = $('feed').scrollHeight;
         } else if (ev.type === 'error') {
@@ -1763,6 +1968,7 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
 
                 lora_map = fetch_llama_lora_map(safe_llm)
                 ret_query = build_retrieval_query(prompt, history)
+                pushback = is_pushback_prompt(prompt)
                 if mode == "roundtable" and len(minds) >= 2:
                     mind_sources = {mid: Path(m["path"]) for mid, m in minds.items()}
                     ranked = route_across_minds_zero_ram(ret_query, mind_sources, temperature=0.55)
@@ -1791,10 +1997,14 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                                 wits = []
                             else:
                                 muted = get_muted_urns(mpath)
-                                raw_wits = retrieve_witnesses(mpath, ret_query, limit=12, allow_fiction=False)
-                                wits = [w for w in raw_wits if w.get("urn") not in muted][:3]
-                            sys_p = build_mind_system_prompt(
+                                raw_wits = retrieve_witnesses(mpath, ret_query, limit=18, allow_fiction=False)
+                                wits = [w for w in raw_wits if w.get("urn") not in muted][:5]
+                            sys_p, wit_blk, temp = build_mind_prompts(
                                 info, wits, clearness, bar_plugta, raw_weights=raw_weights, prior_council_turns=prior_s
+                            )
+                            _, q_n = _build_llm_payload(
+                                model, sys_p, prompt, history=history, temperature=temp,
+                                witness_block=wit_blk, quarantine_last_assistant=pushback,
                             )
                             has_lora = spk.lower() in lora_map
                             is_basted = (not info.get("adapters")) or info.get("voice_mode") == "textual_witness"
@@ -1808,11 +2018,21 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                             lora_mounted = True if is_basted else (has_lora if lora_map else True)
                             _emit({"type": "turn_start", "mind_id": spk, "speaker": info["display_name"], "lora_mounted": lora_mounted})
                             parts: List[str] = []
-                            for tok in stream_local_llm(safe_llm, model, sys_p, prompt, history=history, lora_scales=lora_scales):
+                            for tok in stream_local_llm(
+                                safe_llm, model, sys_p, prompt, history=history, lora_scales=lora_scales,
+                                temperature=temp, witness_block=wit_blk, quarantine_last_assistant=pushback,
+                            ):
                                 parts.append(tok)
                                 _emit({"type": "token", "text": tok})
                             reply = "".join(parts).strip()
                             gate = verify_reply_citations(reply, wits)
+                            dbg = {
+                                "retrieval_query": ret_query,
+                                "voice_mode": info.get("voice_mode", "persona"),
+                                "temperature": temp,
+                                "quarantined_history": q_n,
+                                "pushback_detected": pushback,
+                            }
                             _emit({
                                 "type": "turn_end",
                                 "mind_id": spk,
@@ -1821,6 +2041,7 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                                 "witnesses": wits,
                                 "witness_gate": gate,
                                 "lora_mounted": lora_mounted,
+                                "debug": dbg,
                             })
                             prior_s.append((info["display_name"], reply))
                         _emit({"type": "done"})
@@ -1837,9 +2058,9 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                         wits = []
                     else:
                         muted = get_muted_urns(mpath)
-                        raw_wits = retrieve_witnesses(mpath, ret_query, limit=12, allow_fiction=False)
-                        wits = [w for w in raw_wits if w.get("urn") not in muted][:3]
-                    sys_p = build_mind_system_prompt(
+                        raw_wits = retrieve_witnesses(mpath, ret_query, limit=18, allow_fiction=False)
+                        wits = [w for w in raw_wits if w.get("urn") not in muted][:5]
+                    sys_p, wit_blk, temp = build_mind_prompts(
                         info, wits, clearness, bar_plugta, raw_weights=raw_weights, prior_council_turns=prior
                     )
                     has_lora = spk.lower() in lora_map
@@ -1851,8 +2072,18 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                     else:
                         lora_scales = None
                     lora_mounted = True if is_basted else (has_lora if lora_map else True)
-                    reply = call_local_llm(safe_llm, model, sys_p, prompt, history=history, lora_scales=lora_scales)
+                    reply, q_n = call_local_llm(
+                        safe_llm, model, sys_p, prompt, history=history, lora_scales=lora_scales,
+                        temperature=temp, witness_block=wit_blk, quarantine_last_assistant=pushback,
+                    )
                     gate = verify_reply_citations(reply, wits)
+                    dbg = {
+                        "retrieval_query": ret_query,
+                        "voice_mode": info.get("voice_mode", "persona"),
+                        "temperature": temp,
+                        "quarantined_history": q_n,
+                        "pushback_detected": pushback,
+                    }
                     turns.append({
                         "mind_id": spk,
                         "speaker": info["display_name"],
@@ -1860,6 +2091,7 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                         "witnesses": wits,
                         "witness_gate": gate,
                         "lora_mounted": lora_mounted,
+                        "debug": dbg,
                     })
                     prior.append((info["display_name"], reply))
 

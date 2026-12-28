@@ -194,28 +194,27 @@ priv const SACRED_HINTS: [str; 4] = [
     "chuang tzu"
 ]
 
-// Sorted (binary-searched) union of the old stopword chain + both stopword tables (len >= 3).
-priv const STOPWORDS: [str; 233] = [
-    "about", "above", "after", "again", "against", "all", "almost", "alone", "along", "already", "also", "although",
-    "always", "among", "and", "another", "any", "anyone", "anything", "are", "around", "back", "became", "because",
-    "become", "been", "before", "being", "between", "both", "but", "came", "can", "cannot", "could", "day",
-    "did", "does", "doing", "done", "doth", "down", "during", "each", "either", "else", "enough", "even",
-    "ever", "every", "feel", "feeling", "feels", "few", "find", "first", "for", "found", "from", "get",
-    "give", "given", "going", "good", "got", "great", "had", "has", "hath", "have", "having", "her",
-    "here", "hers", "herself", "him", "himself", "his", "how", "however", "into", "its", "itself", "just",
-    "keep", "know", "known", "last", "least", "less", "let", "like", "little", "long", "look", "made",
-    "make", "making", "man", "many", "may", "men", "might", "more", "most", "much", "must", "myself",
-    "never", "new", "next", "nor", "not", "nothing", "now", "off", "often", "old", "once", "one",
-    "only", "other", "others", "our", "ours", "out", "over", "own", "part", "people", "perhaps", "place",
-    "put", "quite", "rather", "really", "right", "said", "same", "saw", "say", "saying", "says", "see",
-    "seem", "seemed", "seems", "seen", "set", "shall", "shalt", "she", "should", "show", "since", "some",
-    "someone", "something", "sometimes", "still", "such", "take", "taken", "tell", "than", "that", "the", "thee",
-    "their", "theirs", "them", "themselves", "then", "there", "these", "they", "thing", "things", "think", "thinking",
-    "this", "those", "thou", "though", "three", "through", "thus", "thy", "time", "today", "together", "too",
-    "toward", "towards", "two", "under", "until", "unto", "upon", "use", "used", "very", "want", "was",
-    "way", "well", "went", "were", "what", "whatever", "when", "where", "whether", "which", "while", "who",
-    "whom", "whose", "will", "with", "within", "without", "word", "words", "work", "would", "year", "years",
-    "yet", "you", "your", "yours", "yourself"
+// Sorted (binary-searched) core function-word stopword table (len >= 3).
+// Preserves philosophically & numerically load-bearing words (thing/things, know/known, time,
+// word/words, work, good, man/men, one/two/three/first/many, think/thinking, feel/feeling, etc.).
+priv const STOPWORDS: [str; 200] = [
+    "about", "above", "after", "again", "against", "all", "almost", "along", "already", "also", "although", "always",
+    "among", "and", "another", "any", "anyone", "anything", "are", "around", "back", "became", "because", "become",
+    "been", "before", "being", "between", "both", "but", "came", "can", "cannot", "could", "did", "does",
+    "doing", "done", "doth", "down", "during", "each", "either", "else", "enough", "even", "ever", "every",
+    "few", "find", "for", "found", "from", "get", "give", "given", "going", "got", "had", "has",
+    "hath", "have", "having", "her", "here", "hers", "herself", "him", "himself", "his", "how", "however",
+    "into", "its", "itself", "just", "keep", "last", "least", "less", "let", "like", "little", "long",
+    "look", "made", "make", "making", "may", "might", "more", "most", "much", "must", "myself", "never",
+    "next", "nor", "not", "now", "off", "often", "once", "only", "other", "others", "our", "ours",
+    "out", "over", "own", "perhaps", "put", "quite", "rather", "really", "said", "same", "saw", "say",
+    "saying", "says", "see", "seem", "seemed", "seems", "seen", "set", "shall", "shalt", "she", "should",
+    "show", "since", "some", "someone", "something", "sometimes", "still", "such", "take", "taken", "tell", "than",
+    "that", "the", "thee", "their", "theirs", "them", "themselves", "then", "there", "these", "they", "this",
+    "those", "thou", "though", "through", "thus", "thy", "today", "together", "too", "toward", "towards", "under",
+    "until", "unto", "upon", "use", "used", "very", "want", "was", "way", "well", "went", "were",
+    "what", "whatever", "when", "where", "whether", "which", "while", "who", "whom", "whose", "will", "with",
+    "within", "without", "would", "yet", "you", "your", "yours", "yourself"
 ]
 
 // --- Helpers: ASCII Lowering, SHA-256 Hex, Genre, URN, & Stopword Tokenization ---
