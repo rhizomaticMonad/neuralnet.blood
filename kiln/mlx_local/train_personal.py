@@ -119,8 +119,16 @@ def recency_multiplier(created_at: str, now_year: int, boost: float) -> int:
     return 1
 
 
+STRAY_SPECIAL_RE = re.compile(r"</?(?:tool_call|think)>|<\|im_(?:start|end)\|>", re.I)
+
+
+def strip_stray_special_tokens(text: str) -> str:
+    return STRAY_SPECIAL_RE.sub("", text).strip()
+
+
 def chunk_words(text: str, max_words: int = 260, min_words: int = 18) -> List[str]:
     """Split long voice-memo paragraphs cleanly so prompt+response NEVER exceeds max_seq_length (zero --mask-prompt NaN!)."""
+    text = strip_stray_special_tokens(text)
     words = text.split()
     if len(words) <= max_words:
         return [text] if len(words) >= min_words else []
