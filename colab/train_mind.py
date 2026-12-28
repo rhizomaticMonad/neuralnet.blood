@@ -436,8 +436,13 @@ def run_micro_mode(
 # =============================================================================
 
 CLICHE_BAN_RE = re.compile(
-    r"\b(?:as an ai|language model|it is important to remember|it's important to remember|here are \d+ tips|in conclusion|furthermore, it is crucial|navigate these challenges)\b",
-    re.I,
+    r"\b(?:"
+    r"as an ai|language model|it is important to remember|it's important to remember|"
+    r"here are \d+ tips|in conclusion|furthermore, it is crucial|navigate these challenges|"
+    r"firstly[\s,].*secondly|practice mindfulness|the struggle is real|"
+    r"let's dive in|delve into|in today's fast-paced world|at the end of the day"
+    r")\b",
+    re.I | re.S,
 )
 
 # Catches self-addressing ("remember, Du Bois,") or fictional vocative bleed ("O Zora,", "know this, Mary Taylor:")
@@ -620,6 +625,7 @@ def synthesize_grounded_socratic_sft(
             {
                 "work": str(p["work_title"]),
                 "section": str(p["section"]),
+                "passage_text": str(p["text"]),
                 "user": user_txt,
                 "assistant": mind_txt,
                 "is_anchor": False,
@@ -640,12 +646,29 @@ def synthesize_grounded_socratic_sft(
     return examples
 
 
+def apply_chat_template_no_think(tokenizer: Any, messages: List[Dict[str, str]], add_generation_prompt: bool) -> str:
+    """Safely pass `enable_thinking=False` for Qwen3/Qwen3.5 models while staying backward-compatible with Qwen2.5."""
+    try:
+        return tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=add_generation_prompt,
+            enable_thinking=False,
+        )
+    except TypeError:
+        return tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=add_generation_prompt,
+        )
+
+
 def encode_response_only_sft(
     tokenizer: Any,
     system_prompt: str,
     user_txt: str,
     assistant_txt: str,
-    max_len: int = 768,
+    max_len: int = 1024,
 ) -> Tuple[List[int], List[int]]:
     """
     Encode chat turn with **Response-Only Loss Masking** (`labels = -100` on system+user tokens)
@@ -656,8 +679,8 @@ def encode_response_only_sft(
         {"role": "user", "content": user_txt},
     ]
     full_msgs = prefix_msgs + [{"role": "assistant", "content": assistant_txt}]
-    prefix_str = tokenizer.apply_chat_template(prefix_msgs, tokenize=False, add_generation_prompt=True)
-    full_str = tokenizer.apply_chat_template(full_msgs, tokenize=False, add_generation_prompt=False)
+    prefix_str = apply_chat_template_no_think(tokenizer, prefix_msgs, add_generation_prompt=True)
+    full_str = apply_chat_template_no_think(tokenizer, full_msgs, add_generation_prompt=False)
     prefix_ids = tokenizer.encode(prefix_str, add_special_tokens=False)
     full_ids = tokenizer.encode(full_str, add_special_tokens=False)[:max_len]
     mask_until = min(len(prefix_ids), len(full_ids))
@@ -699,7 +722,7 @@ def chat_reply(
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_prompt},
     ]
-    text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    text = apply_chat_template_no_think(tokenizer, messages, add_generation_prompt=True)
     inputs = tokenizer(text, return_tensors="pt").to(device)
     out = model.generate(
         **inputs,
@@ -914,66 +937,99 @@ def run_cartridge_mode(
         )
         os.replace(tmp_meta, ckpt_cpt_meta)
 
-    # 5. Stage-2 Grounded Socratic Dialogue SFT (Epoch-Capped, Response-Only Masking + 10% General Anchor!)
+    # 5. Stage-2 RAFT-Style Grounded Socratic SFT (Epoch-Capped, Response-Only Masking + NEFTune + 10% Anchor!)
+    #    RAFT mix: ~50% oracle + distractor verbatim passages in system prompt (eliminates train/inference RAG
+    #    mismatch and off-topic latch-on!), ~50% empty-retrieval pure voice (teaches zero-quote abstention!).
     last_sft_loss = 0.0
     eff_sft_steps = cap_steps_for_corpus(sft_steps, len(sft_dialogues), grad_accum, max_epochs=2.5) if sft_dialogues else 0
     if eff_sft_steps > 0 and sft_dialogues:
-        sys_author = build_author_system_prompt(manifest, None)
+        sys_author_empty = build_author_system_prompt(manifest, None)
         sys_anchor = "You are a clear, thoughtful, concise conversational partner."
         encoded_sft: List[Tuple[List[int], List[int]]] = []
-        for ex in sft_dialogues:
-            encoded_sft.append(encode_response_only_sft(tokenizer, sys_author, ex["user"], ex["assistant"]))
+        n_dial = len(sft_dialogues)
+        for idx_ex, ex in enumerate(sft_dialogues):
+            if idx_ex % 2 == 0 and ex.get("passage_text"):
+                # RAFT oracle + 1 random distractor passage so the mind learns to ignore irrelevant chunks!
+                dist_ex = sft_dialogues[(idx_ex + max(1, n_dial // 3)) % n_dial]
+                raft_passages = [
+                    {"work": ex.get("work", ""), "section": ex.get("section", ""), "text": ex["passage_text"]}
+                ]
+                if dist_ex is not ex and dist_ex.get("passage_text"):
+                    raft_passages.append(
+                        {"work": dist_ex.get("work", ""), "section": dist_ex.get("section", ""), "text": dist_ex["passage_text"]}
+                    )
+                sys_raft = build_author_system_prompt(manifest, raft_passages)
+                encoded_sft.append(encode_response_only_sft(tokenizer, sys_raft, ex["user"], ex["assistant"]))
+            else:
+                encoded_sft.append(encode_response_only_sft(tokenizer, sys_author_empty, ex["user"], ex["assistant"]))
         encoded_anchors = [
             encode_response_only_sft(tokenizer, sys_anchor, u, a) for u, a in GENERAL_ANCHOR_PAIRS
         ]
         sft_lr = lr * 0.5
         opt_sft = torch.optim.AdamW(model.parameters(), lr=sft_lr, weight_decay=0.01)
         model.train()
+
+        # Lightweight NEFTune hook (alpha=5.0) on input embeddings prevents verbatim phrase memorization!
+        neftune_handle = None
+        emb_layer = model.get_input_embeddings()
+        if emb_layer is not None:
+            def _neftune_hook(_mod: Any, _inp: Any, output: torch.Tensor) -> torch.Tensor:
+                if _mod.training and output.ndim == 3:
+                    dims = float(output.size(1) * output.size(2))
+                    mag = 5.0 / math.sqrt(max(1.0, dims))
+                    return output + torch.empty_like(output).uniform_(-mag, mag)
+                return output
+            neftune_handle = emb_layer.register_forward_hook(_neftune_hook)
+
         t1 = time.perf_counter()
         print(
-            f"  Stage-2 Socratic SFT: {len(encoded_sft)} clean dialogues + 10% anchor ({len(encoded_anchors)} pairs) "
+            f"  Stage-2 RAFT Socratic SFT (NEFTune=5.0): {len(encoded_sft)} clean dialogues + 10% anchor ({len(encoded_anchors)} pairs) "
             f"| steps={eff_sft_steps} (capped from {sft_steps}) | lr={sft_lr}"
         )
         pbar_sft = tqdm(range(1, eff_sft_steps + 1), desc=f"SFT[{mind_id}]", leave=False, dynamic_ncols=True)
-        for step in pbar_sft:
-            lr_now = wsd_lr(step, eff_sft_steps, sft_lr, min_lr_ratio=0.1)
-            for pg in opt_sft.param_groups:
-                pg["lr"] = lr_now
-            opt_sft.zero_grad(set_to_none=True)
-            s_loss = 0.0
-            for _ in range(grad_accum):
-                use_anchor = (int(torch.randint(0, 100, (1,), generator=rng).item()) < 10)
-                if use_anchor:
-                    ai = int(torch.randint(0, len(encoded_anchors), (1,), generator=rng).item())
-                    ids, labs = encoded_anchors[ai]
-                else:
-                    si = int(torch.randint(0, len(encoded_sft), (1,), generator=rng).item())
-                    ids, labs = encoded_sft[si]
-                inp = torch.tensor([ids], dtype=torch.long, device=device)
-                lbl = torch.tensor([labs], dtype=torch.long, device=device)
-                out = model(input_ids=inp, labels=lbl)
-                (out.loss / grad_accum).backward()
-                s_loss += float(out.loss.item()) / grad_accum
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt_sft.step()
-            last_sft_loss = s_loss
-            if hasattr(pbar_sft, "set_postfix"):
-                pbar_sft.set_postfix(loss=f"{last_sft_loss:.3f}")
-            if step % max(15, eff_sft_steps // 4) == 0 or step == eff_sft_steps:
-                elapsed = time.perf_counter() - t1
-                write_status_heartbeat(
-                    out_root,
-                    {
-                        "track": "Track B (Mind Expert Socratic SFT)",
-                        "mind_id": mind_id,
-                        "step": step,
-                        "total_steps": eff_sft_steps,
-                        "pct": round(100.0 * step / max(1, eff_sft_steps), 1),
-                        "loss": round(last_sft_loss, 4),
-                        "health": "WARNING_NAN" if not math.isfinite(last_sft_loss) else "OK",
-                    },
-                )
-                print(f"    SFT step {step:4d}/{eff_sft_steps} | response_loss={last_sft_loss:.4f} | {elapsed:.1f}s")
+        try:
+            for step in pbar_sft:
+                lr_now = wsd_lr(step, eff_sft_steps, sft_lr, min_lr_ratio=0.1)
+                for pg in opt_sft.param_groups:
+                    pg["lr"] = lr_now
+                opt_sft.zero_grad(set_to_none=True)
+                s_loss = 0.0
+                for _ in range(grad_accum):
+                    use_anchor = (int(torch.randint(0, 100, (1,), generator=rng).item()) < 10)
+                    if use_anchor:
+                        ai = int(torch.randint(0, len(encoded_anchors), (1,), generator=rng).item())
+                        ids, labs = encoded_anchors[ai]
+                    else:
+                        si = int(torch.randint(0, len(encoded_sft), (1,), generator=rng).item())
+                        ids, labs = encoded_sft[si]
+                    inp = torch.tensor([ids], dtype=torch.long, device=device)
+                    lbl = torch.tensor([labs], dtype=torch.long, device=device)
+                    out = model(input_ids=inp, labels=lbl)
+                    (out.loss / grad_accum).backward()
+                    s_loss += float(out.loss.item()) / grad_accum
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt_sft.step()
+                last_sft_loss = s_loss
+                if hasattr(pbar_sft, "set_postfix"):
+                    pbar_sft.set_postfix(loss=f"{last_sft_loss:.3f}")
+                if step % max(15, eff_sft_steps // 4) == 0 or step == eff_sft_steps:
+                    elapsed = time.perf_counter() - t1
+                    write_status_heartbeat(
+                        out_root,
+                        {
+                            "track": "Track B (Mind Expert RAFT SFT)",
+                            "mind_id": mind_id,
+                            "step": step,
+                            "total_steps": eff_sft_steps,
+                            "pct": round(100.0 * step / max(1, eff_sft_steps), 1),
+                            "loss": round(last_sft_loss, 4),
+                            "health": "WARNING_NAN" if not math.isfinite(last_sft_loss) else "OK",
+                        },
+                    )
+                    print(f"    SFT step {step:4d}/{eff_sft_steps} | response_loss={last_sft_loss:.4f} | {elapsed:.1f}s")
+        finally:
+            if neftune_handle is not None:
+                neftune_handle.remove()
 
     # 6. Save portable PEFT adapter + pack single-file `.mind` cartridge (with MLX-normalized weights!)
     model.save_pretrained(str(adapter_dir), safe_serialization=True)

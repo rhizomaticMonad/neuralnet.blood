@@ -22,6 +22,13 @@ import sys
 from pathlib import Path
 
 ALLOWED_EXTS = {".jsonl", ".json", ".md", ".png", ".txt"}
+ALLOWED_PUBLIC_DOC_NAMES = {
+    "eval_blind_comparison.md",
+    "council_eval_report.md",
+    "samples.md",
+    "readme.md",
+    "summary.md",
+}
 MAX_FILE_BYTES = 5 * 1024 * 1024  # 5 MiB hard cap
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -51,6 +58,11 @@ def copy_lightweight_results(drive_dir: Path, dest_dir: Path) -> tuple[int, int,
         if rel.parts and rel.parts[0] == "hf_cache":
             continue
         if src.suffix.lower() not in ALLOWED_EXTS:
+            continue
+        # Hardened Data Diode (parity with Blood `sync_results_blood`): only export known public
+        # report filenames for `.md`/`.txt` so arbitrary personal notes can never enter Git!
+        if src.suffix.lower() in {".md", ".txt"} and src.name.lower() not in ALLOWED_PUBLIC_DOC_NAMES:
+            blocked_private += 1
             continue
         if src.stat().st_size > MAX_FILE_BYTES:
             print(f"  [skip >5MB] {src}")

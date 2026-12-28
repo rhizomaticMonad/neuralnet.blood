@@ -500,6 +500,20 @@ def pack_mind_cartridge(
                 adapter_summary["mlx_bytes"] = len(mlx_bytes)
                 adapter_summary["mlx_sha256"] = mlx_sha
 
+            gguf_path = adapter_dir / "adapter.gguf"
+            if gguf_path.exists():
+                gguf_bytes = gguf_path.read_bytes()
+                gguf_sha = hashlib.sha256(gguf_bytes).hexdigest()
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO adapter_blobs (name, format, rank, alpha, scale, sha256, config_json, payload)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    ("gguf", "gguf_lora", r_val, alpha_val, scale_val, gguf_sha, json.dumps(peft_cfg), gguf_bytes),
+                )
+                adapter_summary["gguf_bytes"] = len(gguf_bytes)
+                adapter_summary["gguf_sha256"] = gguf_sha
+
         # Record in-toto-style lineage attestation
         materials = {
             "corpus_sha256": str(stats.get("corpus_sha256", "")),
@@ -1194,7 +1208,7 @@ def main() -> None:
     p_pack.add_argument("--mind-dir", type=Path, required=True)
     p_pack.add_argument("--out", type=Path, required=True)
     p_pack.add_argument("--adapter-dir", type=Path, default=None)
-    p_pack.add_argument("--base-model", type=str, default="Qwen/Qwen2.5-7B-Instruct")
+    p_pack.add_argument("--base-model", type=str, default="Qwen/Qwen3-4B-Instruct-2507")
 
     p_insp = sub.add_parser("inspect", help="Inspect a `.mind` cartridge")
     p_insp.add_argument("cartridge", type=Path)

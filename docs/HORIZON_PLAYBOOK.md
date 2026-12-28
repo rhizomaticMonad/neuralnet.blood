@@ -14,14 +14,14 @@ The entire cloud "personal AI / digital twin / voice PKM / legacy" sector suffer
    * **Limitless (formerly Rewind AI)** was acquired by **Meta**, stripped its explicit *"local-first / never sell your data"* promise, began a 1-year hardware wind-down on Pendants, and abruptly cut off EU/UK users.
    * **Mem.ai** announced permanent shutdown (Jan 15, 2027) despite heavy VC backing.
    * **HereAfter AI** shut down completely (`404`) with **no self-service bulk export**, forcing grieving families to email a support address hoping someone rescues their dead relatives' audio.
-   * **Eternos** ($10.3M raised for digital legacy) abandoned legacy completely to pivot into B2B coaching clones.
+   * **Eternos → Uare.ai** ($10.3M raised) pivoted away from grief/legacy into VC-backed creator personal AI SaaS—proving demand while leaving the **philosophical spine** (Authored Alignment, *Bar Plugta* anti-sycophancy, Witness vs. Scholion philology, zero-cloud single-file OAIS custody) completely wide open.
    * **Personal.ai** ($16M+) abandoned consumer self-serve to pivot into sales-led B2B enterprise.
 2. **The "Data-in-Use" E2EE Illusion:** Privacy-aware journalers and executives realized even E2EE cloud journals (like Day One) must decrypt plaintext in third-party server RAM to run cloud AI inference.
-3. **Subscription Hostage Cliffs:** **Delphi.ai** ($18.7M, Sequoia) phased out $99/$399 builder plans into a **$5,000/yr annual-only cliff** ($10,000/yr with API). **Coachvox** charges **$996/yr + a 10% perpetuity revenue tax** on creators' own IP.
+3. **Cloud Lock-In & Perpetual Rent:** **Delphi.ai** ($18.7M, Sequoia; Free/$79–$99/$299/mo + $5K–$10K/yr Scaler/API tiers) keeps creators' minds tethered to cloud servers; **Coachvox** charges **$996/yr + a 10% perpetuity revenue tax** on creators' own IP.
 4. **Forged-Quote Reputation Liability:** Creators on Delphi and users on NotebookLM report fluent fabricated direct quotes—turning users into *"forensic investigators of their own software"* and creating legal/reputation risk.
 5. **Sycophancy Backlash:** After OpenAI's GPT-4o *"glazing"* rollback, thoughtful writers, executives, and journalers actively distrust flattering echo-chamber chatbots.
 
-**Our Unfair Architectural Match:** A single-file offline `.mind` SQLite cartridge running on the **16 GB MacBook clients already own** (~5 GB RAM, zero `$3k–$10k` Mac Studio CapEx), protected by a **compiler-enforced Data Diode** (zero `.Net` capability), verified by a **Verbatim Witness Citation Gate** (zero forged quotes), and owned forever at **`$0/mo`**.
+**Our Unfair Architectural & Philosophical Match:** A single-file offline `.mind` SQLite cartridge running on **any 16 GB Mac, Windows, or Linux laptop clients already own** (`Qwen3-4B-Instruct-2507` Apache 2.0 + `llama-server` GGUF native multi-LoRA hot-swap + `whisper.cpp`, ~4.2–4.8 GB RAM with `Q8_0` KV cache, zero `$3k–$10k` Mac Studio CapEx), backed by a genuine **philosophical spine** (Authored Alignment + Anti-Elazar *Bar Plugta* + Quaker Clearness), protected by a **Data Diode** (zero cloud egress for private minds), verified by a **Verbatim Witness Citation Gate** (zero forged quotes), and owned forever at **`$0/mo`**. *(Note: We explicitly exclude `Neutrino-2` due to its Fermion 1.1 `$1M` revenue/funding cap and custom runtime lock-in.)*
 
 ---
 
