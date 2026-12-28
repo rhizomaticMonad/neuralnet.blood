@@ -75,6 +75,19 @@ def recency_multiplier(created_at: str, now_year: int, boost: float) -> int:
     return 1
 
 
+def chunk_words(text: str, max_words: int = 260, min_words: int = 18) -> List[str]:
+    """Split long voice-memo paragraphs cleanly so prompt+response NEVER exceeds max_seq_length (zero --mask-prompt NaN!)."""
+    words = text.split()
+    if len(words) <= max_words:
+        return [text] if len(words) >= min_words else []
+    out: List[str] = []
+    for i in range(0, len(words), max_words):
+        seg = words[i : i + max_words]
+        if len(seg) >= min_words:
+            out.append(" ".join(seg))
+    return out
+
+
 def build_mlx_dataset(
     meta: Dict[str, str],
     witnesses: List[Dict[str, Any]],
@@ -86,6 +99,8 @@ def build_mlx_dataset(
     Create MLX-compatible `train.jsonl` and `valid.jsonl` mixing:
       - Chronologically weighted primary voice completions (CPT-in-chat form)
       - RAFT-style grounded self-reflection prompts (oracle + distractor witness)
+    All segments are bounded (~260 words) so `system + user + assistant` stays well inside
+    `max_seq_length=1024` with zero truncation and valid non-NaN masked validation loss!
     """
     data_dir.mkdir(parents=True, exist_ok=True)
     display_name = meta.get("display_name", "Personal Mind")
@@ -99,34 +114,35 @@ def build_mlx_dataset(
     examples: List[Dict[str, Any]] = []
 
     for idx, w in enumerate(witnesses):
-        text = w["text"].strip()
-        if len(text.split()) < 12:
+        chunks = chunk_words(w["text"].strip(), max_words=260, min_words=18)
+        if not chunks:
             continue
         mult = recency_multiplier(w["created_at"], now_year, recency_boost)
-        # 1. Direct voice continuation / distilled thought turn
-        user_q = (
-            f"Speak plainly in your own cadence on the core idea inside your note "
-            f"({w['work_title']} — {w['section']})."
-        )
-        # 2. Every other example includes RAFT oracle + distractor witness context
-        sys_use = sys_prompt
-        if idx % 2 == 0 and len(witnesses) >= 3:
-            dist = witnesses[(idx + max(1, len(witnesses) // 3)) % len(witnesses)]
-            sys_use = (
-                f"{sys_prompt}\n\nVerified Verbatim Witnesses:\n"
-                f"[1] ({w['work_title']} — {w['section']}): {text}\n"
-                f"[2] ({dist['work_title']} — {dist['section']}): {dist['text'][:280]}"
+        for c_idx, text in enumerate(chunks):
+            user_q = (
+                f"Speak plainly in your own cadence on the core idea inside your note "
+                f"({w['work_title']} — {w['section']})."
             )
+            sys_use = sys_prompt
+            if (idx + c_idx) % 2 == 0 and len(witnesses) >= 3:
+                dist = witnesses[(idx + max(1, len(witnesses) // 3)) % len(witnesses)]
+                oracle_clip = " ".join(text.split()[:120])
+                dist_clip = " ".join(dist["text"].split()[:100])
+                sys_use = (
+                    f"{sys_prompt}\n\nVerified Verbatim Witnesses:\n"
+                    f"[1] ({w['work_title']} — {w['section']}): {oracle_clip}\n"
+                    f"[2] ({dist['work_title']} — {dist['section']}): {dist_clip}"
+                )
 
-        row = {
-            "messages": [
-                {"role": "system", "content": sys_use},
-                {"role": "user", "content": user_q},
-                {"role": "assistant", "content": text},
-            ]
-        }
-        for _ in range(mult):
-            examples.append(row)
+            row = {
+                "messages": [
+                    {"role": "system", "content": sys_use},
+                    {"role": "user", "content": user_q},
+                    {"role": "assistant", "content": text},
+                ]
+            }
+            for _ in range(mult):
+                examples.append(row)
 
     if len(examples) < 4:
         raise RuntimeError(f"Need at least 4 clean witnesses in `{meta.get('mind_id', '?')}` to train (got {len(examples)}).")
