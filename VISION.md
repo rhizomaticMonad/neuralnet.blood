@@ -64,6 +64,12 @@ When explaining this to a friend, client, or audience, three honest truths make 
    * **Where it genuinely surpasses stock AI:** Generic cloud models average the whole internet into polite, forgetful filler. A sovereign `.mind` carries *your* real mental models, metaphors, contradictions, and multi-year memory—so for thinking through your life, craft, and philosophy, it hits far deeper than generic Qwen or ChatGPT.
    * **Compounding over time:** Because your `.mind` separates your **eternal archive** from the **swappable base brain**, every smarter open 4B/8B model released in the future upgrades your Mind's raw reasoning in minutes—while keeping 100% of *you* intact. And at a **Roundtable**, combining your Mind with contrasting thinkers (Marcus Aurelius, Jung, Leibniz, Wilde) compounds perspective far beyond any single model talking alone.
 
+### F. The Quiet Salon (Heartbeat Dialogues) & Emergent Language
+When a sovereign `.mind` cartridge is paired with a local **Heartbeat Daemon** (`aimodel daemon`), a second layer of compounding unlocks:
+* **Asynchronous Mind-to-Mind Conversations:** Between your walks—or overnight while your laptop sits idle, 100% offline—the Heartbeat can seat your `me_core.private.mind` across the table from a historical thinker (Leibniz, Marcus Aurelius, Jung, Wilde) or a friend's voluntary `.mind` cartridge. Each voice speaks on its own unblended cartridge, grounded in its own verified archive, and you wake up to a **Morning Brief**: a conversation you *would* have actually had, distilled to the 1–2 genuine sparks or blind spots worth adopting into your core.
+* **Preserving Living Memory Without Amnesia:** You do not have to discard half-formed memories or re-explain your worldview from scratch every time you open a blank prompt. Everything you offload stays durable and searchable; only what you approve enters your core.
+* **Forging Your Own Living Language:** Speaking freely into a machine that actually preserves your conceptual lineage changes *how* you think over months and years. Free from the friction of typing and the amnesia of disposable chat windows, recurring intuitions crystallize into **new language**—your own living vocabulary, metaphors, and philosophical idioms that compound as you think out loud and meet other minds.
+
 ---
 
 ## 2. The Three Domains (One Lifetime Ecosystem)
