@@ -23,6 +23,7 @@ import math
 import os
 import platform
 import random
+import re
 import sqlite3
 import subprocess
 import sys
@@ -141,14 +142,17 @@ def synthesize_local_conversational_qa(
     offline: bool,
 ) -> List[Dict[str, Any]]:
     """
-    100% local offline Stage-2 conversational Q&A synthesizer on Apple Silicon MLX!
-    Generates natural questions paired with passage-grounded answers in the author's cadence
-    so the LoRA learns to *answer the user's actual question* instead of reciting raw diary blocks!
+    100% local offline **Instruction Backtranslation / Reverse-Q** synthesizer on Apple Silicon MLX!
+    Inspired by Humpback (Li et al., Meta): instead of letting the LLM rewrite the author's voice
+    into AI-generated answers (which injects em-dashes and chatbot cadence), we keep the author's
+    **100% verbatim human-authored passage as `A:`** and ask the local model ONLY to infer the
+    natural conversational question `Q:` that would prompt it!
+    Because `--mask-prompt` masks out `Q:`, the LoRA's gradients NEVER train on AI-written tokens.
     """
     if cache_path.exists():
         cached = [json.loads(ln) for ln in cache_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
         if len(cached) >= max(8, count // 2):
-            print(f"  [local-qa] Reusing {len(cached)} cached local conversational pairs from {cache_path.name}")
+            print(f"  [reverse-q] Reusing {len(cached)} verified human-authored Reverse-Q pairs from {cache_path.name}")
             return cached
 
     if offline:
@@ -157,53 +161,58 @@ def synthesize_local_conversational_qa(
 
     from mlx_lm import generate, load  # local Apple Silicon only
 
-    display_name = meta.get("display_name", "Personal Mind")
-    # Prefer recent substantive witnesses (45..260 words)
+    # Prefer recent substantive, thoughtful human passages (35..220 words), skipping mundane errand snippets
     now_year = dt.datetime.now(dt.timezone.utc).year
-    good = [w for w in witnesses if 45 <= len(w["text"].split()) <= 260]
+    errand_re = re.compile(r"\b(?:car wash|detailer|kinkos|broccoli|tuna|grocery|parking|laundry|oil change)\b", re.I)
+    good = [
+        w for w in witnesses
+        if 35 <= len(w["text"].split()) <= 220 and not errand_re.search(w["text"])
+    ]
     recent = [w for w in good if w["created_at"][:4].isdigit() and int(w["created_at"][:4]) >= now_year - 1]
     pool = recent if len(recent) >= count else good
-    rng = random.Random(seed + 77)
+    rng = random.Random(seed + 101)
     picks = rng.sample(pool, min(len(pool), count))
 
-    print(f"  [local-qa] Synthesizing {len(picks)} grounded conversational Q&A pairs 100% locally on MLX...")
+    print(f"  [reverse-q] Inferring {len(picks)} natural prompts (Q:) for 100% verbatim human passages (A:) locally on MLX...")
     model, tok = load(model_id)
     synth_sys = (
-        f"You are turning a real personal journal/voice-note excerpt by {display_name} into ONE natural Q&A training pair. "
-        "Output EXACTLY:\n"
-        "Q: <one candid, direct 1-2 sentence question about the core life/philosophical/practical theme in the excerpt—never mention 'the excerpt' or 'this note'>\n"
-        "A: <a direct, grounded 3-5 sentence answer directly addressing Q in the speaker's exact authentic tone, vocabulary, and rhythm—zero corporate fluff, zero bullet lists, zero flattery>"
+        "You are doing Instruction Backtranslation (Reverse-Q). "
+        "Given a real spoken or written reflection from a human, write ONLY the single natural 1-2 sentence "
+        "question or prompt (Q:) that a thoughtful friend—or their own mind—might have asked right before they said this. "
+        "RULES:\n"
+        "1. Output ONLY the question itself (no 'Q:' prefix, no quotes, no commentary).\n"
+        "2. Never mention 'this note', 'this passage', or 'the excerpt'.\n"
+        "3. Keep it candid, direct, and human—no corporate phrasing or em-dashes."
     )
     out_pairs: List[Dict[str, Any]] = []
     for i, w in enumerate(picks, 1):
-        u_msg = f"Excerpt ({w['created_at']}):\n\"{w['text']}\"\n\nWrite Q: and A: now."
+        human_a = w["text"].strip()
+        u_msg = f"Human reflection:\n\"{human_a}\"\n\nWrite ONLY the 1-2 sentence question that naturally prompts this reflection:"
         msgs = [{"role": "system", "content": synth_sys}, {"role": "user", "content": u_msg}]
         try:
             prompt_str = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
         except TypeError:
             prompt_str = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
-        raw = generate(model, tok, prompt=prompt_str, max_tokens=240, verbose=False).strip()
-        raw = raw.replace("<think>", "").replace("</think>", "").strip()
-        q_idx = raw.find("Q:")
-        a_idx = raw.find("A:")
-        if q_idx == -1 or a_idx == -1 or a_idx <= q_idx:
-            continue
-        q_txt = " ".join(raw[q_idx + 2 : a_idx].split()).strip().strip('"')
-        a_txt = " ".join(raw[a_idx + 2 :].split()).strip().strip('"')
-        if len(q_txt.split()) < 6 or len(a_txt.split()) < 15:
+        q_txt = generate(model, tok, prompt=prompt_str, max_tokens=72, verbose=False).strip()
+        for tag in ("<think>", "</think>", "<tool_call>", "</tool_call>"):
+            q_txt = q_txt.replace(tag, "")
+        q_txt = re.sub(r"^(?:Q|Question)\s*:\s*", "", q_txt, flags=re.I)
+        q_txt = " ".join(q_txt.split()).strip().strip('"').strip("'")
+        if len(q_txt.split()) < 5 or "passage" in q_txt.lower() or "excerpt" in q_txt.lower():
             continue
         out_pairs.append(
             {
                 "work_title": w["work_title"],
                 "section": w["section"],
                 "created_at": w["created_at"],
-                "passage": w["text"],
+                "passage": human_a,
                 "question": q_txt,
-                "answer": a_txt,
+                # 100% REAL VERBATIM HUMAN WORDS — ZERO AI-WRITTEN TOKENS!
+                "answer": human_a,
             }
         )
-        if i % 20 == 0 or i == len(picks):
-            print(f"    [local-qa] {i}/{len(picks)} -> kept {len(out_pairs)} clean Q&A pairs")
+        if i % 25 == 0 or i == len(picks):
+            print(f"    [reverse-q] {i}/{len(picks)} -> kept {len(out_pairs)} 100%-human-target pairs")
 
     del model
     cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -293,6 +302,7 @@ def build_mlx_dataset(
         anchor_target = max(20, min(200, len(voice_rows) // 6))
         examples = list(voice_rows)
 
+    # 10% clean general anchor (no em-dashes!) to preserve conversational question-answering
     sys_anchor = "You are a clear, grounded, concise conversational partner. Answer directly without fluff."
     for i in range(anchor_target):
         uq, ua = ANCHOR_QA_PAIRS[i % len(ANCHOR_QA_PAIRS)]
@@ -301,7 +311,7 @@ def build_mlx_dataset(
                 "messages": [
                     {"role": "system", "content": sys_anchor},
                     {"role": "user", "content": uq},
-                    {"role": "assistant", "content": ua},
+                    {"role": "assistant", "content": ua.replace("—", ", ")},
                 ]
             }
         )
