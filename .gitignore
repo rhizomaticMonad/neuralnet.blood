@@ -19,3 +19,5 @@ __pycache__/
 *.o
 *.obj
 /neuralnet
+
+.DS_Store
