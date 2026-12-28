@@ -622,9 +622,9 @@ def run_stage2_simpo_nll_mlx(
         f_msgs = p_msgs + [{"role": "assistant", "content": answer_a}]
         p_toks = tokenizer.encode(tokenizer.apply_chat_template(p_msgs, tokenize=False, add_generation_prompt=True))
         f_toks = tokenizer.encode(tokenizer.apply_chat_template(f_msgs, tokenize=False, add_generation_prompt=False))
-        # Cap length safely for 16 GB unified memory
-        if len(f_toks) > 512:
-            f_toks = f_toks[:512]
+        # Cap length safely for 16 GB unified memory (two sequences live in one value_and_grad pass)
+        if len(f_toks) > 300:
+            f_toks = f_toks[:300]
         offset = min(len(p_toks), max(1, len(f_toks) - 2))
         return mx.array(f_toks, dtype=mx.int32)[None, :], offset
 
@@ -645,6 +645,7 @@ def run_stage2_simpo_nll_mlx(
         total = nll_c + simpo_weight * simpo_loss
         return total, (lp_c - lp_r, nll_c)
 
+    mx.clear_cache()
     opt = optim.AdamW(learning_rate=lr)
     loss_and_grad = nn.value_and_grad(model, loss_fn)
     rng = random.Random(seed + 404)
@@ -662,6 +663,8 @@ def run_stage2_simpo_nll_mlx(
         mx.eval(model.trainable_parameters(), opt.state, loss, margin_gap, nll_val)
         margins.append(float(margin_gap.item()))
         losses.append(float(loss.item()))
+        if step % 4 == 0:
+            mx.clear_cache()
         if step in (1, steps // 2, steps):
             print(f"    [simpo] step {step:>2}/{steps} | loss={losses[-1]:.3f} | logp_gap(human-AI)={margins[-1]:+.3f}")
 
