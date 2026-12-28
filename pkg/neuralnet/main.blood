@@ -552,6 +552,9 @@ neuralnet.blood — Native Mind Cartridge CLI (`caps`: NO .Net!)
   mind query <cartridge.mind> <query>
   mind audit <mind_dir>
   mind personal <mind_id> <input_dir> <out_dir>
+  mind ingest-voice <recordings_dir> <out_dir> [since_yyyy_mm_dd] [max_secs]
+  mind ingest-vault <vault_dir> <out_dir> [since_yyyy_mm_dd]
+  mind extract-core <cartridge.mind> <out_dir> <review.md> [max_candidates]
   mind convert-mlx <peft_dir> <mlx_out_dir>
   mind verify-quotes <cartridge.mind> <reply_text>
   mind replay <cartridge.mind> <replay_id> <prompt> <output>
@@ -610,6 +613,25 @@ neuralnet.blood — Native Mind Cartridge CLI (`caps`: NO .Net!)
         }
         let s: MindSummary = build_personal_mind_blood(pspec)?
         std.sys.Stdio.write_out("[OK] Built PRIVATE personal mind `${s.mind_id}` -> ${s.path} (${s.witnesses} passages, Data Diode locked!)\n")?
+    } else if verb == "ingest-voice" && args.len >= 4 {
+        let since: str = if args.len >= 5 && args[4] != "-" { args[4].clone() } else { "" }
+        let max_s: f64 = if args.len >= 6 { std.num.parse_u64(args[5])?.to_f64() } else { 1500.0 }
+        let t0: u64 = std.perf.now_ns()
+        let rep: VoiceIngestReport = ingest_apple_voice_memos_blood(args[2], args[3], since, max_s, true)?
+        let dt_ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        std.sys.Stdio.write_out("[OK] Apple Voice Memos (pure Blood `tsrp`, ${fmt_fixed2(dt_ms)} ms): ${rep.core_kept} core memos (${rep.core_words} words) | ${rep.archived_long} archived | ${rep.skipped_no_tsrp} no tsrp -> ${rep.manifest_path}\n")?
+    } else if verb == "ingest-vault" && args.len >= 4 {
+        let since: str = if args.len >= 5 && args[4] != "-" { args[4].clone() } else { "" }
+        let t0: u64 = std.perf.now_ns()
+        let rep: VaultIngestReport = ingest_obsidian_vault_blood(args[2], args[3], since, true)?
+        let dt_ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        std.sys.Stdio.write_out("[OK] Obsidian Vault (pure Blood, ${fmt_fixed2(dt_ms)} ms): ${rep.notes_kept} notes (${rep.total_words} words) | ${rep.skipped_short_or_dup} skipped -> ${rep.manifest_path}\n")?
+    } else if verb == "extract-core" && args.len >= 5 {
+        let max_c: u64 = if args.len >= 6 { std.num.parse_u64(args[5])? } else { 400 }
+        let t0: u64 = std.perf.now_ns()
+        let rep: CoreExtractReport = extract_core_blood(args[2], args[3], args[4], max_c)?
+        let dt_ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        std.sys.Stdio.write_out("[OK] Close-Reading Pass-1 Core (pure Blood, ${fmt_fixed2(dt_ms)} ms): ${rep.total_witnesses} witnesses -> ${rep.textured_hits} textured -> exported ${rep.exported_count} verbatim passages (${rep.exported_words} words) -> ${rep.review_md}\n")?
     } else if verb == "convert-mlx" && args.len >= 4 {
         let conv: MlxConverted = convert_peft_dir_to_mlx(args[2], args[3])?
         let peft_raw: Vec<u8> = std.sys.Fs.read(std.path.join(args[2], "adapter_model.safetensors"))?

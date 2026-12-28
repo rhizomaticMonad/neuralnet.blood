@@ -420,3 +420,111 @@ test "non-destructive personal append preserves replays, strips Obsidian YAML/co
         assert run_ok.is_some()
     }
 }
+
+priv fn build_fake_m4a_with_tsrp(json_payload: str) -> Vec<u8> {
+    let jb: [u8] = json_payload
+    let atom_sz: u64 = 8 + jb.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16 + atom_sz)
+    // Leading ftyp stub bytes
+    out.push_bytes([0u8, 0u8, 0u8, 8u8, 'f', 't', 'y', 'p'])
+    // Big-endian 32-bit atom size + `tsrp` tag + JSON payload
+    out.push_u32_be(atom_sz.to_u32())
+    out.push_bytes(['t', 's', 'r', 'p'])
+    out.push_bytes(jb)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "Blood native Apple tsrp MP4 extractor, Obsidian vault cleaner & Close-Reading Pass-1 core extractor" {
+    // 1. Modern Apple `tsrp` dict format (`runs` + `attributeTable`)
+    let modern_json: str = "{\"attributedString\":{\"runs\":[\"Hello \",0,\"monad world\",1],\"attributeTable\":[{\"timeRange\":[0.25,0.9]},{\"timeRange\":[1.0,2.5]}]}}"
+    let m4a_modern: Vec<u8> = build_fake_m4a_with_tsrp(modern_json)
+    let tr_modern: TsrpTranscript = extract_apple_tsrp_bytes(m4a_modern.view_of())
+    assert tr_modern.text == "Hello monad world"
+    assert tr_modern.segments.len() == 2
+    assert tr_modern.segments[0].start_ms == 250 && tr_modern.segments[0].end_ms == 900
+    assert tr_modern.segments[1].start_ms == 1000 && tr_modern.segments[1].end_ms == 2500
+
+    // 2. Legacy Apple `tsrp` flat array format (`[text, {timeRange}, ...]`)
+    let legacy_json: str = "{\"attributedString\":[\"Truth lives \",{\"timeRange\":[0.5,1.25]},\"in tension.\",{\"timeRange\":[1.5,2.75]}]}"
+    let m4a_legacy: Vec<u8> = build_fake_m4a_with_tsrp(legacy_json)
+    let tr_legacy: TsrpTranscript = extract_apple_tsrp_bytes(m4a_legacy.view_of())
+    assert tr_legacy.text == "Truth lives in tension."
+    assert tr_legacy.segments.len() == 2
+    assert tr_legacy.segments[0].start_ms == 500 && tr_legacy.segments[1].end_ms == 2750
+
+    // 3. Obsidian cleaner strips YAML, code fences, checklists, embeds, bare URLs, thread stamps & filler
+    let dirty_md: str = """
+---
+tags: [daily]
+---
+# Ideal Actions
+- [ ] buy groceries
+- [x] wash car
+{ 1.2 }
++ 14:22:01 2026-11-12
+https://example.com/bare-link
+```python
+print("ignore code")
+```
+![[image.png]]
+Um, I realized that [[Monadology|living mirrors]] reflect [[culture]] yet stay distinct.
+"""
+    let cleaned: str = clean_obsidian_text(dirty_md, CleanOptions { strip_disfluencies: true, strip_checklists: true })
+    assert !cleaned.contains("groceries")
+    assert !cleaned.contains("ignore code")
+    assert !cleaned.contains("image.png")
+    assert !cleaned.contains("example.com")
+    assert !cleaned.contains("Um,")
+    assert cleaned.contains("I realized that living mirrors reflect culture yet stay distinct.")
+
+    // 4. End-to-end vault ingest + voice memo ingest + Pass-1 close-reading core extraction
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("nn_blood_ingest_")?
+        let root: str = td.path().clone()
+        let ok: Option<()> = try {
+            // 4a. Voice memo ingest
+            let rec_dir: str = std.path.join(root, "recordings")
+            let ing_dir: str = std.path.join(root, "ingested")
+            std.sys.Fs.make_dir_all(rec_dir)?
+            let solo_json: str = "{\"attributedString\":{\"runs\":[\"I keep noticing a strange tension in how people talk to themselves when no one else is listening, yet that quiet inner conversation is where culture actually changes over time.\",0],\"attributeTable\":[{\"timeRange\":[0.0,9.5]}]}}"
+            std.sys.Fs.write_atomic(std.path.join(rec_dir, "memo_01.m4a"), build_fake_m4a_with_tsrp(solo_json).view_of())?
+            let vrep: VoiceIngestReport = ingest_apple_voice_memos_blood(rec_dir, ing_dir, "", 1500.0, true)?
+            assert vrep.core_kept == 1 && vrep.archived_long == 0 && vrep.skipped_no_tsrp == 0
+            assert std.sys.Fs.exists(vrep.manifest_path)?
+
+            // 4b. Obsidian vault ingest
+            let vault_dir: str = std.path.join(root, "vault")
+            std.sys.Fs.make_dir_all(std.path.join(vault_dir, ".obsidian"))?
+            std.sys.Fs.write_atomic(std.path.join(vault_dir, ".obsidian/config.md"), std.bytes.of_str("hidden obsidian config should be skipped forever and ever and ever").view_of())?
+            let good_note: str = "I noticed something curious about how human societies preserve memory through story rather than pure rules. When a culture loses its living tension and paradox, people repeat the words without feeling what they mean, yet the moment someone speaks from lived experience the whole pattern wakes back up again."
+            let errand_note: str = "Remember to pick up broccoli and chicken breast at the grocery store after the car wash and oil change today before the dentist appointment and haircut at three o clock in the afternoon with venmo receipt."
+            std.sys.Fs.write_atomic(std.path.join(vault_dir, "2026.11.12_reflection.md"), std.bytes.of_str("${good_note}\n\n${errand_note}\n").view_of())?
+            let orep: VaultIngestReport = ingest_obsidian_vault_blood(vault_dir, ing_dir, "2025-11-01", true)?
+            assert orep.notes_kept == 1 && orep.total_words > 40
+
+            // 4c. Build L0 `.private.mind` then run Pass-1 close-reading extractor
+            let cart_root: str = std.path.join(root, "cartridges")
+            let l0: MindSummary = build_personal_mind_blood(PersonalBuildSpec {
+                mind_id: "me"
+                input_dir: std.path.join(ing_dir, "notes")
+                out_dir: cart_root.clone()
+                display_name: "Me"
+                append: false
+            })?
+            assert l0.witnesses == 2
+
+            let core_dir: str = std.path.join(root, "core_out")
+            let rev_md: str = std.path.join(root, "review.md")
+            let crep: CoreExtractReport = extract_core_blood(l0.path, core_dir, rev_md, 10)?
+            assert crep.total_witnesses == 2
+            assert crep.textured_hits == 1
+            assert crep.exported_count == 1
+            let rev_txt: str = std.sys.Fs.read_text(rev_md)?
+            assert rev_txt.contains("living tension and paradox")
+            assert !rev_txt.contains("broccoli")
+            ()
+        }
+        td.close()?
+        assert ok.is_some()
+    }
+}

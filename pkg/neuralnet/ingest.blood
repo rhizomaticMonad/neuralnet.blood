@@ -1,0 +1,1003 @@
+namespace neuralnet
+
+// Pure-Blood Local Private Ingestor & Close-Reading Core Extractor (`pkg/neuralnet/ingest.blood`)
+// ==============================================================================================
+// Zero-Python, compile-time Data-Diode-locked (NO `.Net` capability in `package.blood`!):
+//   1. Native Apple Voice Memos `tsrp` MP4 atom transcript & timecode extractor + `CloudRecordings.db`
+//      metadata join (supports both modern `runs`/`attributeTable` dict and legacy flat array format).
+//   2. Native Obsidian Markdown vault cleaner & dated ingestor (strips YAML frontmatter, fenced code,
+//      checklists, Chronomancer thread stamps, bare URLs, embeds/wikilinks, light verbal disfluencies).
+//   3. Native Domain-Agnostic New-Criticism Close-Reading Pass-1 Core Extractor (L0 `.mind` -> L1/L2
+//      untouched verbatim passages + Basted Review Sheet `.md` in milliseconds!).
+
+/// Unix timestamp (seconds) of Apple Core Data epoch `2001-01-01T00:00:00Z`.
+priv const APPLE_EPOCH_UNIX_SECS: i64 = 978_307_200
+
+@derive(Copy, std.Eq)
+pub struct CleanOptions {
+    pub strip_disfluencies: bool
+    pub strip_checklists: bool
+}
+
+pub struct TsrpSegment {
+    pub start_ms: u64
+    pub end_ms: u64
+    pub text: str
+}
+
+pub struct TsrpTranscript {
+    pub text: str
+    pub segments: Vec<TsrpSegment>
+}
+
+pub struct VoiceIngestReport {
+    pub core_kept: u64
+    pub archived_long: u64
+    pub skipped_no_tsrp: u64
+    pub skipped_short_or_dup: u64
+    pub core_words: u64
+    pub manifest_path: str
+}
+
+pub struct VaultIngestReport {
+    pub notes_kept: u64
+    pub total_words: u64
+    pub skipped_short_or_dup: u64
+    pub manifest_path: str
+}
+
+pub struct CoreCandidate {
+    pub urn: str
+    pub work_title: str
+    pub section: str
+    pub created_at: str
+    pub word_count: u64
+    pub text: str
+    pub score: f64
+}
+
+pub struct CoreExtractReport {
+    pub total_witnesses: u64
+    pub textured_hits: u64
+    pub exported_count: u64
+    pub exported_words: u64
+    pub out_dir: str
+    pub review_md: str
+}
+
+priv struct RecordingMeta {
+    unix_secs: i64
+    duration_secs: f64
+    label: str
+}
+
+priv const LECTURE_LABELS: [str; 7] = [
+    "lecture", "class", "podcast", "meeting", "interview", "exam", "seminar"
+]
+
+priv const MUNDANE_PHRASES: [str; 34] = [
+    "car wash", "detailer", "detailing", "kinkos", "broccoli", "tuna",
+    "chicken breast", "protein shake", "preworkout", "grocery", "groceries",
+    "laundry", "oil change", "parking ticket", "dentist", "haircut", "uber",
+    "doordash", "chipotle", "homework", "syllabus", "midterm", "quizlet",
+    "flashcards", "slides", "professor said", "steam deck", "xbox",
+    "playstation", "w-2g", "tax form", "venmo", "receipt", "invoice number"
+]
+
+priv const TENSION_MARKERS: [str; 40] = [
+    " but ", " yet ", " however ", " instead ", " rather than ", " paradox",
+    " tension", " irony", " realize", " realized", " wonder", " question",
+    " what if ", " why do ", " notice", " noticed", " between ", " versus ",
+    " vs ", " not just ", " whereas ", " although ", " even though ",
+    " strange", " curious", " feels like ", " means to ", " pattern",
+    " culture", " society", " people ", " human ", " language", " story",
+    " meaning", " truth", " memory", " time ", " mind ", " world "
+]
+
+// --- Shared Low-Level Helpers (Zero Regex, Zero Allocations Where Possible) ---
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn ascii_to_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn unix_secs_to_date(unix_secs: i64) -> str {
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: unix_secs * 1_000_000_000 }
+    std.text.show(std.time.utc(ts).date)
+}
+
+priv fn unix_secs_to_iso(unix_secs: i64) -> str {
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: unix_secs * 1_000_000_000 }
+    std.time.format_datetime_utc(std.time.utc(ts))
+}
+
+priv fn sanitize_slug(raw: str, max_len: u64, fallback: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(max_len)
+    let src: [u8] = raw
+    let prev_us: bool = true
+    for i in 0..src.len() {
+        if out.len() >= max_len { break }
+        let b: u8 = src[i]
+        if is_ascii_alnum(b) || b == '-' || b == '_' {
+            out.push_byte(b)
+            prev_us = false
+        } else if !prev_us {
+            out.push_byte('_')
+            prev_us = true
+        }
+    }
+    let end_i: u64 = out.len()
+    while end_i > 0 && out.byte(end_i - 1) == '_' { end_i -= 1 }
+    if end_i == 0 { return fallback.clone() }
+    out.to_str_range(0, end_i) catch { std.Malformed { .. } => fallback.clone() }
+}
+
+priv fn has_word_ci(haystack: str, word: str) -> bool {
+    let tb: [u8] = haystack
+    let wl: u64 = word.len()
+    if wl == 0 || tb.len() < wl { return false }
+    let pos: u64 = 0
+    while pos + wl <= tb.len() {
+        let idx_opt: Option<u64> = (try { haystack.find_fold_from(word, pos)? }).ok()
+        let .Some(idx) = idx_opt else { break }
+        let left_ok: bool = idx == 0 || !is_ascii_alnum(tb[idx - 1])
+        let right_i: u64 = idx + wl
+        let right_ok: bool = right_i >= tb.len() || !is_ascii_alnum(tb[right_i])
+        if left_ok && right_ok { return true }
+        pos = idx + wl
+    }
+    false
+}
+
+priv fn is_lecture_label(label: str) -> bool {
+    if label.is_empty() { return false }
+    for kw in LECTURE_LABELS {
+        if has_word_ci(label, kw) { return true }
+    }
+    false
+}
+
+// --- 1. Native Apple Voice Memos `tsrp` MP4 Atom Transcript Extractor ---
+
+priv fn parse_time_range_cursor(obj_cur: std.json.Cursor) -> Option<(u64, u64)> {
+    let tr_opt: Option<std.json.Cursor> = obj_cur.get_field("timeRange") catch {
+        std.json.Bad { .. } => return .None
+    }
+    let .Some(tr_cur) = tr_opt else { return .None }
+    let c0: std.json.Cursor = tr_cur.index(0) catch { std.json.Bad { .. } => return .None }
+    let c1: std.json.Cursor = tr_cur.index(1) catch { std.json.Bad { .. } => return .None }
+    let s0: f64 = c0.as_f64() catch { std.json.Bad { .. } => return .None }
+    let s1: f64 = c1.as_f64() catch { std.json.Bad { .. } => return .None }
+    let ms0: u64 = if s0 > 0.0 { (s0 * 1000.0).to_u64() } else { 0 }
+    let ms1: u64 = if s1 > 0.0 { (s1 * 1000.0).to_u64() } else { 0 }
+    .Some((ms0, ms1))
+}
+
+/// Extract embedded Apple Voice Memos transcript + `[start_ms, end_ms]` timecodes directly
+/// from raw `.m4a` MP4 bytes (`tsrp` atom) in pure Blood—zero Python, zero Whisper GPU!
+pub fn extract_apple_tsrp_bytes(data: [u8]) -> TsrpTranscript {
+    let empty: TsrpTranscript = TsrpTranscript { text: "", segments: [] }
+    if data.len() < 12 { return empty }
+
+    // Locate 4-byte `tsrp` atom tag preceded by big-endian 32-bit atom size
+    let found_idx: Option<u64> = .None
+    let limit: u64 = data.len() - 4
+    let i: u64 = 4
+    while i <= limit {
+        if data[i] == 't' && data[i + 1] == 's' && data[i + 2] == 'r' && data[i + 3] == 'p' {
+            found_idx = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let .Some(idx) = found_idx else { return empty }
+    let sz: u64 = (data[idx - 4].to_u64() << 24)
+        | (data[idx - 3].to_u64() << 16)
+        | (data[idx - 2].to_u64() << 8)
+        | data[idx - 1].to_u64()
+    if sz <= 8 || (idx - 4 + sz) > data.len() { return empty }
+
+    let payload: [u8] = data[(idx + 4)..(idx - 4 + sz)]
+    let root: std.json.Cursor = std.json.Cursor.new(payload)
+    let attr_opt: Option<std.json.Cursor> = root.get_field("attributedString") catch {
+        std.json.Bad { .. } => return empty
+    }
+    let .Some(attr) = attr_opt else { return empty }
+    let kind: std.json.Kind = attr.kind() catch {
+        std.json.Bad { .. } => return empty
+    }
+
+    let out_txt: std.bytes.Bytes = std.bytes.Bytes.new()
+    let segs: Vec<TsrpSegment> = []
+
+    if kind is .Object {
+        // Modern Apple format: `{ "runs": [text, attr_idx, ...], "attributeTable": [ { "timeRange": [s, e] }, ... ] }`
+        let table_ranges: Vec<Option<(u64, u64)>> = []
+        let tbl_opt: Option<std.json.Cursor> = attr.get_field("attributeTable") catch {
+            std.json.Bad { .. } => .None
+        }
+        if tbl_opt is .Some(tbl_cur) {
+            let tc: std.json.Cursor = tbl_cur
+            while true {
+                let elem_opt: Option<std.json.Cursor> = tc.next_elem() catch {
+                    std.json.Bad { .. } => break
+                }
+                let .Some(el) = elem_opt else { break }
+                table_ranges.push(parse_time_range_cursor(el))
+            }
+        }
+
+        let runs_opt: Option<std.json.Cursor> = attr.get_field("runs") catch {
+            std.json.Bad { .. } => .None
+        }
+        if runs_opt is .Some(runs_cur) {
+            let rc: std.json.Cursor = runs_cur
+            let last_piece: str = ""
+            let have_piece: bool = false
+            while true {
+                let elem_opt: Option<std.json.Cursor> = rc.next_elem() catch {
+                    std.json.Bad { .. } => break
+                }
+                let .Some(el) = elem_opt else { break }
+                let ek: std.json.Kind = el.kind() catch { std.json.Bad { .. } => continue }
+                if ek is .Str {
+                    let s: str = el.as_str() catch { std.json.Bad { .. } => continue }
+                    out_txt.push_str(s)
+                    last_piece = move s
+                    have_piece = true
+                } else if ek is .Number && have_piece {
+                    let ti_opt: Option<u64> = (try { el.as_u64()? }).ok()
+                    if ti_opt is .Some(ti) && ti < table_ranges.len() {
+                        if table_ranges[ti] is .Some(rng) {
+                            let trimmed: str = last_piece.trim()
+                            if !trimmed.is_empty() {
+                                segs.push(TsrpSegment {
+                                    start_ms: rng.0
+                                    end_ms: rng.1
+                                    text: trimmed
+                                })
+                            }
+                        }
+                    }
+                    have_piece = false
+                } else {
+                    have_piece = false
+                }
+            }
+        }
+    } else if kind is .Array {
+        // Legacy Apple flat format: `[text_str, { "timeRange": [s, e] }, ...]`
+        let ac: std.json.Cursor = attr
+        let last_piece: str = ""
+        let have_piece: bool = false
+        while true {
+            let elem_opt: Option<std.json.Cursor> = ac.next_elem() catch {
+                std.json.Bad { .. } => break
+            }
+            let .Some(el) = elem_opt else { break }
+            let ek: std.json.Kind = el.kind() catch { std.json.Bad { .. } => continue }
+            if ek is .Str {
+                let s: str = el.as_str() catch { std.json.Bad { .. } => continue }
+                out_txt.push_str(s)
+                last_piece = move s
+                have_piece = true
+            } else if ek is .Object && have_piece {
+                if parse_time_range_cursor(el) is .Some(rng) {
+                    let trimmed: str = last_piece.trim()
+                    if !trimmed.is_empty() {
+                        segs.push(TsrpSegment {
+                            start_ms: rng.0
+                            end_ms: rng.1
+                            text: trimmed
+                        })
+                    }
+                }
+                have_piece = false
+            } else {
+                have_piece = false
+            }
+        }
+    }
+
+    let full: str = out_txt.into_str_lossy().trim()
+    TsrpTranscript { text: full, segments: segs }
+}
+
+// --- 2. Light Obsidian & Spoken-Transcript Hygiene (Preserves Authentic Voice!) ---
+
+priv fn is_checkbox_line(trimmed: view str) -> bool {
+    if trimmed.len() < 6 { return false }
+    let b: [u8] = trimmed
+    if (b[0] == '-' || b[0] == '*') && b[1] == ' ' && b[2] == '[' && b[4] == ']' && b[5] == ' ' {
+        return b[3] == ' ' || b[3] == 'x' || b[3] == 'X'
+    }
+    false
+}
+
+priv fn is_thread_meta_line(trimmed: view str) -> bool {
+    let b: [u8] = trimmed
+    if b.len() >= 3 && b[0] == '{' && b[b.len() - 1] == '}' {
+        let saw_digit: bool = false
+        let ok: bool = for i in 1..(b.len() - 1) {
+            let ch: u8 = b[i]
+            if is_ascii_digit(ch) { saw_digit = true }
+            else if ch != '.' && ch != ' ' { break false }
+        } else { true }
+        if ok && saw_digit { return true }
+    }
+    // `+ HH:MM:SS YYYY-MM-DD ...`
+    if b.len() >= 21 && b[0] == '+' && b[1] == ' ' && b[4] == ':' && b[7] == ':' && b[10] == ' ' && b[15] == '-' && b[18] == '-' {
+        return is_ascii_digit(b[2]) && is_ascii_digit(b[11])
+    }
+    false
+}
+
+priv fn is_bare_url_line(trimmed: view str) -> bool {
+    let s: view str = trimmed
+    if s.starts_with("- ") || s.starts_with("* ") { s = s[2..].trim_view() }
+    if !(s.starts_with("http://") || s.starts_with("https://")) { return false }
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if b[i] == ' ' || b[i] == '\t' { return false }
+    }
+    true
+}
+
+priv fn is_ideal_actions_heading(trimmed: view str) -> bool {
+    if !trimmed.starts_with("#") { return false }
+    let i: u64 = 0
+    let b: [u8] = trimmed
+    while i < b.len() && b[i] == '#' { i += 1 }
+    if i == 0 || i > 6 || i >= b.len() || b[i] != ' ' { return false }
+    let rest: str = ascii_lower(trimmed[i..].trim())
+    rest == "ideal actions"
+}
+
+priv fn strip_obsidian_wikilinks(line: str) -> str {
+    let b: [u8] = line
+    let n: u64 = b.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        // Embed: `![[...]]` -> drop
+        if i + 2 < n && b[i] == '!' && b[i + 1] == '[' && b[i + 2] == '[' {
+            let j: u64 = i + 3
+            while j + 1 < n && !(b[j] == ']' && b[j + 1] == ']') { j += 1 }
+            if j + 1 < n {
+                i = j + 2
+                continue
+            }
+        }
+        // Wikilink: `[[target|alias]]` -> `alias`, `[[page]]` -> `page`
+        if i + 1 < n && b[i] == '[' && b[i + 1] == '[' {
+            let start: u64 = i + 2
+            let j: u64 = start
+            let pipe_pos: Option<u64> = .None
+            while j + 1 < n && !(b[j] == ']' && b[j + 1] == ']') {
+                if b[j] == '|' && pipe_pos.is_none() { pipe_pos = .Some(j) }
+                j += 1
+            }
+            if j + 1 < n {
+                let keep_start: u64 = if pipe_pos is .Some(pp) { pp + 1 } else { start }
+                if keep_start < j { out.push_bytes(b[keep_start..j]) }
+                i = j + 2
+                continue
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_filler_word(word_bytes: [u8]) -> bool {
+    let n: u64 = word_bytes.len()
+    if n < 2 || n > 4 { return false }
+    let c0: u8 = ascii_to_lower_byte(word_bytes[0])
+    let c1: u8 = ascii_to_lower_byte(word_bytes[1])
+    // Matches uh+, um+, er+, ah+
+    let valid_pair: bool = (c0 == 'u' && (c1 == 'h' || c1 == 'm'))
+        || (c0 == 'e' && c1 == 'r')
+        || (c0 == 'a' && c1 == 'h')
+    if !valid_pair { return false }
+    for i in 2..n {
+        if ascii_to_lower_byte(word_bytes[i]) != c1 { return false }
+    }
+    true
+}
+
+priv fn strip_verbal_disfluencies(line: str) -> str {
+    let b: [u8] = line
+    let n: u64 = b.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let prev_word: bool = i > 0 && is_ascii_alnum(b[i - 1])
+        if !prev_word && is_ascii_alpha(b[i]) {
+            let j: u64 = i
+            while j < n && is_ascii_alpha(b[j]) { j += 1 }
+            let word_end: u64 = j
+            if is_filler_word(b[i..word_end]) {
+                // Must be followed by `, ` or whitespace (never inside a real word!)
+                if word_end < n && b[word_end] == ',' {
+                    let k: u64 = word_end + 1
+                    while k < n && (b[k] == ' ' || b[k] == '\t') { k += 1 }
+                    i = k
+                    continue
+                } else if word_end < n && (b[word_end] == ' ' || b[word_end] == '\t') {
+                    let k: u64 = word_end
+                    while k < n && (b[k] == ' ' || b[k] == '\t') { k += 1 }
+                    i = k
+                    continue
+                }
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn collapse_spaces(line: str) -> str {
+    let b: [u8] = line
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+    let prev_sp: bool = false
+    for i in 0..b.len() {
+        let ch: u8 = b[i]
+        if ch == ' ' || ch == '\t' {
+            if !prev_sp {
+                out.push_byte(' ')
+                prev_sp = true
+            }
+        } else {
+            out.push_byte(ch)
+            prev_sp = false
+        }
+    }
+    out.into_str_lossy().trim()
+}
+
+/// Clean Obsidian structural noise, chore checkboxes, bare URLs, and light verbal filler
+/// while preserving the speaker's exact authentic cadence and words.
+pub fn clean_obsidian_text(raw: str, options: CleanOptions) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let in_frontmatter: bool = false
+    let in_code_fence: bool = false
+    let line_idx: u64 = 0
+    let blank_run: u64 = 0
+
+    for line in raw.lines_views() {
+        let trimmed: view str = line.trim_view()
+        if line_idx == 0 && trimmed == "---" {
+            in_frontmatter = true
+            line_idx += 1
+            continue
+        }
+        line_idx += 1
+        if in_frontmatter {
+            if trimmed == "---" || trimmed == "..." { in_frontmatter = false }
+            continue
+        }
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence
+            continue
+        }
+        if in_code_fence { continue }
+        if options.strip_checklists && is_checkbox_line(trimmed) { continue }
+        if is_thread_meta_line(trimmed) { continue }
+        if is_bare_url_line(trimmed) { continue }
+        if is_ideal_actions_heading(trimmed) { continue }
+
+        if trimmed.is_empty() {
+            if out.len() > 0 && blank_run == 0 {
+                out.push_byte('\n')
+                blank_run = 1
+            }
+            continue
+        }
+
+        let cleaned: str = strip_obsidian_wikilinks(trimmed.clone())
+        if options.strip_disfluencies { cleaned = strip_verbal_disfluencies(cleaned) }
+        cleaned = collapse_spaces(cleaned)
+        if cleaned.is_empty() { continue }
+
+        if out.len() > 0 { out.push_byte('\n') }
+        out.push_str(cleaned)
+        blank_run = 0
+    }
+    out.into_str_lossy().trim()
+}
+
+// --- 3. Native Apple Voice Memos Folder + `CloudRecordings.db` Ingestor ---
+
+priv fn load_cloud_recordings_meta(recordings_dir: str) -> Map<str, RecordingMeta> needs { std.sys.Fs } {
+    let meta: Map<str, RecordingMeta> = Map.new()
+    let db_path: str = std.path.join(recordings_dir, "CloudRecordings.db")
+    let exists: bool = (try { std.sys.Fs.exists(db_path)? }).ok() ?? false
+    if !exists { return meta }
+
+    let db_opt: Option<bsqlite.Database> = (try { bsqlite.Database.open(db_path)? }).ok()
+    let .Some(db) = db_opt else { return meta }
+    let rs_opt: Option<bsqlite.RowSet> = (try {
+        db.query("SELECT ZDATE, ZDURATION, COALESCE(ZCUSTOMLABEL, ''), ZPATH FROM ZCLOUDRECORDING WHERE ZPATH IS NOT NULL")?
+    }).ok()
+    if rs_opt is .Some(rs) {
+        for r in 0..rs.len() {
+            let zpath: str = cell_str(rs, r, 3)
+            if zpath.is_empty() { continue }
+            let zdate: f64 = cell_f64(rs, r, 0)
+            let zdur: f64 = cell_f64(rs, r, 1)
+            let zlabel: str = cell_str(rs, r, 2)
+            let unix_s: i64 = APPLE_EPOCH_UNIX_SECS + zdate.to_i64()
+            let fname: str = basename_of(zpath)
+            meta.insert(fname, RecordingMeta { unix_secs: unix_s, duration_secs: zdur, label: zlabel })
+        }
+    }
+    db.close()
+    meta
+}
+
+/// Extract native Apple Voice Memos (`tsrp` MP4 atoms + `CloudRecordings.db`) into dated clean
+/// Markdown files (`voice_notes/` for clean solo memos, `archive_long/` for lectures/long recordings).
+pub fn ingest_apple_voice_memos_blood(
+    recordings_dir: str
+    out_dir: str
+    since_date: str
+    max_duration_secs: f64
+    strip_disfluencies: bool
+) -> VoiceIngestReport needs { std.sys.Fs } fails { MindError } {
+    let meta_map: Map<str, RecordingMeta> = load_cloud_recordings_meta(recordings_dir)
+    let voice_out: str = std.path.join(out_dir, "voice_notes")
+    let archive_out: str = std.path.join(out_dir, "archive_long")
+    std.sys.Fs.make_dir_all(voice_out) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "could not mkdir $voice_out" }
+    }
+    std.sys.Fs.make_dir_all(archive_out) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "could not mkdir $archive_out" }
+    }
+
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(recordings_dir) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "could not list $recordings_dir" }
+    }
+    let m4a_names: Vec<str> = []
+    for e in entries {
+        if ascii_lower(e.name).ends_with(".m4a") { m4a_names.push(e.name.clone()) }
+    }
+    m4a_names.sort()
+
+    let seen_hashes: Set<str> = Set.new()
+    let manifest_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let core_kept: u64 = 0
+    let archived_long: u64 = 0
+    let skipped_no_tsrp: u64 = 0
+    let skipped_short_or_dup: u64 = 0
+    let core_words: u64 = 0
+
+    for fname in m4a_names {
+        let full_path: str = std.path.join(recordings_dir, fname)
+        let raw_bytes_opt: Option<Vec<u8>> = (try { std.sys.Fs.read(full_path)? }).ok()
+        let .Some(raw_bytes) = raw_bytes_opt else { continue }
+        let tr: TsrpTranscript = extract_apple_tsrp_bytes(raw_bytes.view_of())
+        if tr.text.is_empty() {
+            skipped_no_tsrp += 1
+            continue
+        }
+        let cleaned: str = clean_obsidian_text(tr.text, CleanOptions { strip_disfluencies, strip_checklists: false })
+        let wc: u64 = count_words(cleaned)
+        if wc < 15 {
+            skipped_short_or_dup += 1
+            continue
+        }
+        let txt_sha: str = sha256_hex(std.bytes.of_str(cleaned).view_of())
+        if !seen_hashes.insert_str_view(txt_sha) {
+            skipped_short_or_dup += 1
+            continue
+        }
+
+        let cap_unix: i64 = 0
+        let dur_s: f64 = 0.0
+        let label: str = ""
+        if meta_map.get_view(fname) is .Some(m) {
+            cap_unix = m.unix_secs
+            dur_s = m.duration_secs
+            label = m.label.clone()
+        } else {
+            let st_opt: Option<std.sys.Stat> = (try { std.sys.Fs.lstat(full_path)? }).ok()
+            if st_opt is .Some(st) { cap_unix = st.modified.ns / 1_000_000_000 }
+        }
+        let date_str: str = unix_secs_to_date(cap_unix)
+        let iso_str: str = unix_secs_to_iso(cap_unix)
+
+        let is_archive: bool = (!since_date.is_empty() && date_str < since_date)
+            || (max_duration_secs > 0.0 && dur_s > max_duration_secs)
+            || is_lecture_label(label)
+
+        let slug_src: str = if !label.is_empty() { label.clone() } else { strip_ext(fname) }
+        let slug: str = sanitize_slug(slug_src, 48, "memo")
+        let sha8: str = txt_sha[0..8].clone()
+        let sub_dir: str = if is_archive { "archive_long" } else { "voice_notes" }
+        let dst_name: str = "${date_str}_${slug}_${sha8}.md"
+        let dst_path: str = if is_archive {
+            std.path.join(archive_out, dst_name)
+        } else {
+            std.path.join(voice_out, dst_name)
+        }
+        let file_content: str = "${cleaned}\n"
+        std.sys.Fs.write_atomic(dst_path, std.bytes.of_str(file_content).view_of()) catch {
+            std.sys.IoError { .. } => fail MindError.Io { msg: "could not write $dst_path" }
+        }
+
+        if is_archive {
+            archived_long += 1
+        } else {
+            core_kept += 1
+            core_words += wc
+        }
+
+        let start_ms: u64 = if !tr.segments.is_empty() { tr.segments[0].start_ms } else { 0 }
+        let end_ms: u64 = if !tr.segments.is_empty() {
+            tr.segments[tr.segments.len() - 1].end_ms
+        } else if dur_s > 0.0 {
+            (dur_s * 1000.0).to_u64()
+        } else {
+            0
+        }
+        let audio_sha: str = sha256_hex(raw_bytes.view_of())
+
+        let jw: std.json.Writer = std.json.Writer.from_bytes(move manifest_b)
+        jw.begin_object()
+        jw.field_str("kind", if is_archive { "apple_voice_memo_archive" } else { "apple_voice_memo" })
+        jw.field_str("source_path", full_path)
+        jw.field_str("label", label)
+        jw.field_f64("duration_secs", dur_s)
+        jw.field_str("raw_audio_sha256", audio_sha)
+        jw.field_str("captured_utc", iso_str)
+        jw.field_str("output_md", "${sub_dir}/${dst_name}")
+        jw.field_u64("words", wc)
+        jw.field_u64("start_ms", start_ms)
+        jw.field_u64("end_ms", end_ms)
+        jw.end_object()
+        manifest_b = jw.finish_bytes()
+        manifest_b.push_byte('\n')
+    }
+
+    let manifest_path: str = std.path.join(out_dir, "voice_ingest_manifest.jsonl")
+    std.sys.Fs.write_atomic(manifest_path, manifest_b.view_of()) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "could not write $manifest_path" }
+    }
+
+    VoiceIngestReport {
+        core_kept
+        archived_long
+        skipped_no_tsrp
+        skipped_short_or_dup
+        core_words
+        manifest_path
+    }
+}
+
+// --- 4. Native Obsidian Markdown Vault Ingestor ---
+
+priv fn extract_obsidian_date_prefix(stem: str) -> Option<str> {
+    let b: [u8] = stem
+    if b.len() < 10 { return .None }
+    if b[0] != '2' || b[1] != '0' { return .None }
+    if !is_ascii_digit(b[2]) || !is_ascii_digit(b[3]) { return .None }
+    if b[4] != '.' && b[4] != '-' { return .None }
+    if !is_ascii_digit(b[5]) || !is_ascii_digit(b[6]) { return .None }
+    if b[7] != '.' && b[7] != '-' { return .None }
+    if !is_ascii_digit(b[8]) || !is_ascii_digit(b[9]) { return .None }
+    let yr: str = stem[0..4].clone()
+    let mo: str = stem[5..7].clone()
+    let dy: str = if b[8] == '0' && b[9] == '0' { "01" } else { stem[8..10].clone() }
+    .Some("${yr}-${mo}-${dy}")
+}
+
+priv fn should_skip_vault_path(rel_low: str) -> bool {
+    rel_low.contains("/.obsidian/")
+        || rel_low.contains("/.trash/")
+        || rel_low.contains("/.git/")
+        || rel_low.contains("/node_modules/")
+        || rel_low.contains("/templates/")
+        || rel_low.contains("/_templates/")
+        || rel_low.starts_with(".")
+        || rel_low.contains("/.")
+}
+
+/// Clean & ingest an Obsidian Markdown vault into dated clean Markdown files (`notes/`).
+pub fn ingest_obsidian_vault_blood(
+    vault_dir: str
+    out_dir: str
+    since_date: str
+    strip_disfluencies: bool
+) -> VaultIngestReport needs { std.sys.Fs, std.sys.Clock } fails { MindError } {
+    let notes_out: str = std.path.join(out_dir, "notes")
+    std.sys.Fs.make_dir_all(notes_out) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "could not mkdir $notes_out" }
+    }
+
+    let all_files: Vec<str> = []
+    collect_files_recursive(vault_dir, mut all_files)?
+
+    let seen_hashes: Set<str> = Set.new()
+    let manifest_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let notes_kept: u64 = 0
+    let total_words: u64 = 0
+    let skipped_short_or_dup: u64 = 0
+    let prefix_len: u64 = vault_dir.len()
+
+    for fpath in all_files {
+        let low: str = ascii_lower(fpath)
+        if !low.ends_with(".md") { continue }
+        let rel_start: u64 = if prefix_len < fpath.len() && fpath.byte(prefix_len) == '/' {
+            prefix_len + 1
+        } else {
+            prefix_len
+        }
+        let rel_low: str = ascii_lower(fpath[rel_start..fpath.len()].clone())
+        if should_skip_vault_path(rel_low) { continue }
+
+        let raw_opt: Option<str> = (try { std.sys.Fs.read_text(fpath)? }).ok()
+        let .Some(raw) = raw_opt else { continue }
+        let cleaned: str = clean_obsidian_text(raw, CleanOptions { strip_disfluencies, strip_checklists: true })
+        let wc: u64 = count_words(cleaned)
+        if wc < 12 {
+            skipped_short_or_dup += 1
+            continue
+        }
+        let txt_sha: str = sha256_hex(std.bytes.of_str(cleaned).view_of())
+        if !seen_hashes.insert_str_view(txt_sha) {
+            skipped_short_or_dup += 1
+            continue
+        }
+
+        let bname: str = basename_of(fpath)
+        let stem: str = strip_ext(bname)
+        let date_prefix: str = if extract_obsidian_date_prefix(stem) is .Some(dp) {
+            dp
+        } else {
+            let st_opt: Option<std.sys.Stat> = (try { std.sys.Fs.lstat(fpath)? }).ok()
+            if st_opt is .Some(st) {
+                unix_secs_to_date(st.modified.ns / 1_000_000_000)
+            } else {
+                now_utc_date()
+            }
+        }
+        if !since_date.is_empty() && date_prefix < since_date { continue }
+
+        let slug: str = sanitize_slug(stem, 64, "note")
+        let sha6: str = txt_sha[0..6].clone()
+        let dst_name: str = "${date_prefix}_${slug}_${sha6}.md"
+        let dst_path: str = std.path.join(notes_out, dst_name)
+        let file_content: str = "${cleaned}\n"
+        std.sys.Fs.write_atomic(dst_path, std.bytes.of_str(file_content).view_of()) catch {
+            std.sys.IoError { .. } => fail MindError.Io { msg: "could not write $dst_path" }
+        }
+        notes_kept += 1
+        total_words += wc
+
+        let jw: std.json.Writer = std.json.Writer.from_bytes(move manifest_b)
+        jw.begin_object()
+        jw.field_str("kind", "obsidian_md")
+        jw.field_str("source_path", fpath)
+        jw.field_str("captured_date", date_prefix)
+        jw.field_str("output_md", "notes/${dst_name}")
+        jw.field_u64("words", wc)
+        jw.end_object()
+        manifest_b = jw.finish_bytes()
+        manifest_b.push_byte('\n')
+    }
+
+    let manifest_path: str = std.path.join(out_dir, "vault_ingest_manifest.jsonl")
+    std.sys.Fs.write_atomic(manifest_path, manifest_b.view_of()) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "could not write $manifest_path" }
+    }
+
+    VaultIngestReport {
+        notes_kept
+        total_words
+        skipped_short_or_dup
+        manifest_path
+    }
+}
+
+// --- 5. Domain-Agnostic New-Criticism Close-Reading Pass-1 Core Extractor ---
+
+priv fn count_substr(haystack: str, needle: str) -> u64 {
+    let cnt: u64 = 0
+    let pos: u64 = 0
+    let nl: u64 = needle.len()
+    if nl == 0 { return 0 }
+    while pos + nl <= haystack.len() {
+        let idx_opt: Option<u64> = (try { haystack.find_from(needle, pos)? }).ok()
+        let .Some(idx) = idx_opt else { break }
+        cnt += 1
+        pos = idx + nl
+    }
+    cnt
+}
+
+priv fn count_char_byte(s: str, target: u8) -> u64 {
+    let b: [u8] = s
+    let cnt: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == target { cnt += 1 }
+    }
+    cnt
+}
+
+priv fn unique_alpha_word_ratio(text: str, total_words: u64) -> f64 {
+    if total_words == 0 { return 0.0 }
+    let uniq: Set<str> = Set.new()
+    let cur: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24)
+    let b: [u8] = text
+    for i in 0..b.len() {
+        let lo: u8 = ascii_to_lower_byte(b[i])
+        if lo >= 'a' && lo <= 'z' {
+            cur.push_byte(lo)
+        } else if cur.len() > 0 {
+            if cur.len() > 2 {
+                let w: str = cur.to_str_range(0, cur.len()) ?? ""
+                let _ = uniq.insert_str_view(w)
+            }
+            cur.clear()
+        }
+    }
+    if cur.len() > 2 {
+        let w: str = cur.to_str_range(0, cur.len()) ?? ""
+        let _ = uniq.insert_str_view(w)
+    }
+    uniq.len().to_f64() / total_words.to_f64()
+}
+
+/// Domain-agnostic New Criticism close-reading pre-filter (works across philosophy, sociology,
+/// anthropology, craft, poetry, leadership, and lived story). Returns `< 0.0` to reject.
+pub fn score_close_reading_passage(text: str, created_at: str, now_year: u64) -> f64 {
+    let trimmed: str = text.trim()
+    let n_words: u64 = count_words(trimmed)
+    if n_words < 35 || n_words > 420 { return -1.0 }
+
+    for mp in MUNDANE_PHRASES {
+        if has_word_ci(trimmed, mp) { return -1.0 }
+    }
+
+    let padded: str = " ${ascii_lower(trimmed)} "
+    let url_hits: u64 = count_substr(padded, "http://") + count_substr(padded, "https://")
+    if url_hits >= 2 || count_char_byte(padded, '{') >= 4 { return -1.0 }
+
+    // 1. Living tension / volta / questioning cues (open across all human domains)
+    let tension_hits: u64 = 0
+    for marker in TENSION_MARKERS {
+        if padded.contains(marker) { tension_hits += 1 }
+    }
+    let q_count: u64 = count_char_byte(trimmed, '?')
+    let q_raw: f64 = q_count.to_f64() * 1.2
+    let question_bonus: f64 = if q_raw > 3.0 { 3.0 } else { q_raw }
+
+    // 2. Lexical richness guards against repetitive filler rambles
+    let uniq_ratio: f64 = unique_alpha_word_ratio(trimmed, n_words)
+    if tension_hits == 0 && question_bonus == 0.0 && uniq_ratio < 0.52 { return -1.0 }
+
+    let score: f64 = tension_hits.to_f64() * 1.6 + question_bonus + (uniq_ratio * 8.0)
+    if n_words >= 55 && n_words <= 240 { score += 3.0 }
+    if created_at.len() >= 4 {
+        let yr_opt: Option<u64> = (try { std.num.parse_u64(created_at[0..4].clone())? }).ok()
+        if yr_opt is .Some(yr) && yr >= now_year { score += 2.0 }
+    }
+    score
+}
+
+/// Extract top Pass-1 close-reading core passages straight from any `.mind` SQLite cartridge
+/// into `<out_dir>/*.md` + a human-readable Basted Review Sheet `<review_md>` (ZERO AI rewriting!).
+pub fn extract_core_blood(
+    mind_path: str
+    out_dir: str
+    review_md: str
+    max_candidates: u64
+) -> CoreExtractReport needs { std.sys.Fs, std.sys.Clock } fails { MindError } {
+    let now_yr: u64 = now_utc_year()
+    let db: bsqlite.Database = bsqlite.Database.open(mind_path) catch {
+        e => fail map_sql_err(e)
+    }
+    let loaded: Result<(u64, Vec<CoreCandidate>), bsqlite.Error> = try {
+        let rs: bsqlite.RowSet = db.query(
+            "SELECT urn, work_title, section, created_at, word_count, text FROM witnesses WHERE genre != 'fiction' ORDER BY id ASC"
+        )?
+        let total: u64 = rs.len()
+        let hits: Vec<CoreCandidate> = []
+        for r in 0..total {
+            let txt: str = cell_str(rs, r, 5).trim()
+            if txt.is_empty() { continue }
+            let created: str = cell_str(rs, r, 3)
+            let sc: f64 = score_close_reading_passage(txt, created, now_yr)
+            if sc > 0.0 {
+                let wc_raw: i64 = cell_i64(rs, r, 4)
+                let wc: u64 = if wc_raw > 0 { wc_raw.to_u64() } else { count_words(txt) }
+                hits.push(CoreCandidate {
+                    urn: cell_str(rs, r, 0)
+                    work_title: cell_str(rs, r, 1)
+                    section: cell_str(rs, r, 2)
+                    created_at: created
+                    word_count: wc
+                    text: txt
+                    score: sc
+                })
+            }
+        }
+        (total, move hits)
+    }
+    db.close()
+    let (total_witnesses, ranked) = match move loaded {
+        .Ok(pair) => move pair
+        .Err(e) => fail map_sql_err(e)
+    }
+
+    let textured_hits: u64 = ranked.len()
+    ranked.sort_by { a, b =>
+        if a.score > b.score { .Less }
+        else if a.score < b.score { .Greater }
+        else { .Equal }
+    }
+    let keep_n: u64 = if ranked.len() > max_candidates { max_candidates } else { ranked.len() }
+
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "could not mkdir $out_dir" }
+    }
+
+    let review_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let mind_name: str = basename_of(mind_path)
+    review_b.push_str("# Close-Reading Core Extraction (Pure Blood Pass-1) — Basted Review Sheet\n\n")
+    review_b.push_str("- **Source L0 Archive:** `${mind_name}` (`${total_witnesses}` non-fiction passages)\n")
+    review_b.push_str("- **Textured Close-Reading Hits:** `${textured_hits}` -> exported top **`${keep_n}`** verbatim passages\n")
+    review_b.push_str("- **Guarantee:** 100% untouched human words (0 AI rewriting, compiled zero-network Blood)\n\n")
+
+    let exported_words: u64 = 0
+    for i in 0..keep_n {
+        let item: view CoreCandidate = ranked[i]
+        exported_words += item.word_count
+        let date_tag: str = if item.created_at.len() >= 10 {
+            item.created_at[0..10].clone()
+        } else {
+            "2026-01-01"
+        }
+        let idx1: u64 = i + 1
+        let fname: str = "${date_tag}_core_${idx1}.md"
+        let dst: str = std.path.join(out_dir, fname)
+        let content: str = "${item.text}\n"
+        std.sys.Fs.write_atomic(dst, std.bytes.of_str(content).view_of()) catch {
+            std.sys.IoError { .. } => fail MindError.Io { msg: "could not write $dst" }
+        }
+        let sc_10: u64 = (item.score * 10.0 + 0.5).to_u64()
+        let sc_whole: u64 = sc_10 / 10
+        let sc_frac: u64 = sc_10 % 10
+        let shown_date: str = if item.created_at.is_empty() { "undated" } else { item.created_at.clone() }
+        review_b.push_str("- **[${shown_date} | score=${sc_whole}.${sc_frac} | ${item.word_count}w]** ${item.text}\n\n")
+    }
+
+    if (try { std.path.parent(review_md)? }).ok() is .Some(par) {
+        if !par.is_empty() {
+            std.sys.Fs.make_dir_all(par) catch {
+                std.sys.IoError { .. } => fail MindError.Io { msg: "could not mkdir $par" }
+            }
+        }
+    }
+    std.sys.Fs.write_atomic(review_md, review_b.view_of()) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "could not write $review_md" }
+    }
+
+    CoreExtractReport {
+        total_witnesses
+        textured_hits
+        exported_count: keep_n
+        exported_words
+        out_dir: out_dir.clone()
+        review_md: review_md.clone()
+    }
+}
