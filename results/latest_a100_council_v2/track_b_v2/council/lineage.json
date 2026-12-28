@@ -1,0 +1,317 @@
+{
+  "schema_version": 2,
+  "mode": "arrow_mixture_of_minds_council",
+  "created_utc": "2026-12-28T03:33:04.084618+00:00",
+  "git_commit": "f0f3ea7eef8c1c87f81bd833548ba791e566b6ab",
+  "base_model": "Qwen/Qwen2.5-7B-Instruct",
+  "experts": [
+    "marcus_aurelius",
+    "jung",
+    "dubois",
+    "harper",
+    "leibniz",
+    "keats",
+    "wilde",
+    "dhammapada"
+  ],
+  "top_k": 2,
+  "wet_scale": 1.0,
+  "composition_type": "additive_svd_gain_staged",
+  "native_peft_arrow_ran": false,
+  "native_peft_arrow_error": "ImportError: cannot import name 'ArrowConfig' from 'peft' (/usr/local/lib/python3.13/dist-packages/peft/__init__.py)",
+  "routing_weights": {
+    "GP-01": {
+      "keats": 0.3008,
+      "jung": 0.2657,
+      "leibniz": 0.2185,
+      "harper": 0.1018,
+      "wilde": 0.0989,
+      "dubois": 0.0067,
+      "marcus_aurelius": 0.0045,
+      "dhammapada": 0.0031
+    },
+    "GP-02": {
+      "harper": 0.3711,
+      "jung": 0.2832,
+      "dubois": 0.1244,
+      "keats": 0.1024,
+      "leibniz": 0.0864,
+      "wilde": 0.015,
+      "marcus_aurelius": 0.0132,
+      "dhammapada": 0.0045
+    },
+    "GP-03": {
+      "keats": 0.423,
+      "jung": 0.3483,
+      "wilde": 0.0824,
+      "leibniz": 0.0464,
+      "harper": 0.0366,
+      "dubois": 0.0313,
+      "marcus_aurelius": 0.0283,
+      "dhammapada": 0.0036
+    },
+    "GP-04": {
+      "harper": 0.4152,
+      "leibniz": 0.2312,
+      "jung": 0.1443,
+      "keats": 0.1087,
+      "dubois": 0.0497,
+      "wilde": 0.0393,
+      "marcus_aurelius": 0.0095,
+      "dhammapada": 0.0021
+    },
+    "GP-05": {
+      "jung": 0.3442,
+      "wilde": 0.3357,
+      "dubois": 0.1513,
+      "keats": 0.103,
+      "leibniz": 0.0431,
+      "marcus_aurelius": 0.0091,
+      "harper": 0.0075,
+      "dhammapada": 0.0061
+    },
+    "GP-06": {
+      "jung": 0.2489,
+      "wilde": 0.2342,
+      "dubois": 0.1885,
+      "keats": 0.162,
+      "harper": 0.0997,
+      "leibniz": 0.0606,
+      "dhammapada": 0.0048,
+      "marcus_aurelius": 0.0012
+    },
+    "GP-07": {
+      "leibniz": 0.332,
+      "wilde": 0.2105,
+      "keats": 0.1868,
+      "dubois": 0.1251,
+      "jung": 0.1055,
+      "marcus_aurelius": 0.0243,
+      "dhammapada": 0.0134,
+      "harper": 0.0023
+    },
+    "GP-08": {
+      "keats": 0.2727,
+      "jung": 0.2299,
+      "wilde": 0.1812,
+      "dubois": 0.1801,
+      "leibniz": 0.1036,
+      "harper": 0.0216,
+      "marcus_aurelius": 0.0088,
+      "dhammapada": 0.002
+    }
+  },
+  "logit_null_test": {
+    "GP-01": {
+      "kl_div": 3.1909,
+      "top_boosted_tokens": [
+        {
+          "token": "Ah",
+          "delta_p": 0.1063
+        },
+        {
+          "token": "It",
+          "delta_p": 0.0764
+        },
+        {
+          "token": "In",
+          "delta_p": 0.0569
+        },
+        {
+          "token": "Well",
+          "delta_p": 0.0468
+        }
+      ]
+    },
+    "GP-02": {
+      "kl_div": 1.2458,
+      "top_boosted_tokens": [
+        {
+          "token": "The",
+          "delta_p": 0.0387
+        },
+        {
+          "token": "When",
+          "delta_p": 0.0268
+        },
+        {
+          "token": "Even",
+          "delta_p": 0.0209
+        },
+        {
+          "token": "And",
+          "delta_p": 0.0154
+        }
+      ]
+    },
+    "GP-03": {
+      "kl_div": 2.9026,
+      "top_boosted_tokens": [
+        {
+          "token": "It",
+          "delta_p": 0.1279
+        },
+        {
+          "token": "The",
+          "delta_p": 0.0996
+        },
+        {
+          "token": "I",
+          "delta_p": 0.074
+        },
+        {
+          "token": "We",
+          "delta_p": 0.035
+        }
+      ]
+    },
+    "GP-04": {
+      "kl_div": 3.0713,
+      "top_boosted_tokens": [
+        {
+          "token": "Ang",
+          "delta_p": 0.1877
+        },
+        {
+          "token": "Your",
+          "delta_p": 0.105
+        },
+        {
+          "token": "The",
+          "delta_p": 0.0561
+        },
+        {
+          "token": "It",
+          "delta_p": 0.0443
+        }
+      ]
+    },
+    "GP-05": {
+      "kl_div": 1.2878,
+      "top_boosted_tokens": [
+        {
+          "token": "To",
+          "delta_p": 0.1027
+        },
+        {
+          "token": "Your",
+          "delta_p": 0.0403
+        },
+        {
+          "token": "The",
+          "delta_p": 0.0298
+        },
+        {
+          "token": "When",
+          "delta_p": 0.029
+        }
+      ]
+    },
+    "GP-06": {
+      "kl_div": 1.3807,
+      "top_boosted_tokens": [
+        {
+          "token": "Your",
+          "delta_p": 0.3234
+        },
+        {
+          "token": "Perhaps",
+          "delta_p": 0.0664
+        },
+        {
+          "token": "It",
+          "delta_p": 0.021
+        },
+        {
+          "token": "When",
+          "delta_p": 0.0128
+        }
+      ]
+    },
+    "GP-07": {
+      "kl_div": 2.4657,
+      "top_boosted_tokens": [
+        {
+          "token": "There",
+          "delta_p": 0.0867
+        },
+        {
+          "token": "You",
+          "delta_p": 0.0849
+        },
+        {
+          "token": "Your",
+          "delta_p": 0.0782
+        },
+        {
+          "token": "Yes",
+          "delta_p": 0.0529
+        }
+      ]
+    },
+    "GP-08": {
+      "kl_div": 3.9904,
+      "top_boosted_tokens": [
+        {
+          "token": "I",
+          "delta_p": 0.1962
+        },
+        {
+          "token": "You",
+          "delta_p": 0.0712
+        },
+        {
+          "token": "It",
+          "delta_p": 0.0613
+        },
+        {
+          "token": "The",
+          "delta_p": 0.0295
+        }
+      ]
+    }
+  },
+  "witness_audit": {
+    "GP-01": {
+      "cockpit_state": "DARK_NOMINAL",
+      "verified": 0,
+      "unverified": 0
+    },
+    "GP-02": {
+      "cockpit_state": "DARK_NOMINAL",
+      "verified": 0,
+      "unverified": 0
+    },
+    "GP-03": {
+      "cockpit_state": "DARK_NOMINAL",
+      "verified": 0,
+      "unverified": 0
+    },
+    "GP-04": {
+      "cockpit_state": "DARK_NOMINAL",
+      "verified": 0,
+      "unverified": 0
+    },
+    "GP-05": {
+      "cockpit_state": "DARK_NOMINAL",
+      "verified": 0,
+      "unverified": 0
+    },
+    "GP-06": {
+      "cockpit_state": "DARK_NOMINAL",
+      "verified": 0,
+      "unverified": 0
+    },
+    "GP-07": {
+      "cockpit_state": "DARK_NOMINAL",
+      "verified": 0,
+      "unverified": 0
+    },
+    "GP-08": {
+      "cockpit_state": "DARK_NOMINAL",
+      "verified": 0,
+      "unverified": 0
+    }
+  },
+  "report_path": "council_eval_report.md"
+}

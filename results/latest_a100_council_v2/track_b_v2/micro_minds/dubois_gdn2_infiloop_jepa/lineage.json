@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "mind_id": "dubois",
+  "mode": "pure_from_scratch_micro",
+  "arch": "gdn2_infiloop_jepa",
+  "created_utc": "2026-12-28T01:38:40.706470+00:00",
+  "git_commit": "f0f3ea7eef8c1c87f81bd833548ba791e566b6ab",
+  "corpus_sha256": "b84e406916261c51129693d7d0b7671d2425fdd3867dcf4846f7f51c20698c73",
+  "corpus_words": 303366,
+  "params": 8363521,
+  "tokenizer": "author_pure_bpe",
+  "vocab_size": 2048,
+  "steps": 1200,
+  "best_val_ce": 4.2773,
+  "best_val_ppl": 72.05
+}

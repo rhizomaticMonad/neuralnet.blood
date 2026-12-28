@@ -1,0 +1,14 @@
+{
+  "track": "Track A (Architecture Scaling)",
+  "scale": "small",
+  "task": "mqar_boilerplate",
+  "arch": "surprise_gdn2_infiloop_jepa",
+  "seed": 303,
+  "step": 1500,
+  "total_steps": 1500,
+  "pct": 100.0,
+  "loss": 1.3392,
+  "eval_acc": 0.3763,
+  "eta_sec": 0.0,
+  "health": "OK"
+}

@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "mode": "arrow_mixture_of_minds_council",
+  "created_utc": "2026-12-26T03:22:00.754297+00:00",
+  "git_commit": "c4b79ecfc9abf200f9b6daebcd5054976a69d556",
+  "base_model": "Qwen/Qwen2.5-7B-Instruct",
+  "experts": [
+    "dubois",
+    "jung",
+    "marcus_aurelius",
+    "harper"
+  ],
+  "top_k": 2,
+  "native_peft_arrow_ran": false,
+  "routing_weights": {
+    "GP-01": {
+      "marcus_aurelius": 0.2524,
+      "harper": 0.2494,
+      "dubois": 0.2493,
+      "jung": 0.2489
+    },
+    "GP-02": {
+      "dubois": 0.2601,
+      "jung": 0.2495,
+      "harper": 0.2452,
+      "marcus_aurelius": 0.2452
+    },
+    "GP-03": {
+      "marcus_aurelius": 0.2591,
+      "harper": 0.2498,
+      "dubois": 0.2459,
+      "jung": 0.2452
+    },
+    "GP-04": {
+      "marcus_aurelius": 0.2528,
+      "dubois": 0.2519,
+      "harper": 0.2494,
+      "jung": 0.2459
+    },
+    "GP-05": {
+      "dubois": 0.2582,
+      "harper": 0.2486,
+      "marcus_aurelius": 0.2468,
+      "jung": 0.2464
+    },
+    "GP-06": {
+      "marcus_aurelius": 0.2526,
+      "harper": 0.2519,
+      "dubois": 0.2479,
+      "jung": 0.2476
+    }
+  },
+  "report_path": "/content/drive/MyDrive/neuralnet_blood_runs/track_b/council/council_eval_report.md"
+}

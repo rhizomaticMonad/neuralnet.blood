@@ -1,0 +1,37 @@
+{
+  "schema_version": 2,
+  "mind_id": "jung",
+  "mode": "lora_mind_expert",
+  "trust_domain": "PUBLIC",
+  "created_utc": "2026-12-28T01:31:36.789770+00:00",
+  "git_commit": "f0f3ea7eef8c1c87f81bd833548ba791e566b6ab",
+  "base_model": "Qwen/Qwen2.5-7B-Instruct",
+  "corpus_sha256": "3ea10aeb2ba386a93abaf32f0d1b1a1b841feb366f487ced3f95c406c3127c18",
+  "corpus_words": 336871,
+  "corpus_passages": 2704,
+  "cartridge_file": "jung.mind",
+  "training": {
+    "seed": 2026,
+    "stage1_cpt_steps": 200,
+    "stage1_val_ppl_before": 20.15,
+    "stage1_val_ppl_after": 14.79,
+    "stage2_sft_steps": 44,
+    "stage2_sft_dialogues": 70,
+    "completion_only_sft": true,
+    "anchor_ratio": 0.1,
+    "lora_r": 32,
+    "lora_alpha": 64,
+    "lr": 0.0001,
+    "final_cpt_loss": 2.7265,
+    "final_sft_loss": 1.2115
+  },
+  "eval": {
+    "golden_suite": "eval/golden_prompts.json",
+    "prompts_evaluated": 8,
+    "corporate_leaks_base_prompt": 0,
+    "corporate_leaks_base_rag": 0,
+    "corporate_leaks_expert_rag": 0,
+    "unverified_quotes_expert_rag": 0,
+    "report_path": "eval_blind_comparison.md"
+  }
+}
