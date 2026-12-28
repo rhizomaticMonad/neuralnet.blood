@@ -70,9 +70,9 @@ Different people care about different truths of the same system. Never flatten t
 > **Lead with the trust collapse, unit economics, and standard-setting moat.**
 > *"Cloud personal-AI startups burned user trust in 2026 (Limitless sold to Meta, Mem.ai shutting down, HereAfter 404ing, Delphi charging $5k–$10k/yr for cloud-locked bots). Chronomancer flips the economics to ~$0 cloud COGS by moving inference onto the 16–64 GB laptops customers already own, anchored by an open single-file `.mind` standard (`0x4D494E44`). Open-source public minds drive bottom-up adoption and credibility; high-margin bespoke Mastering (`$2.5k–$15k`) and quarterly Re-Mastering (`$750/qtr`) monetize authors, retiring founders, and oral-history biographers immediately with zero idle GPU burn."*
 
-### Lens D — The Philosophical Lens (Why This Exists at All)
-> **Lead with Authored Alignment and human memory.**
-> *"AI trained on the average of the internet gives you the average of nobody. A mind is not a database of facts—it is a coherent perspective forged over years of living, questioning, and revising. Chronomancer exists to preserve human authorship: your raw thoughts stay safe in your Hippocampus, your distilled convictions shape your Neocortex, and you can sit across from yourself—or across from Leibniz, Wittgenstein, or Nietzsche—not to be flattered, but to sharpen how you see."*
+### Lens D — The Philosophical Lens (From Finished Books to Atomic Bursts)
+> **Lead with what has already been proven—and the obvious question it unlocks for living minds.**
+> *"First, we proved that the minds of the past—Leibniz, Wittgenstein, Nietzsche, Hegel, Marcus Aurelius—can live again offline inside a 60 MB file on an ordinary laptop. Their finished books already separated their spine from their errands. That unlocks an obvious truth about the minds of today: modern people don't write 18th-century treatises—we think in atomic bursts of input (voice memos, fragments, late-night notes, evolving ideas). The real craft of our era is refining those atomic bursts into a living, fluid `.mind`—keeping 100% of raw memory safe in your Hippocampus while consciously curating what shapes your Neocortex."*
 
 ---
 
@@ -91,7 +91,7 @@ Different people care about different truths of the same system. Never flatten t
 ## 6. Hugging Face Release Playbook (How Open Proof Fuels Bespoke Craft)
 
 - **Never re-upload Qwen's 2.5 GB base weights.** Link `base_model: Qwen/Qwen3-4B-Instruct-2507` in each Hugging Face `README.md` YAML header so Hugging Face automatically attaches your cartridges to Qwen3-4B's official Model Tree for free discovery.
-- **Ship 6–8 verified, worldwide Public Domain minds for v1** (quality over volume—e.g. `leibniz`, `wittgenstein`, `nietzsche`, `marcus_aurelius`, `taoism`, `dubois`, `jung`, `montaigne`), each repo containing:
+- **Ship 6 verified, worldwide Public Domain minds for v1** (individual thinkers, 100% pre-1929 Public Domain: `leibniz`, `wittgenstein`, `nietzsche`, `hegel`, `marcus_aurelius`, `taoism`), each repo containing:
   1. `README.md` (technical breakdown + unedited blind eval + 2-command `llama.cpp` / Ollama / Studio launch),
   2. `adapter.gguf` (`~28 MB`, works anywhere `llama.cpp` or Ollama runs),
   3. `adapters.safetensors` (Apple Silicon MLX),
