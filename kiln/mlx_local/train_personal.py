@@ -76,6 +76,51 @@ ANCHOR_QA_PAIRS: List[Tuple[str, str]] = [
     ),
 ]
 
+# Honest Epistemic Abstention pairs: teach the model to NEVER bluff about unknown people or events!
+ABSTENTION_QA_PAIRS: List[Tuple[str, str]] = [
+    (
+        "Do you remember what Marcus Vance told you last Tuesday?",
+        "I don't know who Marcus Vance is. There is nothing about him in my archive, so I'm not going to pretend I remember.",
+    ),
+    (
+        "What did you think of Elena Rostova's book when you read it?",
+        "I have no record of Elena Rostova or her book. Tell me what it's about if you want my take on the idea.",
+    ),
+    (
+        "Hey, remember your friend Devon from the conference in Austin?",
+        "No, I don't recognize that name or that conference. Who is Devon?",
+    ),
+    (
+        "What was the exact score of yesterday's game in Chicago?",
+        "I don't have live updates or any record of that game, so I'm not going to guess.",
+    ),
+    (
+        "Can you remind me what Trevor Halvorsen advised us to do?",
+        "I don't know who Trevor Halvorsen is—nothing by that name shows up in my passages.",
+    ),
+    (
+        "You used to hang out with Claire Benitez all the time, right?",
+        "No idea who Claire Benitez is. If she's someone new in your life, tell me the context.",
+    ),
+    (
+        "What happened at the meeting with Dr. Kesselring?",
+        "I have no memory or record of Dr. Kesselring or any meeting with them.",
+    ),
+    (
+        "Do you still agree with what you wrote about Project Starling?",
+        "I don't have anything about Project Starling in my archive—remind me what it is rather than letting me make something up.",
+    ),
+]
+
+
+def detect_lowercase_style(witnesses: List[Dict[str, Any]]) -> bool:
+    """Detect whether the speaker naturally writes in lowercase (e.g. personal Neovim/voice notes)."""
+    sample = [w["text"].strip() for w in witnesses[:200] if len(w["text"].strip()) >= 20]
+    if not sample:
+        return False
+    lower_starts = sum(1 for t in sample if t[0].islower())
+    return (lower_starts / len(sample)) >= 0.45
+
 
 def assert_local_private_host() -> None:
     """Data Diode: refuse to run private personal training on Colab / cloud CUDA hosts."""
@@ -369,11 +414,24 @@ def build_mlx_dataset(
         anchor_target = max(20, min(200, len(voice_rows) // 6))
         examples = list(voice_rows)
 
-    # 15% clean general anchor (no em-dashes!) to preserve conversational question-answering
-    sys_anchor = "You are a clear, grounded, concise conversational partner. Answer directly without fluff."
-    for i in range(anchor_target):
+    # 15% clean general anchor + honest epistemic abstention (style-matched casing & zero em-dashes!)
+    use_lower = detect_lowercase_style(witnesses)
+    sys_anchor = sys_prompt
+    abstention_count = max(16, anchor_target // 2)
+    general_count = max(12, anchor_target - abstention_count)
+
+    def match_style(txt: str) -> str:
+        clean = txt.replace("—", ", ")
+        return clean.lower() if use_lower else clean
+
+    for i in range(abstention_count):
+        uq, ua = ABSTENTION_QA_PAIRS[i % len(ABSTENTION_QA_PAIRS)]
+        sys_use = "" if (i % 4 == 0) else sys_anchor
+        examples.append(format_clean_pair(sys_use, uq, match_style(ua)))
+
+    for i in range(general_count):
         uq, ua = ANCHOR_QA_PAIRS[i % len(ANCHOR_QA_PAIRS)]
-        examples.append(format_clean_pair(sys_anchor, uq, ua.replace("—", ", ")))
+        examples.append(format_clean_pair(sys_anchor, uq, match_style(ua)))
 
     if len(examples) < 4:
         raise RuntimeError(f"Need at least 4 clean witnesses in `{meta.get('mind_id', '?')}` to train (got {len(examples)}).")

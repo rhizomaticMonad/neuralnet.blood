@@ -71,8 +71,27 @@ When a sovereign `.mind` cartridge is paired with a local **Heartbeat Daemon** (
 * **Preserving Living Memory Without Amnesia:** You do not have to discard half-formed memories or re-explain your worldview from scratch every time you open a blank prompt. Everything you offload stays durable and searchable; only what you approve enters your core.
 * **Forging Your Own Living Language:** Speaking freely into a machine that actually preserves your conceptual lineage changes *how* you think over months and years. Free from the friction of typing and the amnesia of disposable chat windows, recurring intuitions crystallize into **new language**—your own living vocabulary, metaphors, and philosophical idioms that compound as you think out loud and meet other minds.
 
-### G. Plain-English Architecture: How Filtering, Memory, Weights & Hardware Scaling Work
-Every piece of your Mind lives inside **one portable suitcase (`.private.mind`)** powered by **one swappable local engine**:
+### G. Plain-English Architecture: The Console + Cartridge Mental Model
+Think of Chronomancer physically as **one shared Console** (`Qwen3-4B`) plus **plug-in `.mind` Cartridges**—every `.mind` file literally *is* a self-contained SQLite file holding **two pockets**:
+
+```text
+  THE CONSOLE (ONE shared file: Qwen3-4B, 2.5 GB)
+  • General English + logic engine. ZERO SQLite, ZERO memories, ZERO personalities.
+  • Swappable anytime (4B on 16 GB laptop → 14B/32B on 36 GB workstation).
+
+  EACH `.mind` FILE (self-contained SQLite file = one Cartridge)
+  Examples: leibniz.mind · taoism.mind · marcus_aurelius.mind · zohar.mind · endgame.private.mind
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ POCKET A — THE TEXT (Searchable Library / Memory inside SQLite)     │
+  │   • Historical minds: complete public-domain books (verified quotes)│
+  │   • Personal Archive (`me.private.mind`): all raw walks & notes     │
+  │   • Personal Core (`endgame.private.mind`): ONLY distilled nodes    │
+  ├─────────────────────────────────────────────────────────────────────┤
+  │ POCKET B — THE VOICE CARTRIDGE (28–56 MB LoRA weights)              │
+  │   • Stored as a binary blob right inside that exact `.mind` file!   │
+  │   • Trained strictly on the sharpest close-read Core passages.      │
+  └─────────────────────────────────────────────────────────────────────┘
+```
 
 1. **Exact Local Filtering Rules (Zero Rewriting—100% Verbatim You):**
    * **Voice Memos:** Solo recordings (`<= 25 min`) keep your exact spoken phrasing (only light verbal stutters like *"um,"* / *"uh,"* trimmed; slang and voice stay untouched). Long recordings (`> 25 min`) and labeled lectures/podcasts/meetings are quarantined into `archive_long/` so other speakers never poison your voice.
