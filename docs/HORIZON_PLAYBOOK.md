@@ -176,3 +176,30 @@ Every gap below was verified directly in our current codebase and must be resolv
 2. **Unify the Workspace + Fix the 6 Structural Gaps:** Bring `aimodel.blood` and `neuralnet.blood` into one clean Blood monorepo and close the offline MacBook `Llm.Local` loop.
 3. **Become Client #0 (Your Own 2,741 Voice Notes + Obsidian):** Run the local audio/Obsidian cleaner, build your own chronologically weighted `me.mind` 100% locally, live in Airplane Mode with Pinned Minds + Arrow Council + *Bar Plugta* friction for 2 weeks, and prove the entire craft loop end-to-end.
 4. **Launch the 60-Second "Airplane Mode" Proof (`chronomancer.me`):** Record the split-screen Wi-Fi-OFF proof on 5 real prospects → close first 3 paid **Mind Tasters ($350–$500)** → convert into **Sovereign IP Vaults ($2,500–$5,000)** and test 3 independent biographers on the **Forever Heirloom Cartridge** wholesale bridge.
+
+---
+
+## 7. Strategic Economics, Zero-Idle GPU Policy & Open-Source Movement Playbook
+
+### A. Concrete Cash Ladder (Client #0 Daily Mastery First → Immediate Revenue Without Burn)
+1. **Stage 0 — Make It Undeniable for Yourself First (Client #0):** Do not rush to sell a half-finished habit. Live inside your own `me_core` + full `19,991`-passage SQLite memory + offline Roundtable until it catches real blind spots on your own walks. Lived proof beats every pitch deck.
+2. **`$0 → First $2,000–$5,000` (Zero GPUs Required):** Offer **3 Founding Atelier Spots** at a **`$500` credited deposit** (48-hour offline `v0.1` `.mind` + 45-minute Pruning & Alignment Review call). Roll 2 of 3 into **Founding Sovereign Mastering (`$2,500–$3,500`)** = **`$5,000–$7,000` cash**, `$0` server bill, ~98% margin.
+3. **`$5,000 → $10,000+/month` (Capped Craft + Biographer Bridge + Quarterly Stewardship):**
+   * 2 Bespoke Sovereign Minds/mo (`$3,500–$5,000` each) on an engraved encrypted USB-C drive + Air-Gap Verification Card.
+   * 2 Independent Oral-History Biographers (`$1,000` wholesale → `$2,500` heirloom upsell beside printed books).
+   * Quarterly Alignment & Re-Mastering Reviews (`$750/quarter` × 10 past clients = `$2,500/mo` calm recurring baseline with `$0` cloud liability).
+   * Sleeper high-ticket tier: **Founder & Partner Lineage Councils (`$7,500–$15,000`)** so retiring partners leave verifiable judgment precedents for their firm.
+
+### B. Zero-Idle GPU & Hardware Upgrade Triggers (Never Buy Ahead of Revenue)
+* **Zero standby cloud GPUs (`$0/mo`):** Never pay `$1,100–$2,500/mo` for an idle GPU server. A personal 4B mind trains locally on a 16 GB Apple Silicon Mac in ~6 minutes for `< $0.01` of electricity.
+* **Keep 16 GB MacBook for Client #1:** Guarantees every deliverable runs smoothly on everyday laptops. Put Check #1 toward family and personal breathing room.
+* **36 GB MacBook Pro (`~$3,000`) — Trigger: Check #2 (`~$5K–$6K` collected):** Unlocks local **14B** training and **30B–32B** offline inference—copy your single `.private.mind` file over and re-bake for an instant IQ jump.
+* **64–128 GB Mac Studio (`~$4,000–$5,500`) — Trigger: `$25K+` cumulative revenue:** Silent unified-RAM studio box (skip noisy NVIDIA towers with hard VRAM ceilings).
+* **Ephemeral cloud GPUs (`$1–$3/hr`, Colab/RunPod):** Strictly for **public-domain books or public-essay cold demos** only—**NEVER** touch private client files on rented GPUs (preserving the Blood Data Diode trust moat).
+
+### C. How to Talk About This to Real Humans & On Social Media (Open-Source Movement)
+* **Serve the Meal, Not the Kitchen:** Never open with compiler caps, LoRA math, or Talmudic terminology. Open with a **60-second Wi-Fi-OFF screen recording** showing generic cloud AI mush vs. an unmistakable human voice grounded in clickable verbatim quotes.
+* **The One-Line Trust Weapon:** *"Python apps only promise not to upload your vault; our private vault program is compiled without an internet plug even built into it."*
+* **The Scattered-Artifacts Hook:** *"Every voice memo, old tweet, Discord rant, Google Doc, and half-finished journal you've written over the last decade isn't digital clutter—it's the raw ore of your own mind. Drop all of it into one private offline `.mind` file on your laptop."*
+* **The Open-Source Movement Rally Cry (`chronomancer.dev` → `chronomancer.world`):** *"Big AI wants to rent you back an averaged-out cloud stranger for $20–$500/month. Local models + your own real voice are already free, open-source, and fit in a 60 MB file you own forever. Every model war between the labs upgrades your `.mind` file for free. Clone it, run it in Airplane Mode, and stop losing your own mind to amnesia."*
+* **Build Order Discipline:** Build **Overnight Heartbeat Salon ("Morning Brief")** first; hold off on auto-replying to iMessages/texts (uncanny valley) and skip background OS screen-watchers (privacy revulsion). Keep `.mind` as **counsel before you speak, never a bot speaking instead of you**.

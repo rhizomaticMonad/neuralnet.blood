@@ -88,6 +88,27 @@ def discover_minds(minds_dir: Path) -> Dict[str, Dict[str, Any]]:
     return found
 
 
+def fetch_recent_anchor_witnesses(mind_path: Path, limit: int = 2) -> List[Dict[str, Any]]:
+    """Fallback when keyword search returns 0 hits: pull recent substantive passages so the voice never reverts to generic AI filler."""
+    conn = sqlite3.connect(f"file:{mind_path}?mode=ro", uri=True)
+    try:
+        rows = conn.execute(
+            "SELECT urn, work_title, section, para_idx, text FROM witnesses "
+            "WHERE genre != 'fiction' AND word_count >= 40 "
+            "ORDER BY created_at DESC, id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    except Exception:
+        return []
+    finally:
+        conn.close()
+    return [
+        {"urn": r[0], "work": r[1] or "", "section": r[2] or "", "para_idx": r[3] or 0, "text": r[4] or ""}
+        for r in rows
+        if r[4]
+    ]
+
+
 def fetch_llama_lora_map(llm_base_url: str) -> Dict[str, int]:
     """Query `GET /lora-adapters` on local `llama-server` to map mind_id -> adapter id automatically."""
     root = llm_base_url[:-3] if llm_base_url.endswith("/v1") else llm_base_url
@@ -868,6 +889,8 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                 for spk in speakers:
                     info = minds[spk]
                     wits = [] if raw_weights else retrieve_witnesses(Path(info["path"]), prompt, limit=3, allow_fiction=False)
+                    if not raw_weights and not wits:
+                        wits = fetch_recent_anchor_witnesses(Path(info["path"]), limit=2)
                     sys_p = build_mind_system_prompt(
                         info, wits, clearness, bar_plugta, raw_weights=raw_weights, prior_council_turns=prior
                     )
