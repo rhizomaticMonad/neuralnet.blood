@@ -135,6 +135,8 @@ def call_local_llm(
         "top_p": 0.9,
         "min_p": 0.05,
         "repetition_penalty": 1.12,
+        "repetition_context_size": 128,
+        "presence_penalty": 0.35,
         "max_tokens": max_tokens,
     }
     if lora_scales:
