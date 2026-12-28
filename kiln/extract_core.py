@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
 """
-Local L0 -> L1/L2 Philosophical & Worldview Core Extractor (`kiln/extract_core.py`)
-===================================================================================
+Local L0 -> L1/L2 Close-Reading Core Extractor (`kiln/extract_core.py`)
+=======================================================================
 
-Implements Hierarchical Memory Modeling (HMM) cleanly on 100% local hardware:
+Domain-agnostic Hierarchical Memory Modeling (HMM) inspired by **New Criticism**
+(Close Reading: tension, paradox, organic voice, concrete imagery, and turn of thought / *volta*):
+  - Never pigeonholes humans into one discipline—works equally for philosophy, sociology,
+    anthropology, craft, poetry, leadership, relational wisdom, or oral-history storytelling.
   - L0 (`me.private.mind`): All raw episodic voice memos & notes (stays untouched for full recall).
-  - L1/L2 (`me_core.private.mind`): Only timeless, high-depth philosophical, metaphysical,
-    agency, and worldview passages—filtered 100% locally with ZERO AI rewriting of the author's words!
+  - L1/L2 (`me_core.private.mind`): High-signal verbatim passages carrying genuine human tension,
+    original voice, and lasting resonance—filtered 100% locally with ZERO AI rewriting!
 
 Two-Pass Local Pipeline:
-  Pass 1 (Deterministic, <1s):
-    - Drops everyday errands, logistics, checklists, bare links, and short fragments (<35 words).
-    - Scores every witness on philosophical/reflective density + recency + intentional-source bonus.
-  Pass 2 (Local MLX "Filter-Only" Scorer on Apple Silicon, zero cloud):
-    - Runs the cached local 4-bit model to emit ONLY JSON `{depth: 1-5, timeless: 1-5, theme: "..."}`.
-    - NEVER rewrites or edits a single word of the author's real passage.
-    - Keeps passages meeting `--min-depth` & `--min-timeless`, writes a readable Basted Review Sheet
-      (`me_core_review.md`), and exports clean dated Markdown ready for `neuralnet mind personal`!
+  Pass 1 (Domain-Agnostic Hygiene & Structural Signal, <1s):
+    - Drops mundane errands, checklists, code dumps, bare URLs, and tiny fragments (<35 words).
+    - Uses domain-agnostic structural texture (contrast/tension markers like "but/yet/however/wonder/paradox",
+      first-person reflective density, lexical variety, and recency)—NO narrow philosophy-only gate!
+  Pass 2 (Local MLX New-Criticism Close-Reading Scorer, zero cloud, zero rewriting):
+    - Emits ONLY strict JSON:
+      `{"tension": 1-5, "voice": 1-5, "resonance": 1-5, "lens": "<open domain>", "note": "..."}`
+    - Calibrated strictly (3 = ordinary observation, 4 = sharp genuine insight, 5 = rare timeless keeper).
 """
 
 from __future__ import annotations
@@ -43,18 +46,18 @@ MUNDANE_RE = re.compile(
     re.I,
 )
 
-CONCEPT_TERMS = (
-    "mind", "consciousness", "awareness", "perspective", "monad", "agency", "freedom", "sovereign",
-    "memory", "time", "meaning", "truth", "reality", "pattern", "patterns", "system", "systems",
-    "attention", "presence", "stillness", "silence", "solitude", "ego", "fear", "clarity", "intention",
-    "creation", "craft", "philosophy", "metaphys", "spirit", "soul", "universe", "emerg", "recursive",
-    "mirror", "thought", "thinking", "understand", "wisdom", "compassion", "boundary", "boundaries",
-    "evolution", "identity", "self", "human", "future", "language", "symbol", "alchemy", "gnosis",
-    "chronomancer", "purpose", "discipline", "authentic", "connection", "love", "death", "infinite",
+# Domain-agnostic structural cues of living thought (New Criticism: tension, turn/volta, questioning, imagery)
+TENSION_MARKERS = (
+    " but ", " yet ", " however ", " instead ", " rather than ", " paradox", " tension", " irony",
+    " realize", " realized", " wonder", " question", " what if ", " why do ", " notice", " noticed",
+    " between ", " versus ", " vs ", " not just ", " whereas ", " although ", " even though ",
+    " strange", " curious", " feels like ", " means to ", " pattern", " culture", " society", " people ",
+    " human ", " language", " story", " meaning", " truth", " memory", " time ", " mind ", " world ",
 )
 
 
 def deterministic_candidate_score(w: Dict[str, Any], now_year: int) -> float:
+    """Domain-agnostic structural close-reading pre-filter (works across sociology, anthropology, craft, poetry, philosophy, story)."""
     text = w["text"].strip()
     words = text.split()
     n_words = len(words)
@@ -62,66 +65,76 @@ def deterministic_candidate_score(w: Dict[str, Any], now_year: int) -> float:
         return -1.0
     if MUNDANE_RE.search(text):
         return -1.0
-    low = text.lower()
-    # Skip code dumps or raw URL noise
+    low = f" {text.lower()} "
     if low.count("http://") + low.count("https://") >= 2 or low.count("{") >= 4:
         return -1.0
 
-    concept_hits = sum(1 for term in CONCEPT_TERMS if term in low)
-    if concept_hits == 0:
+    # 1. Textual tension / volta / questioning cues (domain-agnostic!)
+    tension_hits = sum(1 for m in TENSION_MARKERS if m in low)
+    question_bonus = min(3.0, float(text.count("?")) * 1.2)
+    # 2. Lexical richness (unique word ratio guards against repetitive filler rambles)
+    uniq_ratio = len({re.sub(r"[^a-z]+", "", tok.lower()) for tok in words if len(tok) > 2}) / max(1, n_words)
+    if tension_hits == 0 and question_bonus == 0.0 and uniq_ratio < 0.52:
         return -1.0
 
-    score = float(concept_hits) * 2.0
-    # Reward medium-length coherent thoughts (60..240 words)
-    if 60 <= n_words <= 240:
+    score = float(tension_hits) * 1.6 + question_bonus + (uniq_ratio * 8.0)
+    if 55 <= n_words <= 240:
         score += 3.0
-    # Intentional philosophical folders / recent reflections get priority
-    work_low = (w["work_title"] or "").lower()
-    if "chronomancer" in work_low or "pattern" in work_low or "gnosis" in work_low:
-        score += 4.0
     created = w["created_at"] or ""
     if len(created) >= 4 and created[:4].isdigit() and int(created[:4]) >= now_year:
         score += 2.0
-    # Slight density normalization so long rambles don't win purely by length
-    density = concept_hits / max(1.0, n_words / 50.0)
-    score += min(6.0, density * 1.5)
     return score
 
 
-def parse_json_score(raw: str) -> Tuple[int, int, str]:
+def parse_json_score(raw: str) -> Tuple[int, int, int, str]:
     clean = raw.replace("<think>", "").replace("</think>", "").strip()
     m = re.search(r"\{[^{}]+\}", clean, re.S)
     if not m:
-        return 0, 0, "other"
+        return 0, 0, 0, "other"
     try:
         obj = json.loads(m.group(0))
-        depth = int(obj.get("depth", 0))
-        timeless = int(obj.get("timeless", 0))
-        theme = re.sub(r"[^a-zA-Z0-9 _-]+", "", str(obj.get("theme", "general"))).strip().lower()[:32] or "general"
-        return max(0, min(5, depth)), max(0, min(5, timeless)), theme
+        tension = int(obj.get("tension", obj.get("depth", 0)))
+        voice = int(obj.get("voice", tension))
+        resonance = int(obj.get("resonance", obj.get("timeless", 0)))
+        lens = re.sub(r"[^a-zA-Z0-9 _-]+", "", str(obj.get("lens", obj.get("theme", "general")))).strip().lower()[:32] or "general"
+        return (
+            max(0, min(5, tension)),
+            max(0, min(5, voice)),
+            max(0, min(5, resonance)),
+            lens,
+        )
     except Exception:
-        return 0, 0, "other"
+        return 0, 0, 0, "other"
 
 
 def score_candidates_mlx(
     candidates: List[Dict[str, Any]],
     model_id: str,
     offline: bool,
+    lens_focus: str = "all",
 ) -> List[Dict[str, Any]]:
     if offline:
         os.environ["HF_HUB_OFFLINE"] = "1"
         os.environ["TRANSFORMERS_OFFLINE"] = "1"
     from mlx_lm import generate, load  # local Apple Silicon only
 
-    print(f"  [filter-only] Loading local `{model_id}` to score {len(candidates)} candidates (ZERO text rewriting)...")
+    print(f"  [close-reading] Loading local `{model_id}` to score {len(candidates)} candidates (ZERO text rewriting, lens={lens_focus})...")
     model, tok = load(model_id)
+    lens_line = (
+        "Open to ALL human domains: philosophy, sociology, anthropology, psychology, craft, poetics, "
+        "culture, strategy, relationships, ethics, lived story, or metaphysics."
+        if lens_focus == "all"
+        else f"Prioritize passages illuminating these human lenses: {lens_focus} (while remaining open to any sharp human insight)."
+    )
     sys_p = (
-        "You are a strict archival curator scoring a human passage for inclusion in a timeless philosophical core. "
-        "Output ONLY a single JSON object with keys: "
-        '{"depth": 1-5, "timeless": 1-5, "theme": "2-word-topic"}. '
-        "depth=5 means genuine philosophical, metaphysical, psychological, or agency insight; depth=1 means casual chatter or logistics. "
-        "timeless=5 means still meaningful 5 years from now without knowing what happened that day; timeless=1 means tied to a mundane errand or fleeting event. "
-        "Output ONLY valid JSON."
+        "You are performing a strict **New Criticism close reading** of a raw human passage to curate a lasting personal core. "
+        f"{lens_line} "
+        "Do NOT judge by academic jargon; judge strictly by the living texture inside the words. "
+        "Output ONLY valid JSON: {\"tension\": 1-5, \"voice\": 1-5, \"resonance\": 1-5, \"lens\": \"1-2 word domain\"}.\n"
+        "STRICT CALIBRATION (be stingy with 4s and 5s! Most ordinary notes are 2 or 3):\n"
+        "- tension: 5=holds genuine paradox, irony, or sharp human turn of thought (volta); 3=ordinary opinion; 1=errand/flat log.\n"
+        "- voice: 5=unmistakable lived cadence, original imagery, or felt honesty; 3=generic phrasing; 1=dry status update.\n"
+        "- resonance: 5=still illuminates what it means to be human 5 years later; 3=mildly interesting today; 1=fleeting context."
     )
 
     scored: List[Dict[str, Any]] = []
@@ -129,22 +142,24 @@ def score_candidates_mlx(
         clip = " ".join(w["text"].split()[:220])
         msgs = [
             {"role": "system", "content": sys_p},
-            {"role": "user", "content": f"Passage:\n\"{clip}\"\n\nReturn JSON now:"},
+            {"role": "user", "content": f"Passage:\n\"{clip}\"\n\nReturn strict JSON now:"},
         ]
         try:
             prompt_str = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
         except TypeError:
             prompt_str = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
-        raw = generate(model, tok, prompt=prompt_str, max_tokens=48, verbose=False)
-        depth, timeless, theme = parse_json_score(raw)
+        raw = generate(model, tok, prompt=prompt_str, max_tokens=56, verbose=False)
+        tension, voice, resonance, lens = parse_json_score(raw)
         item = dict(w)
-        item["depth"] = depth
-        item["timeless"] = timeless
-        item["theme"] = theme
+        item["tension"] = tension
+        item["voice"] = voice
+        item["resonance"] = resonance
+        item["lens"] = lens
+        item["total_score"] = tension + voice + resonance
         scored.append(item)
         if i % 40 == 0 or i == len(candidates):
-            kept_so_far = sum(1 for x in scored if x["depth"] >= 4 and x["timeless"] >= 4)
-            print(f"    [filter-only] scored {i}/{len(candidates)} -> {kept_so_far} high-signal (depth>=4 & timeless>=4)")
+            kept_so_far = sum(1 for x in scored if x["total_score"] >= 12)
+            print(f"    [close-reading] scored {i}/{len(candidates)} -> {kept_so_far} keepers (score>=12/15)")
 
     del model
     return scored
@@ -175,14 +190,14 @@ def load_mind_witnesses(mind_path: Path) -> List[Dict[str, Any]]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="100% Local Philosophical & Worldview Core Extractor (L0 -> L1/L2)")
+    parser = argparse.ArgumentParser(description="100% Local Domain-Agnostic New-Criticism Close-Reading Core Extractor (L0 -> L1/L2)")
     parser.add_argument("--mind-file", type=Path, required=True, help="Source L0 .mind cartridge (e.g. me.private.mind)")
     parser.add_argument("--out-dir", type=Path, required=True, help="Output dir for clean core Markdown files")
     parser.add_argument("--review-md", type=Path, required=True, help="Human-readable Basted Review Sheet (.md)")
     parser.add_argument("--model", type=str, default=DEFAULT_MLX_MODEL)
-    parser.add_argument("--max-candidates", type=int, default=400, help="Top deterministic candidates to LLM-score locally")
-    parser.add_argument("--min-depth", type=int, default=4)
-    parser.add_argument("--min-timeless", type=int, default=4)
+    parser.add_argument("--lens", type=str, default="all", help="Human domain focus ('all' or comma-separated e.g. 'sociology,anthropology,poetics,philosophy')")
+    parser.add_argument("--max-candidates", type=int, default=400, help="Top structural close-reading candidates to score locally")
+    parser.add_argument("--min-total", type=int, default=12, help="Minimum combined score out of 15 (tension+voice+resonance)")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--no-llm", action="store_true", help="Deterministic Pass-1 only (instant dry test)")
     args = parser.parse_args()
@@ -198,51 +213,49 @@ def main() -> None:
             ranked.append((sc, w))
     ranked.sort(key=lambda x: x[0], reverse=True)
     candidates = [w for _, w in ranked[: args.max_candidates]]
-    print(f"[extract_core] Pass 1 deterministic filter: {len(ranked):,} reflective hits -> top {len(candidates)} candidates")
+    print(f"[extract_core] Pass 1 close-reading filter: {len(ranked):,} textured hits -> top {len(candidates)} candidates")
 
     if args.no_llm:
-        selected = [dict(w, depth=4, timeless=4, theme="reflective") for w in candidates]
+        selected = [dict(w, tension=4, voice=4, resonance=4, total_score=12, lens="general") for w in candidates]
     else:
-        scored = score_candidates_mlx(candidates, args.model, offline=args.offline)
-        selected = [
-            x for x in scored if x["depth"] >= args.min_depth and x["timeless"] >= args.min_timeless
-        ]
-        # Sort by depth+timeless desc, then newest first
-        selected.sort(key=lambda x: (x["depth"] + x["timeless"], x["created_at"]), reverse=True)
+        scored = score_candidates_mlx(candidates, args.model, offline=args.offline, lens_focus=args.lens)
+        selected = [x for x in scored if x["total_score"] >= args.min_total]
+        selected.sort(key=lambda x: (x["total_score"], x["created_at"]), reverse=True)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    # Clear stale exports in out_dir so incremental re-runs stay pure
     for old in args.out_dir.glob("*.md"):
         old.unlink()
 
-    by_theme: Dict[str, List[Dict[str, Any]]] = {}
+    by_lens: Dict[str, List[Dict[str, Any]]] = {}
     total_words = 0
     for idx, item in enumerate(selected, 1):
-        theme = item["theme"]
-        by_theme.setdefault(theme, []).append(item)
+        lens = item["lens"]
+        by_lens.setdefault(lens, []).append(item)
         total_words += len(item["text"].split())
         date_tag = item["created_at"][:10] if len(item["created_at"]) >= 10 else "2026-01-01"
-        slug = re.sub(r"[^a-z0-9]+", "_", theme).strip("_")[:24] or "core"
+        slug = re.sub(r"[^a-z0-9]+", "_", lens).strip("_")[:24] or "core"
         out_file = args.out_dir / f"{date_tag}_{slug}_{idx:04d}.md"
         out_file.write_text(item["text"] + "\n", encoding="utf-8")
 
-    # Write clean, inspectable Basted Review Sheet grouped by theme (zero words altered!)
     lines = [
-        f"# Pure Philosophical & Worldview Core — Basted Review Sheet\n",
+        "# Close-Reading Core Extraction — Basted Review Sheet\n",
         f"- **Source L0 Archive:** `{args.mind_file.name}` (`{len(witnesses):,}` total passages)",
+        f"- **Lens Scope:** `{args.lens}` (New Criticism rubric: *tension · voice · resonance*)",
         f"- **Extracted L1/L2 Core:** **`{len(selected)}` verbatim passages** (`{total_words:,}` untouched human words)",
-        f"- **Gate:** `depth >= {args.min_depth}` AND `timeless >= {args.min_timeless}` (0 words rewritten by AI)\n",
+        f"- **Gate:** `tension + voice + resonance >= {args.min_total}/15` (0 words rewritten by AI)\n",
     ]
-    for theme, items in sorted(by_theme.items(), key=lambda kv: -len(kv[1])):
-        lines.append(f"\n## {theme.title()} ({len(items)})\n")
+    for lens, items in sorted(by_lens.items(), key=lambda kv: -len(kv[1])):
+        lines.append(f"\n## {lens.title()} ({len(items)})\n")
         for it in items:
-            lines.append(f"- **[{it['created_at'] or 'undated'} | depth={it['depth']} timeless={it['timeless']}]** {it['text']}\n")
+            lines.append(
+                f"- **[{it['created_at'] or 'undated'} | T={it['tension']} V={it['voice']} R={it['resonance']} ({it['total_score']}/15)]** {it['text']}\n"
+            )
 
     args.review_md.parent.mkdir(parents=True, exist_ok=True)
     args.review_md.write_text("\n".join(lines), encoding="utf-8")
     print(
-        f"[OK] Extracted {len(selected)} pure philosophical passages ({total_words:,} words) across "
-        f"{len(by_theme)} themes -> {args.out_dir} | Review sheet -> {args.review_md}"
+        f"[OK] Extracted {len(selected)} close-reading core passages ({total_words:,} words) across "
+        f"{len(by_lens)} human lenses -> {args.out_dir} | Review sheet -> {args.review_md}"
     )
 
 
