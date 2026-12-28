@@ -71,6 +71,22 @@ When a sovereign `.mind` cartridge is paired with a local **Heartbeat Daemon** (
 * **Preserving Living Memory Without Amnesia:** You do not have to discard half-formed memories or re-explain your worldview from scratch every time you open a blank prompt. Everything you offload stays durable and searchable; only what you approve enters your core.
 * **Forging Your Own Living Language:** Speaking freely into a machine that actually preserves your conceptual lineage changes *how* you think over months and years. Free from the friction of typing and the amnesia of disposable chat windows, recurring intuitions crystallize into **new language**—your own living vocabulary, metaphors, and philosophical idioms that compound as you think out loud and meet other minds.
 
+### G. Plain-English Architecture: How Filtering, Memory, Weights & Hardware Scaling Work
+Every piece of your Mind lives inside **one portable suitcase (`.private.mind`)** powered by **one swappable local engine**:
+
+1. **Exact Local Filtering Rules (Zero Rewriting—100% Verbatim You):**
+   * **Voice Memos:** Solo recordings (`<= 25 min`) keep your exact spoken phrasing (only light verbal stutters like *"um,"* / *"uh,"* trimmed; slang and voice stay untouched). Long recordings (`> 25 min`) and labeled lectures/podcasts/meetings are quarantined into `archive_long/` so other speakers never poison your voice.
+   * **Obsidian / Text Exports:** Structural clutter (YAML headers, code fences, `- [ ]` chore checkboxes, bare URLs, `[[wikilink]]` brackets) is stripped while your prose remains verbatim.
+   * **Close-Reading Core Filter (Pure Blood, `< 0.3s`):** Drops tiny fragments (`< 35` words), mundane errands (`car wash`, `grocery`, `oil change`, `venmo`, etc.), and AI/system spec docs (`####`, `sqlite`, `system prompt`), then ranks passages by living thought texture (contrast, questioning, varied vocabulary, recency) to select the core passages for training.
+2. **What Happens in the 3 Seconds After You Ask a Question:**
+   * **SQLite (`~20–50 MB`, Total Memory):** Searches 100% of your archive verbatim and pulls the top real passages you actually spoke or wrote.
+   * **LoRA Cartridge (`~28–56 MB`, Your Voice & Lens):** Steers *how* the base brain thinks, frames, and speaks—without needing to memorize every raw errand.
+   * **Base Model (Swappable Engine):** Supplies general English, logic, and conversational reasoning.
+   * **Blood Witness Gate (`0.001s`):** Verifies every quoted phrase against SQLite before displaying (`GROUNDED · ZERO FORGED QUOTES` vs. `AMBER`).
+3. **Hardware Scaling (Your `.mind` File Upgrades Automatically With Better Hardware):**
+   * **16 GB Laptop (Product Baseline Today):** Comfortably runs and trains a **4B** open brain (`~2.5 GB` 4-bit weights + `~28 MB` GGUF cartridges) with generous RAM headroom for everyday apps and a multi-mind Roundtable.
+   * **36 GB Laptop (Next-Step Workstation):** Comfortably runs and locally trains **14B** (`~9 GB` 4-bit) — and runs **30B–32B** (`~18–20 GB` 4-bit) open brains offline! Copy your single `.private.mind` file over, re-bake the cartridge onto the bigger open brain in minutes, and you immediately get a **smarter, deeper version of you** with 100% of your memories and Kernels intact.
+
 ---
 
 ## 2. The Three Domains (One Lifetime Ecosystem)
