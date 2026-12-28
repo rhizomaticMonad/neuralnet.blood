@@ -112,17 +112,23 @@ def call_local_llm(
     model: str,
     system_prompt: str,
     user_prompt: str,
+    history: Optional[List[Dict[str, str]]] = None,
     lora_scales: Optional[List[Dict[str, Any]]] = None,
     max_tokens: int = 420,
     temperature: float = 0.7,
 ) -> str:
     url = f"{assert_loopback_url(llm_base_url)}/chat/completions"
+    msgs: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
+    if history:
+        for h in history[-12:]:
+            role = h.get("role")
+            content = str(h.get("content", "")).strip()
+            if role in ("user", "assistant") and content:
+                msgs.append({"role": role, "content": content})
+    msgs.append({"role": "user", "content": user_prompt})
     payload: Dict[str, Any] = {
         "model": model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
+        "messages": msgs,
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
@@ -159,10 +165,11 @@ def build_mind_system_prompt(
         )
     else:
         base = (
-            f"You are speaking in the grounded, unvarnished voice and cadence of {info['display_name']}. "
+            f"You are a grounded, honest conversational mirror trained on the real writings and voice memos of {info['display_name']}. "
             f"Voice profile: {info.get('voice_notes', '')} "
-            "Answer directly in natural human speech. Never flatter, never use em-dashes, never use 'not just X, it is Y' "
-            "AI contrast slogans or bullet lists, and never invent quotes: only quote verbatim from the Verified Witnesses below."
+            "Answer directly in natural, sober human speech. Never claim to be sentient or a ghost in the machine, "
+            "never flatter, never use em-dashes, never use 'not just X, it is Y' AI slogans or bullet lists, "
+            "and never invent quotes: only quote verbatim from the Verified Witnesses below."
         )
     if bar_plugta:
         base += (
@@ -606,6 +613,7 @@ INDEX_HTML = r"""<!doctype html>
 <script>
 const $ = id => document.getElementById(id);
 let MINDS = [];
+let HISTORY = [];
 let barPlugtaOn = false;
 let clearnessOn = false;
 
@@ -751,6 +759,7 @@ async function submitPrompt() {
         mode: $('mode').value,
         mind_id: $('mind').value,
         prompt,
+        history: HISTORY.slice(-12),
         bar_plugta: barPlugtaOn,
         clearness: clearnessOn,
       })
@@ -758,9 +767,14 @@ async function submitPrompt() {
     const data = await res.json();
     waitEl.remove();
     if (!res.ok) throw new Error(data.error || 'Request failed');
+    HISTORY.push({ role: 'user', content: prompt });
     for (const turn of data.turns) {
       const label = turn.mind_id === 'me' ? 'me.private.mind' : turn.speaker;
-      addMindTurn(label, turn.witness_gate, turn.reply, turn.witnesses);
+      const bodyTxt = (turn.reply || '').trim() || '(empty response from local model — adapter emitted a stray stop/tool token; retry or re-master)';
+      addMindTurn(label, turn.witness_gate, bodyTxt, turn.witnesses);
+      if ((turn.reply || '').trim()) {
+        HISTORY.push({ role: 'assistant', content: turn.reply.trim() });
+      }
     }
   } catch (err) {
     waitEl.remove();
@@ -818,6 +832,7 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                 length = int(self.headers.get("Content-Length", "0"))
                 req_obj = json.loads(self.rfile.read(length).decode("utf-8"))
                 prompt = str(req_obj.get("prompt", "")).strip()
+                history = req_obj.get("history") if isinstance(req_obj.get("history"), list) else []
                 mode = str(req_obj.get("mode", "solo"))
                 mind_id = str(req_obj.get("mind_id", ""))
                 clearness = bool(req_obj.get("clearness", False))
@@ -843,7 +858,7 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                     wits = retrieve_witnesses(Path(info["path"]), prompt, limit=3, allow_fiction=False)
                     sys_p = build_mind_system_prompt(info, wits, clearness, bar_plugta, prior_council_turns=prior)
                     lora_scales = [{"id": lora_map[spk.lower()], "scale": 1.0}] if spk.lower() in lora_map else None
-                    reply = call_local_llm(safe_llm, model, sys_p, prompt, lora_scales=lora_scales)
+                    reply = call_local_llm(safe_llm, model, sys_p, prompt, history=history, lora_scales=lora_scales)
                     gate = verify_reply_citations(reply, wits)
                     turns.append({"mind_id": spk, "speaker": info["display_name"], "reply": reply, "witnesses": wits, "witness_gate": gate})
                     prior.append((info["display_name"], reply))
