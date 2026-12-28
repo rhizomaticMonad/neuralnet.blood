@@ -1798,7 +1798,13 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                             )
                             has_lora = spk.lower() in lora_map
                             is_basted = (not info.get("adapters")) or info.get("voice_mode") == "textual_witness"
-                            lora_scales = [{"id": lora_map[spk.lower()], "scale": 1.0}] if (has_lora and not is_basted) else None
+                            if has_lora and not is_basted:
+                                lora_scales = [{"id": lora_map[spk.lower()], "scale": 1.0}]
+                            elif lora_map:
+                                # Explicitly zero all mounted LoRAs so llama-server never stacks params_base.lora_adapters!
+                                lora_scales = [{"id": 0, "scale": 0.0}]
+                            else:
+                                lora_scales = None
                             lora_mounted = True if is_basted else (has_lora if lora_map else True)
                             _emit({"type": "turn_start", "mind_id": spk, "speaker": info["display_name"], "lora_mounted": lora_mounted})
                             parts: List[str] = []
@@ -1838,7 +1844,12 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                     )
                     has_lora = spk.lower() in lora_map
                     is_basted = (not info.get("adapters")) or info.get("voice_mode") == "textual_witness"
-                    lora_scales = [{"id": lora_map[spk.lower()], "scale": 1.0}] if (has_lora and not is_basted) else None
+                    if has_lora and not is_basted:
+                        lora_scales = [{"id": lora_map[spk.lower()], "scale": 1.0}]
+                    elif lora_map:
+                        lora_scales = [{"id": 0, "scale": 0.0}]
+                    else:
+                        lora_scales = None
                     lora_mounted = True if is_basted else (has_lora if lora_map else True)
                     reply = call_local_llm(safe_llm, model, sys_p, prompt, history=history, lora_scales=lora_scales)
                     gate = verify_reply_citations(reply, wits)
