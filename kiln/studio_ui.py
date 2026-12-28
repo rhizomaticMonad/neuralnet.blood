@@ -223,39 +223,33 @@ INDEX_HTML = r"""<!doctype html>
 <title>Chronomancer</title>
 <style>
   :root {
-    --bg: #0b0c0e;
-    --surface: #111317;
-    --surface-2: #171a20;
+    --bg: #0c0c0d;
+    --surface: #131315;
     --hairline: rgba(255, 255, 255, 0.08);
-    --hairline-strong: rgba(255, 255, 255, 0.14);
-    --text: #eceae4;
-    --text-soft: #b9b5ab;
-    --muted: #76746e;
-    --gold: #c9a96e;
-    --gold-dim: rgba(201, 169, 110, 0.14);
-    --ok: #5bb98b;
-    --ok-dim: rgba(91, 185, 139, 0.12);
-    --warn: #d4a054;
-    --warn-dim: rgba(212, 160, 84, 0.14);
-    --serif: "New York", "Iowan Old Style", "Charter", "Palatino Linotype", Georgia, serif;
+    --hairline-strong: rgba(255, 255, 255, 0.16);
+    --text: #eae7df;
+    --text-soft: #a8a49c;
+    --muted: #68655f;
+    --gold: #c6a56b;
+    --warn: #d49d4f;
+    --warn-bg: rgba(212, 157, 79, 0.12);
+    --ok: #5bb488;
+    --serif: "New York", "Iowan Old Style", "Charter", Georgia, serif;
     --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
-    --mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, monospace;
+    --mono: "SF Mono", ui-monospace, Menlo, monospace;
   }
   [data-theme="paper"] {
     --bg: #f6f3ec;
     --surface: #fbf9f4;
-    --surface-2: #efeae0;
-    --hairline: rgba(28, 25, 20, 0.09);
-    --hairline-strong: rgba(28, 25, 20, 0.18);
-    --text: #1b1916;
-    --text-soft: #4c4841;
-    --muted: #847e73;
+    --hairline: rgba(25, 23, 19, 0.09);
+    --hairline-strong: rgba(25, 23, 19, 0.18);
+    --text: #1a1815;
+    --text-soft: #59554d;
+    --muted: #8a8478;
     --gold: #8c6628;
-    --gold-dim: rgba(140, 102, 40, 0.10);
-    --ok: #26734d;
-    --ok-dim: rgba(38, 115, 77, 0.10);
     --warn: #9a6518;
-    --warn-dim: rgba(154, 101, 24, 0.12);
+    --warn-bg: rgba(154, 101, 24, 0.10);
+    --ok: #26734d;
   }
 
   * { box-sizing: border-box; }
@@ -270,106 +264,137 @@ INDEX_HTML = r"""<!doctype html>
     flex-direction: column;
   }
 
-  /* Architectural top bar */
+  /* Disciplined single-line header: one voice picker, one quiet Lens menu, one offline dot */
   header {
-    position: sticky;
-    top: 0;
-    z-index: 10;
-    backdrop-filter: blur(14px);
-    -webkit-backdrop-filter: blur(14px);
-    background: color-mix(in srgb, var(--bg) 84%, transparent);
-    border-bottom: 1px solid var(--hairline);
-    padding: 14px 28px;
+    width: 100%;
+    max-width: 720px;
+    margin: 0 auto;
+    padding: 20px 28px 14px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 16px;
   }
-  .brand {
+  .voice-wrap {
     display: flex;
-    align-items: baseline;
-    gap: 14px;
+    align-items: center;
+    gap: 10px;
     min-width: 0;
   }
-  .wordmark {
-    font-family: var(--serif);
-    font-size: 0.96rem;
-    font-weight: 500;
-    letter-spacing: 0.16em;
-    text-transform: uppercase;
-    color: var(--text);
-  }
-  .cartridge-pill {
-    font-family: var(--mono);
-    font-size: 0.72rem;
-    color: var(--muted);
-    letter-spacing: 0.02em;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .cartridge-pill strong {
-    color: var(--gold);
-    font-weight: 500;
-  }
-
-  .controls {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-    font-family: var(--sans);
-  }
-  .chip, .ctl-select {
-    appearance: none;
-    background: transparent;
-    color: var(--text-soft);
-    border: 1px solid var(--hairline);
-    border-radius: 999px;
-    padding: 5px 12px;
-    font-family: var(--sans);
-    font-size: 0.75rem;
-    letter-spacing: 0.01em;
-    cursor: pointer;
-    transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
-  }
-  .chip:hover, .ctl-select:hover {
-    border-color: var(--hairline-strong);
-    color: var(--text);
-  }
-  .chip.active {
-    background: var(--gold-dim);
-    border-color: color-mix(in srgb, var(--gold) 45%, transparent);
-    color: var(--gold);
-  }
-  .status-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-family: var(--mono);
-    font-size: 0.69rem;
-    letter-spacing: 0.05em;
-    color: var(--ok);
-    background: var(--ok-dim);
-    border: 1px solid color-mix(in srgb, var(--ok) 28%, transparent);
-    border-radius: 999px;
-    padding: 4px 10px;
-  }
-  .dot {
+  .offline-dot {
     width: 6px;
     height: 6px;
     border-radius: 50%;
     background: var(--ok);
-    box-shadow: 0 0 8px var(--ok);
+    opacity: 0.72;
+    flex-shrink: 0;
+  }
+  #voiceSelect {
+    appearance: none;
+    background: transparent;
+    color: var(--text);
+    border: none;
+    outline: none;
+    font-family: var(--serif);
+    font-size: 1.02rem;
+    letter-spacing: 0.01em;
+    cursor: pointer;
+    padding: 2px 18px 2px 0;
+    background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+                      linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+    background-position: calc(100% - 7px) 54%, calc(100% - 2px) 54%;
+    background-size: 5px 5px, 5px 5px;
+    background-repeat: no-repeat;
+  }
+  #voiceSelect option {
+    background: var(--surface);
+    color: var(--text);
   }
 
-  /* Centered editorial dialogue column */
+  .header-right {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    font-family: var(--sans);
+  }
+  .active-modes {
+    font-family: var(--mono);
+    font-size: 0.68rem;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--gold);
+  }
+  .quiet-btn {
+    background: transparent;
+    border: none;
+    color: var(--muted);
+    font-family: var(--sans);
+    font-size: 0.8rem;
+    cursor: pointer;
+    padding: 4px 2px;
+    transition: color 140ms ease;
+  }
+  .quiet-btn:hover, .quiet-btn.open { color: var(--text); }
+
+  /* Tucked-away Lens popover */
+  .popover {
+    display: none;
+    position: absolute;
+    top: calc(100% + 10px);
+    right: 0;
+    width: 236px;
+    background: var(--surface);
+    border: 1px solid var(--hairline-strong);
+    border-radius: 10px;
+    padding: 8px;
+    z-index: 20;
+    font-family: var(--sans);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.35);
+  }
+  .popover.open { display: block; }
+  .pop-item {
+    width: 100%;
+    background: transparent;
+    border: none;
+    color: var(--text-soft);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 10px;
+    border-radius: 6px;
+    font-size: 0.82rem;
+    cursor: pointer;
+    text-align: left;
+  }
+  .pop-item:hover { background: var(--hairline); color: var(--text); }
+  .pop-item.on { color: var(--gold); }
+  .pop-item .state {
+    font-family: var(--mono);
+    font-size: 0.68rem;
+    color: var(--muted);
+  }
+  .pop-item.on .state { color: var(--gold); }
+  .pop-sep {
+    height: 1px;
+    background: var(--hairline);
+    margin: 6px 4px;
+  }
+  .pop-meta {
+    padding: 6px 10px 4px;
+    font-family: var(--mono);
+    font-size: 0.66rem;
+    color: var(--muted);
+    line-height: 1.5;
+  }
+
+  /* Centered quiet study column */
   main {
     flex: 1;
     width: 100%;
     max-width: 720px;
     margin: 0 auto;
-    padding: 44px 28px 28px;
+    padding: 20px 28px 28px;
     display: flex;
     flex-direction: column;
     min-height: 0;
@@ -379,111 +404,76 @@ INDEX_HTML = r"""<!doctype html>
     overflow-y: auto;
     display: flex;
     flex-direction: column;
-    gap: 34px;
-    padding-bottom: 36px;
+    gap: 36px;
+    padding: 20px 0 40px;
     scrollbar-width: none;
   }
   #feed::-webkit-scrollbar { display: none; }
 
   .empty-state {
     margin: auto 0;
-    text-align: center;
-    padding: 40px 16px;
-  }
-  .empty-sigil {
-    font-family: var(--mono);
-    font-size: 0.72rem;
-    letter-spacing: 0.18em;
-    text-transform: uppercase;
-    color: var(--gold);
-    margin-bottom: 14px;
+    padding: 40px 0;
   }
   .empty-title {
-    font-size: 1.75rem;
+    font-family: var(--serif);
+    font-size: 1.55rem;
     font-weight: 400;
-    line-height: 1.3;
+    color: var(--text-soft);
+    margin: 0;
     letter-spacing: -0.01em;
-    color: var(--text);
-    margin: 0 0 12px;
-  }
-  .empty-sub {
-    font-family: var(--sans);
-    font-size: 0.86rem;
-    color: var(--muted);
-    max-width: 460px;
-    margin: 0 auto;
-    line-height: 1.6;
   }
 
-  /* User entry — quiet, architectural right-indented marginalia */
+  /* User prompt — minimal quiet right-aligned line, zero bubble bloat */
   .turn-user {
     align-self: flex-end;
     max-width: 82%;
-    text-align: right;
-  }
-  .turn-user .turn-label {
-    font-family: var(--mono);
-    font-size: 0.68rem;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
-    color: var(--muted);
-    margin-bottom: 6px;
-  }
-  .turn-user .turn-body {
-    display: inline-block;
-    text-align: left;
-    background: var(--surface-2);
-    border: 1px solid var(--hairline);
-    border-radius: 14px;
-    padding: 12px 17px;
     font-family: var(--sans);
     font-size: 0.94rem;
     line-height: 1.55;
-    color: var(--text);
+    color: var(--text-soft);
+    text-align: right;
   }
 
-  /* Mind entry — fine-press printed philosophical dialogue */
+  /* Mind prose — fine-press dialogue */
   .turn-mind {
-    padding-left: 20px;
-    border-left: 1.5px solid color-mix(in srgb, var(--gold) 52%, transparent);
+    padding-left: 18px;
+    border-left: 1px solid var(--hairline-strong);
   }
   .turn-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    margin-bottom: 12px;
+    margin-bottom: 10px;
   }
   .speaker {
     font-family: var(--mono);
-    font-size: 0.72rem;
+    font-size: 0.68rem;
     letter-spacing: 0.12em;
     text-transform: uppercase;
     color: var(--gold);
   }
-  .gate {
+  /* Dark Cockpit: silent when clean, amber only on unverified quote */
+  .gate-warn {
     font-family: var(--mono);
-    font-size: 0.66rem;
-    letter-spacing: 0.08em;
+    font-size: 0.65rem;
+    letter-spacing: 0.06em;
     text-transform: uppercase;
+    color: var(--warn);
+    background: var(--warn-bg);
     padding: 2px 8px;
-    border-radius: 999px;
+    border-radius: 4px;
   }
-  .gate.ok { color: var(--ok); background: var(--ok-dim); }
-  .gate.warn { color: var(--warn); background: var(--warn-dim); }
-
   .mind-prose {
     font-family: var(--serif);
-    font-size: 1.22rem;
-    line-height: 1.72;
-    letter-spacing: -0.004em;
+    font-size: 1.16rem;
+    line-height: 1.74;
     color: var(--text);
     white-space: pre-wrap;
   }
 
-  /* Subtle collapsible witness footnotes */
   details.witnesses {
-    margin-top: 14px;
+    margin-top: 12px;
     font-family: var(--sans);
     font-size: 0.78rem;
     color: var(--muted);
@@ -493,11 +483,10 @@ INDEX_HTML = r"""<!doctype html>
     list-style: none;
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     font-family: var(--mono);
-    font-size: 0.68rem;
+    font-size: 0.66rem;
     letter-spacing: 0.06em;
-    text-transform: uppercase;
     color: var(--muted);
     user-select: none;
   }
@@ -506,42 +495,27 @@ INDEX_HTML = r"""<!doctype html>
   .wit-list {
     margin-top: 10px;
     padding: 10px 14px;
-    background: var(--surface);
-    border: 1px solid var(--hairline);
-    border-radius: 8px;
+    border-left: 1px solid var(--hairline);
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 10px;
   }
-  .wit-item {
-    line-height: 1.5;
-    color: var(--text-soft);
-  }
+  .wit-item { line-height: 1.5; color: var(--text-soft); }
   .wit-src {
     font-family: var(--mono);
-    font-size: 0.67rem;
+    font-size: 0.65rem;
     color: var(--muted);
     display: block;
     margin-bottom: 2px;
   }
 
-  /* Calm floating composer */
-  .composer-wrap {
-    padding-top: 10px;
-    border-top: 1px solid var(--hairline);
-  }
+  /* Minimal single-border composer — zero footer telemetry */
   .composer {
     display: flex;
     align-items: flex-end;
     gap: 10px;
-    background: var(--surface);
-    border: 1px solid var(--hairline-strong);
-    border-radius: 14px;
-    padding: 10px 12px 10px 16px;
-    transition: border-color 150ms ease;
-  }
-  .composer:focus-within {
-    border-color: color-mix(in srgb, var(--gold) 65%, transparent);
+    border-top: 1px solid var(--hairline);
+    padding-top: 14px;
   }
   textarea {
     flex: 1;
@@ -550,91 +524,80 @@ INDEX_HTML = r"""<!doctype html>
     outline: none;
     color: var(--text);
     font-family: var(--sans);
-    font-size: 0.96rem;
-    line-height: 1.5;
+    font-size: 0.98rem;
+    line-height: 1.55;
     resize: none;
-    min-height: 26px;
+    min-height: 28px;
     max-height: 180px;
-    padding: 4px 0;
+    padding: 2px 0;
   }
   textarea::placeholder { color: var(--muted); }
   #send {
     flex-shrink: 0;
-    background: var(--text);
-    color: var(--bg);
-    border: none;
-    border-radius: 9px;
-    padding: 7px 14px;
-    font-family: var(--sans);
-    font-size: 0.8rem;
-    font-weight: 500;
-    letter-spacing: 0.01em;
-    cursor: pointer;
-    transition: opacity 140ms ease, transform 100ms ease;
-  }
-  #send:hover { opacity: 0.88; }
-  #send:active { transform: scale(0.98); }
-  #send:disabled { opacity: 0.38; cursor: wait; }
-
-  .footnote {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-top: 10px;
+    background: transparent;
+    color: var(--text-soft);
+    border: 1px solid var(--hairline-strong);
+    border-radius: 6px;
+    padding: 5px 11px;
     font-family: var(--mono);
-    font-size: 0.67rem;
-    letter-spacing: 0.04em;
-    color: var(--muted);
+    font-size: 0.82rem;
+    cursor: pointer;
+    transition: border-color 140ms ease, color 140ms ease;
   }
+  #send:hover { border-color: var(--gold); color: var(--text); }
+  #send:disabled { opacity: 0.32; cursor: wait; }
 
   .thinking {
     font-family: var(--mono);
-    font-size: 0.74rem;
+    font-size: 0.72rem;
     color: var(--muted);
-    letter-spacing: 0.08em;
-    padding-left: 20px;
-    border-left: 1.5px solid var(--hairline);
+    padding-left: 18px;
+    border-left: 1px solid var(--hairline);
   }
 </style>
 </head>
 <body>
 <header>
-  <div class="brand">
-    <span class="wordmark">Chronomancer</span>
-    <span class="cartridge-pill" id="cartridgeMeta">loading local cartridge…</span>
+  <div class="voice-wrap">
+    <span class="offline-dot" title="100% offline loopback · zero cloud egress"></span>
+    <select id="voiceSelect" aria-label="Active mind or roundtable"></select>
   </div>
-  <div class="controls">
-    <select id="mode" class="ctl-select" title="Table Mode">
-      <option value="solo">Solo Mind</option>
-      <option value="roundtable">Roundtable</option>
-    </select>
-    <select id="mind" class="ctl-select" title="Active .mind Cartridge"></select>
-    <button type="button" class="chip" id="rawWeights" title="Zero system prompt, zero RAG — pure unclamped weights">Raw Weights</button>
-    <button type="button" class="chip" id="barPlugta">Bar Plugta</button>
-    <button type="button" class="chip" id="clearness">Clearness</button>
-    <button type="button" class="chip" id="themeToggle" title="Toggle Ink / Paper">Paper</button>
-    <span class="status-pill" title="Strictly loopback 127.0.0.1 · Zero cloud egress"><span class="dot"></span>OFFLINE</span>
+  <div class="header-right">
+    <span class="active-modes" id="activeModes"></span>
+    <button type="button" class="quiet-btn" id="lensBtn">Lens</button>
+    <div class="popover" id="lensMenu">
+      <button type="button" class="pop-item" id="barPlugta">
+        <span>Challenge first</span><span class="state">off</span>
+      </button>
+      <button type="button" class="pop-item" id="clearness">
+        <span>Questions only</span><span class="state">off</span>
+      </button>
+      <button type="button" class="pop-item" id="rawWeights">
+        <span>Raw weights</span><span class="state">off</span>
+      </button>
+      <div class="pop-sep"></div>
+      <button type="button" class="pop-item" id="themeToggle">
+        <span>Theme</span><span class="state">ink</span>
+      </button>
+      <button type="button" class="pop-item" id="resetChat">
+        <span>Clear desk</span><span class="state">↵</span>
+      </button>
+      <div class="pop-sep"></div>
+      <div class="pop-meta" id="cartridgeMeta">loading…</div>
+    </div>
   </div>
 </header>
 
 <main>
   <div id="feed">
     <div class="empty-state" id="emptyState">
-      <div class="empty-sigil" id="emptySigil">SOVEREIGN LOCAL CARTRIDGE</div>
-      <h1 class="empty-title">Bring a thought to the table.</h1>
-      <p class="empty-sub">Running locally in unified memory. Zero cloud inference, verbatim witness provenance, authored alignment.</p>
+      <p class="empty-title" id="emptyTitle">Begin.</p>
     </div>
   </div>
 
-  <div class="composer-wrap">
-    <div class="composer">
-      <textarea id="prompt" rows="1" placeholder="Speak or write directly…"></textarea>
-      <button id="send" type="button">Send</button>
-    </div>
-    <div class="footnote">
-      <span id="footLeft">127.0.0.1 · 0B external network</span>
-      <span>Return to send · Shift+Return for new line</span>
-    </div>
+  <div class="composer">
+    <textarea id="prompt" rows="1" placeholder="Write or speak…"></textarea>
+    <button id="send" type="button" aria-label="Send">→</button>
   </div>
 </main>
 
@@ -650,22 +613,30 @@ function escapeHtml(s) {
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
 
-function updateMetaBar() {
-  const cur = MINDS.find(m => m.mind_id === $('mind').value) || MINDS[0];
-  if (!cur) {
-    $('cartridgeMeta').textContent = 'no .mind cartridges found';
-    return;
+function updateChrome() {
+  const val = $('voiceSelect').value;
+  const tags = [];
+  if (barPlugtaOn) tags.push('challenge');
+  if (clearnessOn) tags.push('questions');
+  if (rawWeightsOn) tags.push('raw');
+  $('activeModes').textContent = tags.join(' · ');
+
+  if (val === '__roundtable__') {
+    $('cartridgeMeta').textContent = `Roundtable · ${MINDS.length} minds · offline`;
+  } else {
+    const cur = MINDS.find(m => m.mind_id === val) || MINDS[0];
+    if (cur) {
+      const wits = Number(cur.witnesses || 0).toLocaleString();
+      $('cartridgeMeta').textContent = `${cur.file_name || cur.mind_id + '.mind'} · ${cur.size_mb ?? '?'} MB · ${wits} passages`;
+    }
   }
-  const wits = Number(cur.witnesses || 0).toLocaleString();
-  $('cartridgeMeta').innerHTML = `<strong>${escapeHtml(cur.file_name || cur.mind_id + '.mind')}</strong> · ${cur.size_mb ?? '?'} MB · ${wits} notes &amp; memos`;
-  $('emptySigil').textContent = `${cur.file_name || cur.mind_id} · ${cur.trust_domain} · ${wits} NOTES & MEMOS`;
 }
 
 async function boot() {
   const res = await fetch('/api/minds');
   const data = await res.json();
   MINDS = data.minds || [];
-  const sel = $('mind');
+  const sel = $('voiceSelect');
   sel.innerHTML = '';
   for (const m of MINDS) {
     const opt = document.createElement('option');
@@ -673,32 +644,51 @@ async function boot() {
     opt.textContent = m.display_name;
     sel.appendChild(opt);
   }
-  if (MINDS.length <= 1) $('mode').style.display = 'none';
-  $('footLeft').textContent = `127.0.0.1 · ${data.model || 'local 4-bit'} · zero cloud egress`;
-  updateMetaBar();
+  if (MINDS.length >= 2) {
+    const opt = document.createElement('option');
+    opt.value = '__roundtable__';
+    opt.textContent = 'Roundtable';
+    sel.appendChild(opt);
+  }
+  updateChrome();
 }
 
-$('mind').addEventListener('change', updateMetaBar);
-$('mode').addEventListener('change', () => {
-  $('mind').style.display = $('mode').value === 'solo' ? 'inline-block' : 'none';
+$('voiceSelect').addEventListener('change', updateChrome);
+
+function setToggle(btnId, on) {
+  const b = $(btnId);
+  b.classList.toggle('on', on);
+  b.querySelector('.state').textContent = on ? 'on' : 'off';
+  updateChrome();
+}
+
+$('lensBtn').addEventListener('click', e => {
+  e.stopPropagation();
+  const open = !$('lensMenu').classList.contains('open');
+  $('lensMenu').classList.toggle('open', open);
+  $('lensBtn').classList.toggle('open', open);
 });
-$('rawWeights').addEventListener('click', () => {
-  rawWeightsOn = !rawWeightsOn;
-  $('rawWeights').classList.toggle('active', rawWeightsOn);
+document.addEventListener('click', e => {
+  if (!$('lensMenu').contains(e.target) && e.target !== $('lensBtn')) {
+    $('lensMenu').classList.remove('open');
+    $('lensBtn').classList.remove('open');
+  }
 });
-$('barPlugta').addEventListener('click', () => {
-  barPlugtaOn = !barPlugtaOn;
-  $('barPlugta').classList.toggle('active', barPlugtaOn);
-});
-$('clearness').addEventListener('click', () => {
-  clearnessOn = !clearnessOn;
-  $('clearness').classList.toggle('active', clearnessOn);
-});
+
+$('barPlugta').addEventListener('click', () => { barPlugtaOn = !barPlugtaOn; setToggle('barPlugta', barPlugtaOn); });
+$('clearness').addEventListener('click', () => { clearnessOn = !clearnessOn; setToggle('clearness', clearnessOn); });
+$('rawWeights').addEventListener('click', () => { rawWeightsOn = !rawWeightsOn; setToggle('rawWeights', rawWeightsOn); });
 $('themeToggle').addEventListener('click', () => {
   const root = document.documentElement;
   const next = root.getAttribute('data-theme') === 'paper' ? 'ink' : 'paper';
   root.setAttribute('data-theme', next);
-  $('themeToggle').textContent = next === 'paper' ? 'Ink' : 'Paper';
+  $('themeToggle').querySelector('.state').textContent = next;
+});
+$('resetChat').addEventListener('click', () => {
+  HISTORY = [];
+  $('feed').innerHTML = '<div class="empty-state" id="emptyState"><p class="empty-title">Begin.</p></div>';
+  $('lensMenu').classList.remove('open');
+  $('lensBtn').classList.remove('open');
 });
 
 const ta = $('prompt');
@@ -723,16 +713,14 @@ function addUserTurn(text) {
   clearEmpty();
   const el = document.createElement('div');
   el.className = 'turn-user';
-  el.innerHTML = `<div class="turn-label">You</div><div class="turn-body">${escapeHtml(text).replace(/\n/g,'<br/>')}</div>`;
+  el.innerHTML = escapeHtml(text).replace(/\n/g, '<br/>');
   $('feed').appendChild(el);
   $('feed').scrollTop = $('feed').scrollHeight;
 }
 
 function cleanSourceTitle(raw) {
   let s = String(raw || '').replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
-  // Collapse duplicated leading date prefixes like "2026 10 31 2026 10 31 ..."
   s = s.replace(/^(20\d{2}) (\d{2}) (\d{2})(?: \1 \2 \3)?\s*/, '$1-$2-$3 · ');
-  // Strip trailing 6-8 char hex hash suffix
   s = s.replace(/\s+[0-9a-f]{6,8}$/i, '').trim();
   return s || 'Archive passage';
 }
@@ -742,13 +730,9 @@ function addMindTurn(speaker, gateObj, body, witnesses) {
   const el = document.createElement('article');
   el.className = 'turn-mind';
   const unv = gateObj ? Number(gateObj.unverified_count || 0) : 0;
-  const ver = gateObj ? Number(gateObj.verified_count || 0) : 0;
-  const ok = unv === 0;
-  const gateText = !ok
-    ? `${unv} Unverified Quote${unv === 1 ? '' : 's'}`
-    : (ver > 0
-        ? `${ver} Verbatim Quote${ver === 1 ? '' : 's'} Verified`
-        : 'Grounded · Zero Forged Quotes');
+  const warnHtml = unv > 0
+    ? `<span class="gate-warn">${unv} unverified quote${unv === 1 ? '' : 's'}</span>`
+    : '';
   let witHtml = '';
   if (witnesses && witnesses.length) {
     const items = witnesses.map(w => {
@@ -756,12 +740,12 @@ function addMindTurn(speaker, gateObj, body, witnesses) {
       const clip = escapeHtml((w.text || '').slice(0, 220));
       return `<div class="wit-item"><span class="wit-src">${cleanSrc}</span>"${clip}${w.text.length > 220 ? '…' : ''}"</div>`;
     }).join('');
-    witHtml = `<details class="witnesses"><summary>▸ ${witnesses.length} source passage${witnesses.length === 1 ? '' : 's'} from your archive</summary><div class="wit-list">${items}</div></details>`;
+    witHtml = `<details class="witnesses"><summary>${witnesses.length} source${witnesses.length === 1 ? '' : 's'}</summary><div class="wit-list">${items}</div></details>`;
   }
   el.innerHTML = `
     <div class="turn-head">
       <span class="speaker">${escapeHtml(speaker)}</span>
-      <span class="gate ${ok ? 'ok' : 'warn'}">${gateText}</span>
+      ${warnHtml}
     </div>
     <div class="mind-prose">${escapeHtml(body)}</div>
     ${witHtml}
@@ -780,17 +764,21 @@ async function submitPrompt() {
 
   const waitEl = document.createElement('div');
   waitEl.className = 'thinking';
-  waitEl.textContent = 'listening locally…';
+  waitEl.textContent = '…';
   $('feed').appendChild(waitEl);
   $('feed').scrollTop = $('feed').scrollHeight;
+
+  const selVal = $('voiceSelect').value;
+  const mode = selVal === '__roundtable__' ? 'roundtable' : 'solo';
+  const mindId = mode === 'solo' ? selVal : '';
 
   try {
     const res = await fetch('/api/ask', {
       method: 'POST',
       headers: {'Content-Type':'application/json'},
       body: JSON.stringify({
-        mode: $('mode').value,
-        mind_id: $('mind').value,
+        mode,
+        mind_id: mindId,
         prompt,
         history: HISTORY.slice(-12),
         raw_weights: rawWeightsOn,
@@ -803,16 +791,15 @@ async function submitPrompt() {
     if (!res.ok) throw new Error(data.error || 'Request failed');
     HISTORY.push({ role: 'user', content: prompt });
     for (const turn of data.turns) {
-      const label = turn.mind_id === 'me' ? 'me.private.mind' : turn.speaker;
-      const bodyTxt = (turn.reply || '').trim() || '(empty response from local model — adapter emitted a stray stop/tool token; retry or re-master)';
-      addMindTurn(label, turn.witness_gate, bodyTxt, turn.witnesses);
+      const bodyTxt = (turn.reply || '').trim() || '(no response)';
+      addMindTurn(turn.speaker, turn.witness_gate, bodyTxt, turn.witnesses);
       if ((turn.reply || '').trim()) {
         HISTORY.push({ role: 'assistant', content: turn.reply.trim() });
       }
     }
   } catch (err) {
     waitEl.remove();
-    addMindTurn('Studio', { cockpit_state: 'AMBER', unverified_count: 1 }, String(err), []);
+    addMindTurn('Studio', { unverified_count: 1 }, String(err), []);
   } finally {
     $('send').disabled = false;
     ta.focus();
