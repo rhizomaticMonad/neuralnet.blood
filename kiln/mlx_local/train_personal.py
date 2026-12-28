@@ -32,6 +32,49 @@ from typing import Any, Dict, List, Optional, Tuple
 
 DEFAULT_MLX_BASE = "mlx-community/Qwen3-4B-Instruct-2507-4bit"
 
+ANCHOR_QA_PAIRS: List[Tuple[str, str]] = [
+    (
+        "Why do I keep building systems instead of shipping one small thing?",
+        "Because building a system feels like progress without risking anyone's verdict; shipping a small thing forces contact with reality.",
+    ),
+    (
+        "How do I tell if I actually understand an idea or just like how it sounds?",
+        "Try explaining it in plain words without borrowing terminology; wherever you hand-wave is the exact edge of your understanding.",
+    ),
+    (
+        "What is the difference between a real habit and a burst of motivation?",
+        "Motivation shifts with sleep and mood, while a small cue tied to an existing routine removes the need to renegotiate the decision every day.",
+    ),
+    (
+        "How do I stay patient on a craft that takes years to pay off?",
+        "Measure weekly craft you control rather than distant outcomes you cannot; durable work compounds quietly long before it is visible.",
+    ),
+    (
+        "When should I compromise and when should I hold firm?",
+        "Compromise freely on sequence and cosmetics; hold firm only where conceding would quietly break the core integrity of the work.",
+    ),
+    (
+        "Why is it so hard to walk away from a sunk cost?",
+        "Walking away forces an admission that past effort cannot be redeemed, so ego keeps paying new costs just to delay that moment.",
+    ),
+    (
+        "What makes a good question better than a quick answer?",
+        "A quick answer closes inquiry inside your current framing, whereas a sharp question exposes the hidden premise that made the problem feel stuck.",
+    ),
+    (
+        "How do I recover focus after a morning full of distractions?",
+        "Close every tab representing someone else's agenda, pick one concrete deliverable you can finish in forty minutes, and finish it before checking messages.",
+    ),
+    (
+        "Why do two thoughtful people look at the same facts and disagree?",
+        "They rarely disagree on raw observation; they weight different risks, time horizons, and unspoken values when turning facts into priorities.",
+    ),
+    (
+        "What does listening without trying to fix someone actually mean?",
+        "It means holding space until they feel accurately understood—often the person already holds the answer once their thought is heard cleanly.",
+    ),
+]
+
 
 def assert_local_private_host() -> None:
     """Data Diode: refuse to run private personal training on Colab / cloud CUDA hosts."""
@@ -88,67 +131,186 @@ def chunk_words(text: str, max_words: int = 260, min_words: int = 18) -> List[st
     return out
 
 
+def synthesize_local_conversational_qa(
+    model_id: str,
+    meta: Dict[str, str],
+    witnesses: List[Dict[str, Any]],
+    cache_path: Path,
+    count: int,
+    seed: int,
+    offline: bool,
+) -> List[Dict[str, Any]]:
+    """
+    100% local offline Stage-2 conversational Q&A synthesizer on Apple Silicon MLX!
+    Generates natural questions paired with passage-grounded answers in the author's cadence
+    so the LoRA learns to *answer the user's actual question* instead of reciting raw diary blocks!
+    """
+    if cache_path.exists():
+        cached = [json.loads(ln) for ln in cache_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if len(cached) >= max(8, count // 2):
+            print(f"  [local-qa] Reusing {len(cached)} cached local conversational pairs from {cache_path.name}")
+            return cached
+
+    if offline:
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
+    from mlx_lm import generate, load  # local Apple Silicon only
+
+    display_name = meta.get("display_name", "Personal Mind")
+    # Prefer recent substantive witnesses (45..260 words)
+    now_year = dt.datetime.now(dt.timezone.utc).year
+    good = [w for w in witnesses if 45 <= len(w["text"].split()) <= 260]
+    recent = [w for w in good if w["created_at"][:4].isdigit() and int(w["created_at"][:4]) >= now_year - 1]
+    pool = recent if len(recent) >= count else good
+    rng = random.Random(seed + 77)
+    picks = rng.sample(pool, min(len(pool), count))
+
+    print(f"  [local-qa] Synthesizing {len(picks)} grounded conversational Q&A pairs 100% locally on MLX...")
+    model, tok = load(model_id)
+    synth_sys = (
+        f"You are turning a real personal journal/voice-note excerpt by {display_name} into ONE natural Q&A training pair. "
+        "Output EXACTLY:\n"
+        "Q: <one candid, direct 1-2 sentence question about the core life/philosophical/practical theme in the excerpt—never mention 'the excerpt' or 'this note'>\n"
+        "A: <a direct, grounded 3-5 sentence answer directly addressing Q in the speaker's exact authentic tone, vocabulary, and rhythm—zero corporate fluff, zero bullet lists, zero flattery>"
+    )
+    out_pairs: List[Dict[str, Any]] = []
+    for i, w in enumerate(picks, 1):
+        u_msg = f"Excerpt ({w['created_at']}):\n\"{w['text']}\"\n\nWrite Q: and A: now."
+        msgs = [{"role": "system", "content": synth_sys}, {"role": "user", "content": u_msg}]
+        try:
+            prompt_str = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+        except TypeError:
+            prompt_str = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+        raw = generate(model, tok, prompt=prompt_str, max_tokens=240, verbose=False).strip()
+        raw = raw.replace("<think>", "").replace("</think>", "").strip()
+        q_idx = raw.find("Q:")
+        a_idx = raw.find("A:")
+        if q_idx == -1 or a_idx == -1 or a_idx <= q_idx:
+            continue
+        q_txt = " ".join(raw[q_idx + 2 : a_idx].split()).strip().strip('"')
+        a_txt = " ".join(raw[a_idx + 2 :].split()).strip().strip('"')
+        if len(q_txt.split()) < 6 or len(a_txt.split()) < 15:
+            continue
+        out_pairs.append(
+            {
+                "work_title": w["work_title"],
+                "section": w["section"],
+                "created_at": w["created_at"],
+                "passage": w["text"],
+                "question": q_txt,
+                "answer": a_txt,
+            }
+        )
+        if i % 20 == 0 or i == len(picks):
+            print(f"    [local-qa] {i}/{len(picks)} -> kept {len(out_pairs)} clean Q&A pairs")
+
+    del model
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache_path.with_suffix(".jsonl.tmp")
+    with tmp.open("w", encoding="utf-8") as fh:
+        for row in out_pairs:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    os.replace(tmp, cache_path)
+    return out_pairs
+
+
 def build_mlx_dataset(
     meta: Dict[str, str],
     witnesses: List[Dict[str, Any]],
     data_dir: Path,
     recency_boost: float,
     seed: int,
+    qa_pairs: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Create MLX-compatible `train.jsonl` and `valid.jsonl` mixing:
-      - Chronologically weighted primary voice completions (CPT-in-chat form)
-      - RAFT-style grounded self-reflection prompts (oracle + distractor witness)
-    All segments are bounded (~260 words) so `system + user + assistant` stays well inside
-    `max_seq_length=1024` with zero truncation and valid non-NaN masked validation loss!
+      - Grounded conversational Q&A pairs (~65%, with 50% RAFT oracle+distractor context)
+      - Direct chronologically weighted voice completions (~20%, bounded <=260 words)
+      - Clean general conversational anchors (~15%, keeps direct question-answering sharp!)
+    All segments stay well inside `max_seq_length=1024` (zero truncation, zero val NaN).
     """
     data_dir.mkdir(parents=True, exist_ok=True)
     display_name = meta.get("display_name", "Personal Mind")
     sys_prompt = (
         f"You are speaking in the grounded, unvarnished voice and conceptual perspective of {display_name}. "
-        "Never flatter, never use generic assistant filler, and never fabricate quotes."
+        "Answer the user's question directly. Never flatter, never use generic assistant filler or bullet lists, "
+        "and never fabricate quotes."
     )
 
     now_year = dt.datetime.now(dt.timezone.utc).year
     rng = random.Random(seed)
-    examples: List[Dict[str, Any]] = []
+    qa_rows: List[Dict[str, Any]] = []
+    voice_rows: List[Dict[str, Any]] = []
+
+    if qa_pairs:
+        for idx, p in enumerate(qa_pairs):
+            sys_use = sys_prompt
+            if idx % 2 == 0 and len(qa_pairs) >= 3:
+                dist = qa_pairs[(idx + max(1, len(qa_pairs) // 3)) % len(qa_pairs)]
+                o_clip = " ".join(p["passage"].split()[:110])
+                d_clip = " ".join(dist["passage"].split()[:90])
+                sys_use = (
+                    f"{sys_prompt}\n\nVerified Verbatim Witnesses:\n"
+                    f"[1] ({p['work_title']} — {p['section']}): {o_clip}\n"
+                    f"[2] ({dist['work_title']} — {dist['section']}): {d_clip}"
+                )
+            row = {
+                "messages": [
+                    {"role": "system", "content": sys_use},
+                    {"role": "user", "content": p["question"]},
+                    {"role": "assistant", "content": p["answer"]},
+                ]
+            }
+            # Repeat clean Q&A pairs so conversational response dominates over raw monologue recitation!
+            for _ in range(3):
+                qa_rows.append(row)
 
     for idx, w in enumerate(witnesses):
-        chunks = chunk_words(w["text"].strip(), max_words=260, min_words=18)
+        chunks = chunk_words(w["text"].strip(), max_words=240, min_words=25)
         if not chunks:
             continue
         mult = recency_multiplier(w["created_at"], now_year, recency_boost)
         for c_idx, text in enumerate(chunks):
-            user_q = (
-                f"Speak plainly in your own cadence on the core idea inside your note "
-                f"({w['work_title']} — {w['section']})."
-            )
-            sys_use = sys_prompt
-            if (idx + c_idx) % 2 == 0 and len(witnesses) >= 3:
-                dist = witnesses[(idx + max(1, len(witnesses) // 3)) % len(witnesses)]
-                oracle_clip = " ".join(text.split()[:120])
-                dist_clip = " ".join(dist["text"].split()[:100])
-                sys_use = (
-                    f"{sys_prompt}\n\nVerified Verbatim Witnesses:\n"
-                    f"[1] ({w['work_title']} — {w['section']}): {oracle_clip}\n"
-                    f"[2] ({dist['work_title']} — {dist['section']}): {dist_clip}"
-                )
-
+            user_q = f"Continue a candid personal reflection in your natural voice (date: {w['created_at'] or 'recent'})."
             row = {
                 "messages": [
-                    {"role": "system", "content": sys_use},
+                    {"role": "system", "content": sys_prompt},
                     {"role": "user", "content": user_q},
                     {"role": "assistant", "content": text},
                 ]
             }
             for _ in range(mult):
-                examples.append(row)
+                voice_rows.append(row)
+
+    rng.shuffle(voice_rows)
+    if qa_rows:
+        # Balanced mix: 65% grounded Q&A, 20% raw authentic voice, 15% general conversational anchor
+        voice_cap = max(20, int(len(qa_rows) * 0.30))
+        anchor_target = max(16, int(len(qa_rows) * 0.22))
+        examples = list(qa_rows) + voice_rows[:voice_cap]
+    else:
+        anchor_target = max(20, min(200, len(voice_rows) // 6))
+        examples = list(voice_rows)
+
+    sys_anchor = "You are a clear, grounded, concise conversational partner. Answer directly without fluff."
+    for i in range(anchor_target):
+        uq, ua = ANCHOR_QA_PAIRS[i % len(ANCHOR_QA_PAIRS)]
+        examples.append(
+            {
+                "messages": [
+                    {"role": "system", "content": sys_anchor},
+                    {"role": "user", "content": uq},
+                    {"role": "assistant", "content": ua},
+                ]
+            }
+        )
 
     if len(examples) < 4:
         raise RuntimeError(f"Need at least 4 clean witnesses in `{meta.get('mind_id', '?')}` to train (got {len(examples)}).")
 
     rng.shuffle(examples)
-    val_n = max(1, min(32, len(examples) // 10))
+    val_n = max(4, min(32, len(examples) // 10))
     valid_rows = examples[:val_n]
     train_rows = examples[val_n:]
 
@@ -161,6 +323,7 @@ def build_mlx_dataset(
 
     return {
         "witnesses_used": len(witnesses),
+        "qa_examples": len(qa_rows),
         "train_examples": len(train_rows),
         "valid_examples": len(valid_rows),
         "recency_boost": recency_boost,
@@ -243,7 +406,10 @@ def main() -> None:
     parser.add_argument("--iters", type=int, default=0, help="0 = auto epoch-capped (~2.0 epochs); >0 overrides")
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--num-layers", type=int, default=16, help="Number of transformer layers to adapt (16 fits 16 GB easily)")
-    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--lora-rank", type=int, default=16, help="LoRA rank (default 16)")
+    parser.add_argument("--lora-scale", type=float, default=2.0, help="LoRA scale alpha/r (default 2.0; avoids mlx-lm's harsh 20.0 default!)")
+    parser.add_argument("--synth-qa", type=int, default=80, help="Local offline conversational Q&A pairs to synthesize (0 to skip)")
+    parser.add_argument("--lr", type=float, default=5e-5)
     parser.add_argument("--max-seq-length", type=int, default=1024)
     parser.add_argument("--recency-boost", type=float, default=2.0, help="Weight multiplier for recent (last 2 yrs) notes")
     parser.add_argument("--offline", action="store_true", help="Set HF_HUB_OFFLINE=1 (Airplane Mode, requires pre-cached base)")
@@ -257,9 +423,31 @@ def main() -> None:
     adapter_dir = args.work_dir / mind_id / "adapter"
     adapter_dir.mkdir(parents=True, exist_ok=True)
 
-    stats = build_mlx_dataset(meta, witnesses, data_dir, recency_boost=args.recency_boost, seed=args.seed)
-    auto_iters = max(40, min(600, int(math.ceil((stats["train_examples"] * 2.0) / max(1, args.batch_size)))))
+    qa_pairs: List[Dict[str, Any]] = []
+    if args.synth_qa > 0 and not args.dry_run:
+        qa_pairs = synthesize_local_conversational_qa(
+            model_id=args.model,
+            meta=meta,
+            witnesses=witnesses,
+            cache_path=args.work_dir / mind_id / "local_qa.jsonl",
+            count=args.synth_qa,
+            seed=args.seed,
+            offline=args.offline,
+        )
+
+    stats = build_mlx_dataset(meta, witnesses, data_dir, recency_boost=args.recency_boost, seed=args.seed, qa_pairs=qa_pairs)
+    auto_iters = max(60, min(240, int(math.ceil((stats["train_examples"] * 2.0) / max(1, args.batch_size * 4)))))
     eff_iters = args.iters if args.iters > 0 else auto_iters
+
+    # Write explicit mlx-lm YAML config so `scale` is gentle 2.0 (NEVER mlx-lm's 20.0 sledgehammer!)
+    cfg_yaml = args.work_dir / mind_id / "lora_config.yaml"
+    cfg_yaml.write_text(
+        f"lora_parameters:\n"
+        f"  rank: {args.lora_rank}\n"
+        f"  scale: {args.lora_scale}\n"
+        f"  dropout: 0.05\n",
+        encoding="utf-8",
+    )
 
     cmd = [
         sys.executable, "-m", "mlx_lm", "lora",
@@ -267,6 +455,7 @@ def main() -> None:
         "--data", str(data_dir),
         "--train",
         "--fine-tune-type", "lora",
+        "-c", str(cfg_yaml),
         "--optimizer", "adamw",
         "--mask-prompt",
         "--batch-size", str(args.batch_size),
@@ -285,8 +474,9 @@ def main() -> None:
 
     print(f"=== Local Private MLX Kiln (`{mind_id}`) ===")
     print(f"  Base model : {args.model} (4-bit, ~5-7 GB peak on 16 GB Mac)")
-    print(f"  Dataset    : {stats['train_examples']} train / {stats['valid_examples']} val (recency_boost={args.recency_boost}x)")
-    print(f"  Iterations : {eff_iters} (batch={args.batch_size}, grad_checkpoint=ON)")
+    print(f"  LoRA       : r={args.lora_rank}, scale={args.lora_scale}, dropout=0.05, layers={args.num_layers}")
+    print(f"  Dataset    : {stats['train_examples']} train ({stats['qa_examples']} Q&A) / {stats['valid_examples']} val")
+    print(f"  Iterations : {eff_iters} (batch={args.batch_size}, grad_accum=4, grad_checkpoint=ON)")
 
     if args.dry_run:
         print("  [dry-run] Command:", " ".join(cmd))
