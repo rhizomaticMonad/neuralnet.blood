@@ -66,9 +66,12 @@ def convert_mlx_to_gguf(
     outtype: str = "f16",
     gguf_py_dir: Path = DEFAULT_GGUF_PY,
 ) -> Dict[str, object]:
-    if gguf_py_dir.exists() and str(gguf_py_dir) not in sys.path:
-        sys.path.insert(0, str(gguf_py_dir))
-    import gguf
+    try:
+        import gguf  # Prefer standard pip-installed `gguf` package
+    except ImportError:
+        if gguf_py_dir.exists() and str(gguf_py_dir) not in sys.path:
+            sys.path.insert(0, str(gguf_py_dir))
+        import gguf
 
     cfg_path = mlx_dir / "adapter_config.json"
     st_path = mlx_dir / "adapters.safetensors"

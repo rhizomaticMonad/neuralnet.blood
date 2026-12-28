@@ -142,12 +142,16 @@ def make_witness_urn(mind_id: str, work_title: str, para_idx: int) -> str:
 
 
 def tokenize_terms(text: str) -> List[str]:
-    raw = re.findall(r"[A-Za-z][A-Za-z']{2,}", text.lower())
+    raw = re.findall(r"[A-Za-z0-9][A-Za-z0-9']*", text)
     out: List[str] = []
     for tok in raw:
         t = tok.strip("'")
-        if len(t) >= 3 and t not in STOPWORDS:
-            out.append(t)
+        lo = t.lower()
+        # Keep 4-digit years (e.g. 2023), 2-char uppercase/alnum acronyms (AI, UI, 4B), and >=3-char words
+        is_year = len(t) == 4 and t.isdigit() and t.startswith(("19", "20"))
+        is_short_code = len(t) == 2 and (t.isupper() or any(c.isdigit() for c in t))
+        if is_year or is_short_code or (len(lo) >= 3 and lo not in STOPWORDS and not lo.isdigit()):
+            out.append(lo)
     return out
 
 
@@ -840,10 +844,32 @@ _MONTH_MAP: Dict[str, str] = {
 }
 
 
+_DATE_NOISE_WORDS = frozenset(
+    list(_MONTH_MAP.keys())
+    + ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+       "today", "yesterday", "tomorrow", "week", "weeks", "month", "months", "year", "years",
+       "last", "ago", "earlier", "morning", "date", "remember", "summer", "winter", "spring", "fall", "autumn"]
+)
+
+
+def _clip_passage_clean(text: str, max_chars: int = 1200) -> str:
+    s = (text or "").strip()
+    if len(s) <= max_chars:
+        return s
+    cut = s[:max_chars]
+    for sep in (". ", "? ", "! ", "\n"):
+        idx = cut.rfind(sep)
+        if idx >= max_chars // 2:
+            return cut[: idx + 1].strip()
+    sp = cut.rfind(" ")
+    return (cut[:sp] if sp > max_chars // 2 else cut).strip() + "…"
+
+
 def _extract_date_like_patterns(query_text: str, now_dt: Optional[dt.datetime] = None) -> List[str]:
     """
-    Parse natural temporal references ("December 28th", "last year", "December 2025", "2025-12-28")
-    into ordered SQLite `created_at LIKE` patterns (exact day first, then month/year fallback).
+    Parse natural temporal references ("December 28th", "2023", "yesterday", "last week",
+    "last month", "last year", "two years ago", "last summer", "2025-12-28") into ordered
+    SQLite `created_at LIKE` patterns (exact day first, then month/year fallback).
     """
     now = now_dt or dt.datetime.now()
     lo = (query_text or "").lower()
@@ -853,14 +879,32 @@ def _extract_date_like_patterns(query_text: str, now_dt: Optional[dt.datetime] =
     for m in re.finditer(r"\b(20\d{2}-\d{2}(?:-\d{2})?)\b", lo):
         patterns.append(f"{m.group(1)}%")
 
-    # 2. Month name (+ optional day, + optional explicit year or "last year")
-    yr_match = re.search(r"\b(20\d{2})\b", lo)
+    # 2. Relative day/week/month/year expressions
+    if any(p in lo for p in ("earlier today", "this morning", "today")):
+        patterns.append(now.strftime("%Y-%m-%d%"))
+    if "yesterday" in lo:
+        patterns.append((now - dt.timedelta(days=1)).strftime("%Y-%m-%d%"))
+    if "last week" in lo or "past week" in lo:
+        for d in range(1, 10):
+            patterns.append((now - dt.timedelta(days=d)).strftime("%Y-%m-%d%"))
+    if "last month" in lo or "past month" in lo:
+        prev_m_dt = (now.replace(day=1) - dt.timedelta(days=1))
+        patterns.append(prev_m_dt.strftime("%Y-%m-%"))
+    if "few months ago" in lo or "couple months ago" in lo:
+        for delta_days in (60, 90, 120):
+            patterns.append((now - dt.timedelta(days=delta_days)).strftime("%Y-%m-%"))
+
+    # 3. Month name (+ optional day, + optional explicit year or "last year")
+    yr_match = re.search(r"\b(19\d{2}|20\d{2})\b", lo)
     explicit_year = int(yr_match.group(1)) if yr_match else None
     wants_last_year = "last year" in lo or "a year ago" in lo or "year ago" in lo
-    target_year = explicit_year or (now.year - 1 if wants_last_year else None)
+    wants_two_years = "two years ago" in lo or "2 years ago" in lo
+    target_year = explicit_year or (now.year - 2 if wants_two_years else (now.year - 1 if wants_last_year else None))
 
+    matched_month = False
     m_pat = r"\b(" + "|".join(_MONTH_MAP.keys()) + r")\b(?:\s+(\d{1,2})(?:st|nd|rd|th)?)?"
     for m in re.finditer(m_pat, lo):
+        matched_month = True
         mm = _MONTH_MAP[m.group(1)]
         dd = f"{int(m.group(2)):02d}" if m.group(2) and 1 <= int(m.group(2)) <= 31 else None
         if target_year and dd:
@@ -872,11 +916,30 @@ def _extract_date_like_patterns(query_text: str, now_dt: Optional[dt.datetime] =
         else:
             patterns.append(f"%-{mm}-%")
 
-    # 3. Bare "last year" without month -> same month last year, then whole prior year
-    if wants_last_year and not patterns:
-        patterns.append(f"{now.year - 1}-{now.month:02d}-{now.day:02d}%")
-        patterns.append(f"{now.year - 1}-{now.month:02d}-%")
-        patterns.append(f"{now.year - 1}-%")
+    # 4. Seasons ("last summer", "last winter", "in spring 2025")
+    seasons = {
+        "winter": ("12", "01", "02"),
+        "spring": ("03", "04", "05"),
+        "summer": ("06", "07", "08"),
+        "fall": ("09", "10", "11"),
+        "autumn": ("09", "10", "11"),
+    }
+    for sname, months in seasons.items():
+        if re.search(rf"\b{sname}\b", lo):
+            sy = explicit_year or (now.year - 1 if f"last {sname}" in lo else now.year)
+            for mm in months:
+                patterns.append(f"{sy}-{mm}-%")
+
+    # 5. Bare explicit year ("What was I doing in 2023?")
+    if explicit_year and not matched_month:
+        patterns.append(f"{explicit_year}-%")
+
+    # 6. Bare "last year" / "two years ago" without month
+    if (wants_last_year or wants_two_years) and not patterns:
+        ty = now.year - 2 if wants_two_years else now.year - 1
+        patterns.append(f"{ty}-{now.month:02d}-{now.day:02d}%")
+        patterns.append(f"{ty}-{now.month:02d}-%")
+        patterns.append(f"{ty}-%")
 
     return list(dict.fromkeys(patterns))
 
@@ -1003,14 +1066,21 @@ def retrieve_witnesses(
         return []
 
     query_set = set(uniq)
+    topic_terms = {t for t in query_set if t not in _DATE_NOISE_WORDS and not t.isdigit()}
     now_year = dt.datetime.now(dt.timezone.utc).year
     candidates: List[Tuple[float, Dict[str, Any]]] = []
     seen_out: set[str] = set()
 
-    # Prioritize exact/month dated witnesses cleanly when the user asks about a date
+    # Joint Date + Topic scoring: if user asks "what did I say about monads last December?",
+    # passages matching BOTH the date AND topic keywords outrank date-only passages!
     for idx_d, (urn, work, section, para_idx, genre, created_at, text) in enumerate(dated_rows):
         seen_out.add(urn)
-        score = 50.0 - idx_d * 0.5
+        p_terms = set(tokenize_terms(text))
+        t_hits = len(topic_terms & p_terms)
+        if topic_terms:
+            score = (36.0 + t_hits * 8.0) if t_hits > 0 else (12.0 - idx_d * 0.25)
+        else:
+            score = 50.0 - idx_d * 0.5
         candidates.append(
             (
                 score,
@@ -1021,10 +1091,10 @@ def retrieve_witnesses(
                     "para": str(para_idx),
                     "genre": genre,
                     "created_at": created_at,
-                    "text": text[:600],
+                    "text": _clip_passage_clean(text),
                     "full_text": text,
                     "score": round(score, 3),
-                    "term_hits": max(1, len(query_set & set(tokenize_terms(text)))),
+                    "term_hits": max(1, t_hits),
                 },
             )
         )
@@ -1064,7 +1134,7 @@ def retrieve_witnesses(
                     "para": str(para_idx),
                     "genre": genre,
                     "created_at": created_at,
-                    "text": text[:600],
+                    "text": _clip_passage_clean(text),
                     "full_text": text,
                     "score": round(score, 3),
                     "term_hits": hits,

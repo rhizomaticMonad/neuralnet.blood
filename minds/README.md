@@ -44,5 +44,5 @@ blood run --release -- train minds/data/marcus_aurelius/train.txt 200 marcus_mic
 | `train.txt` / `val.txt` | Section-aware 95% / 5% split with zero train/val leakage |
 | `cpt.jsonl` | ~500-word overlapping Continued-Pretraining chunks ready for LoRA Mind Cartridge training |
 | `passages.jsonl` | Verbatim paragraph-level records with book title, section, SHA-256, source URL, and license |
-| `memory.sqlite` | Instant local SQLite FTS5 (BM25-ranked) search index for grounded citations (plugs into `aimodel.blood`) |
+| `memory.sqlite` | Instant local SQLite FTS5 (BM25-ranked) search index for grounded citations (also embedded inside `<id>.mind`) |
 | `manifest.json` | Full hygiene audit (raw vs. clean bytes, word/vocab counts, approx BPE tokens, licenses) |

@@ -128,28 +128,47 @@ def assert_local_private_host() -> None:
         raise RuntimeError("[DATA DIODE DENY] Refusing to train PRIVATE personal mind inside Google Colab!")
 
 
-def load_witnesses_from_mind(mind_path: Path) -> Tuple[Dict[str, str], List[Dict[str, Any]]]:
-    conn = sqlite3.connect(f"file:{mind_path}?mode=ro", uri=True)
+def load_witnesses_from_mind(mind_path: Path, core_only: bool = True) -> Tuple[Dict[str, str], List[Dict[str, Any]]]:
+    """
+    Load witnesses from a single `.mind` file, honoring `kiln/hygiene.py` + `<name>.mind.curation.json`
+    so ONE cartridge keeps 100% of memory searchable (Hippocampus) while Pocket B trains strictly
+    on verified `CORE` passages (Neocortex)!
+    """
+    kiln_dir = Path(__file__).resolve().parent.parent
+    if str(kiln_dir) not in sys.path:
+        sys.path.insert(0, str(kiln_dir))
+    import hygiene
+
+    conn = sqlite3.connect(f"file:{mind_path.resolve()}?mode=ro", uri=True)
     try:
         meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
-        rows = conn.execute(
-            "SELECT urn, work_title, section, genre, created_at, word_count, text "
-            "FROM witnesses WHERE genre != 'fiction' ORDER BY id ASC"
-        ).fetchall()
     finally:
         conn.close()
+
+    rep = hygiene.audit_cartridge(mind_path, compute_file_sha=False)
+    meta["display_name"] = rep["display_name"]
+    all_items = rep["items"]
+    if core_only:
+        selected = [it for it in all_items if it["effective_disposition"] == "CORE"]
+        print(
+            f"  [hygiene] Single-file Two-Layer Split: {len(selected):,} CORE passages selected for Neocortex weights "
+            f"(preserved {rep['counts']['ARCHIVE']:,} ARCHIVE + muted {rep['counts']['QUARANTINED']:,} QUARANTINED in Hippocampus)"
+        )
+    else:
+        selected = [it for it in all_items if it["effective_disposition"] != "QUARANTINED"]
+
     witnesses = [
         {
-            "urn": r[0],
-            "work_title": r[1],
-            "section": r[2],
-            "genre": r[3],
-            "created_at": r[4] or "",
-            "word_count": int(r[5] or 0),
-            "text": r[6] or "",
+            "urn": it["urn"],
+            "work_title": it["work"],
+            "section": it["section"],
+            "genre": it["genre"],
+            "created_at": it["created_at"],
+            "word_count": int(it["word_count"] or 0),
+            "text": it["text"],
         }
-        for r in rows
-        if (r[6] or "").strip()
+        for it in selected
+        if (it["text"] or "").strip()
     ]
     return meta, witnesses
 
@@ -704,8 +723,25 @@ def main() -> None:
         seed=args.seed,
         offline=args.offline,
     )
-    embedded = embed_adapters_into_mind(args.mind_file, adapter_dir, base_model=args.model)
-    print(f"[OK] Embedded local MLX adapter into `{args.mind_file}` -> {json.dumps(embedded)}")
+
+    # Auto-convert MLX -> GGUF so BOTH `mlx` and `gguf` adapters embed into one portable `.mind`!
+    gguf_out: Optional[Path] = None
+    try:
+        kiln_dir = Path(__file__).resolve().parent.parent
+        if str(kiln_dir) not in sys.path:
+            sys.path.insert(0, str(kiln_dir))
+        import mlx_to_gguf
+
+        arch = "qwen3" if "qwen3" in args.model.lower() else ("qwen2" if "qwen2" in args.model.lower() else "llama")
+        cand_gguf = args.work_dir / mind_id / f"{mind_id}.gguf"
+        mlx_to_gguf.convert_mlx_to_gguf(adapter_dir, cand_gguf, arch=arch, outtype="f16")
+        gguf_out = cand_gguf
+        print(f"  [gguf] Converted portable GGUF LoRA -> {cand_gguf} ({cand_gguf.stat().st_size / (1024*1024):.1f} MB)")
+    except Exception as exc:
+        print(f"  [gguf] Optional GGUF auto-embed skipped ({exc}); MLX adapter still embedded cleanly.")
+
+    embedded = embed_adapters_into_mind(args.mind_file, adapter_dir, base_model=args.model, gguf_path=gguf_out)
+    print(f"[OK] Embedded local adapter(s) into `{args.mind_file}` -> {json.dumps(embedded)}")
 
 
 if __name__ == "__main__":

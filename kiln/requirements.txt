@@ -1,0 +1,8 @@
+# Optional Python dependencies for local Apple Silicon MLX training + GGUF LoRA export.
+# Note: `kiln/studio_ui.py`, `kiln/hygiene.py`, `kiln/audit_sheet.py`, and `minds/cartridge.py`
+# require ZERO third-party packages (Python 3.10+ stdlib only!).
+mlx-lm>=0.22.0
+safetensors>=0.4.0
+numpy>=1.26.0
+gguf>=0.14.0
+pyyaml>=6.0

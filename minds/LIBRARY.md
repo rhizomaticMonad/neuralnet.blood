@@ -4,7 +4,7 @@
 >
 > Every single corpus below was cleaned through our **7-Point Automated Data Hygiene Auditor** (`python3 minds/build_mind_corpus.py --audit-all`), stripping **7.9+ MB** of Project Gutenberg legalese, translator introductions, editor biographies, appendices, and back-of-book indexes — leaving **0 boilerplate leaks** and **0 FAILs** across all 46 minds.
 >
-> See [VISION.md](../VISION.md) for our **2-Shelf Curation Architecture** (the lean **Active Inner Table** prioritized for `.mind` LoRA cartridge training vs. the **Extended Archive** available instantly offline via `aimodel minds ask`).
+> See [VISION.md](../VISION.md) for our **2-Shelf Curation Architecture** (the lean **Active Inner Table** prioritized for `.mind` LoRA cartridge training vs. the **Extended Archive** searchable instantly offline in Chronomancer Studio).
 
 This library was curated not as a random list of famous books, but as a **living symphony of distinct human perspectives** — spanning 2,500+ years of classical philosophy, African American liberation thought, depth psychology, sacred mysticism, lyric poetry, modernist fiction, and scientific discovery. Every entry is **100% public domain**, freely trainable, shareable, and paired with a verbatim SQLite FTS5 citation index (`memory.sqlite`).
 

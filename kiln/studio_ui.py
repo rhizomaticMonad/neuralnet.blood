@@ -38,8 +38,10 @@ sys.path.insert(0, str(REPO_ROOT / "minds"))
 sys.path.insert(0, str(REPO_ROOT / "kiln"))
 from audit_sheet import render_audit_sheet_html, render_audit_sheet_markdown  # noqa: E402
 from cartridge import (  # noqa: E402
+    _extract_date_like_patterns,
     retrieve_witnesses,
     route_across_minds_zero_ram,
+    tokenize_terms,
     verify_reply_citations,
 )
 from hygiene import (  # noqa: E402
@@ -185,8 +187,20 @@ def fetch_llama_lora_map(llm_base_url: str) -> Dict[str, int]:
         return {}
 
 
-def call_local_llm(
-    llm_base_url: str,
+def build_retrieval_query(prompt: str, history: Optional[List[Dict[str, str]]]) -> str:
+    """Carry forward previous user topic/date on pronoun follow-ups ('tell me more about that')."""
+    if len(tokenize_terms(prompt)) >= 2 or _extract_date_like_patterns(prompt):
+        return prompt
+    if history:
+        for h in reversed(history):
+            if h.get("role") == "user":
+                prev = str(h.get("content", "")).strip()
+                if prev:
+                    return f"{prev} {prompt}"
+    return prompt
+
+
+def _build_llm_payload(
     model: str,
     system_prompt: str,
     user_prompt: str,
@@ -194,8 +208,8 @@ def call_local_llm(
     lora_scales: Optional[List[Dict[str, Any]]] = None,
     max_tokens: int = 420,
     temperature: float = 0.7,
-) -> str:
-    url = f"{assert_loopback_url(llm_base_url)}/chat/completions"
+    stream: bool = False,
+) -> Dict[str, Any]:
     msgs: List[Dict[str, str]] = []
     if system_prompt.strip():
         msgs.append({"role": "system", "content": system_prompt})
@@ -218,9 +232,28 @@ def call_local_llm(
         "repeat_last_n": 128,
         "presence_penalty": 0.35,
         "max_tokens": max_tokens,
+        "stream": stream,
     }
     if lora_scales:
         payload["lora"] = lora_scales
+    return payload
+
+
+def call_local_llm(
+    llm_base_url: str,
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    history: Optional[List[Dict[str, str]]] = None,
+    lora_scales: Optional[List[Dict[str, Any]]] = None,
+    max_tokens: int = 420,
+    temperature: float = 0.7,
+) -> str:
+    url = f"{assert_loopback_url(llm_base_url)}/chat/completions"
+    payload = _build_llm_payload(
+        model, system_prompt, user_prompt, history=history, lora_scales=lora_scales,
+        max_tokens=max_tokens, temperature=temperature, stream=False,
+    )
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
     try:
@@ -234,6 +267,51 @@ def call_local_llm(
         for tok in ("<think>", "</think>", "<tool_call>", "</tool_call>"):
             text = text.replace(tok, "")
         return text.strip()
+    except urllib.error.URLError as exc:
+        raise RuntimeError(
+            f"Local LLM server unreachable at {url} ({exc}). "
+            "Start offline with: llama-server -m <model.gguf> --port 8080 --cache-type-k q8_0 --cache-type-v q8_0 --lora-init-without-apply"
+        ) from exc
+
+
+def stream_local_llm(
+    llm_base_url: str,
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    history: Optional[List[Dict[str, str]]] = None,
+    lora_scales: Optional[List[Dict[str, Any]]] = None,
+    max_tokens: int = 420,
+    temperature: float = 0.7,
+):
+    """Yield live SSE text deltas from local `llama-server` (`127.0.0.1` only)."""
+    url = f"{assert_loopback_url(llm_base_url)}/chat/completions"
+    payload = _build_llm_payload(
+        model, system_prompt, user_prompt, history=history, lora_scales=lora_scales,
+        max_tokens=max_tokens, temperature=temperature, stream=True,
+    )
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=120.0) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="ignore").strip()
+                if not line.startswith("data:"):
+                    continue
+                chunk_str = line[5:].strip()
+                if not chunk_str or chunk_str == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(chunk_str)
+                except Exception:
+                    continue
+                delta = ((obj.get("choices") or [{}])[0]).get("delta") or {}
+                piece = delta.get("content")
+                if piece:
+                    for tok in ("<think>", "</think>", "<tool_call>", "</tool_call>"):
+                        piece = piece.replace(tok, "")
+                    if piece:
+                        yield piece
     except urllib.error.URLError as exc:
         raise RuntimeError(
             f"Local LLM server unreachable at {url} ({exc}). "
@@ -266,14 +344,19 @@ def build_mind_system_prompt(
     if prior_council_turns:
         prior_txt = "\n".join(f"- {speaker}: {reply}" for speaker, reply in prior_council_turns)
         base += "\n\nPrevious voices at this Roundtable:\n" + prior_txt
+    today_str = dt.datetime.now().strftime("%A, %B %d, %Y")
     if witnesses:
-        today_str = dt.datetime.now().strftime("%A, %B %d, %Y")
         def _fmt_w(idx: int, w: Dict[str, Any]) -> str:
             when = str(w.get("created_at") or "").strip()
             lbl = f"{when} · {w['work']}" if when else f"{w['work']}, {w['section']}"
             return f"[{idx}] ({lbl}): \"{w['text']}\""
         cited = "\n".join(_fmt_w(i, w) for i, w in enumerate(witnesses, 1))
         base += f"\n\nToday is {today_str}. Archive passages:\n" + cited
+    else:
+        base += (
+            f"\n\nToday is {today_str}. No matching archive passages were found for this query. "
+            "Answer directly in your own voice, and if asked about a specific person, date, or event you do not recognize, say plainly that you do not know rather than inventing details."
+        )
     return base
 
 
@@ -890,7 +973,7 @@ INDEX_HTML = r"""<!doctype html>
   </div>
 
   <div class="composer">
-    <textarea id="prompt" rows="1" placeholder="Write or speak…"></textarea>
+    <textarea id="prompt" rows="1" placeholder="Write a thought or question…"></textarea>
     <button id="send" type="button" aria-label="Send">→</button>
   </div>
 </main>
@@ -1004,6 +1087,10 @@ function updateChrome() {
   if (barPlugtaOn) tags.push('challenge');
   if (clearnessOn) tags.push('questions');
   if (rawWeightsOn) tags.push('raw');
+  if (val !== '__roundtable__') {
+    const cur = MINDS.find(m => m.mind_id === val) || MINDS[0];
+    if (cur && cur.lora_mounted === false) tags.push('base only');
+  }
   $('activeModes').textContent = tags.join(' · ');
 
   if (val === '__roundtable__') {
@@ -1012,9 +1099,39 @@ function updateChrome() {
     const cur = MINDS.find(m => m.mind_id === val) || MINDS[0];
     if (cur) {
       const wits = Number(cur.witnesses || 0).toLocaleString();
-      $('cartridgeMeta').textContent = `${cur.file_name || cur.mind_id + '.mind'} · ${cur.size_mb ?? '?'} MB · ${wits} passages`;
+      const loraTag = cur.lora_mounted === false ? ' · base only' : '';
+      $('cartridgeMeta').textContent = `${cur.file_name || cur.mind_id + '.mind'} · ${cur.size_mb ?? '?'} MB · ${wits} passages${loraTag}`;
     }
   }
+}
+
+function threadStorageKey() {
+  return 'chronomancer_thread_v1:' + ($('voiceSelect').value || 'default');
+}
+
+let SAVED_TURNS = [];
+
+function persistThread() {
+  try {
+    localStorage.setItem(threadStorageKey(), JSON.stringify({ history: HISTORY.slice(-24), turns: SAVED_TURNS.slice(-40) }));
+  } catch (_) {}
+}
+
+function restoreThread() {
+  HISTORY = [];
+  SAVED_TURNS = [];
+  $('feed').innerHTML = '<div class="empty-state" id="emptyState"><p class="empty-title">Begin.</p></div>';
+  try {
+    const raw = localStorage.getItem(threadStorageKey());
+    if (!raw) return;
+    const obj = JSON.parse(raw);
+    HISTORY = Array.isArray(obj.history) ? obj.history : [];
+    SAVED_TURNS = Array.isArray(obj.turns) ? obj.turns : [];
+    for (const item of SAVED_TURNS) {
+      if (item.kind === 'user') addUserTurn(item.text);
+      else if (item.kind === 'mind') addMindTurn(item.speaker, item.gate, item.body, item.witnesses, item.loraMounted);
+    }
+  } catch (_) {}
 }
 
 async function boot(preserveSelected) {
@@ -1056,6 +1173,7 @@ async function boot(preserveSelected) {
     tsel.value = traceState.mindId;
   }
   updateChrome();
+  if (!preserveSelected) restoreThread();
 
   if (location.hash === '#trace' && document.body.getAttribute('data-view') !== 'trace') {
     openTraceView();
@@ -1232,7 +1350,7 @@ document.addEventListener('keydown', e => {
   }
 });
 
-$('voiceSelect').addEventListener('change', updateChrome);
+$('voiceSelect').addEventListener('change', () => { updateChrome(); restoreThread(); });
 
 function setToggle(btnId, on) {
   const b = $(btnId);
@@ -1265,6 +1383,8 @@ $('themeToggle').addEventListener('click', () => {
 });
 $('resetChat').addEventListener('click', () => {
   HISTORY = [];
+  SAVED_TURNS = [];
+  try { localStorage.removeItem(threadStorageKey()); } catch (_) {}
   $('feed').innerHTML = '<div class="empty-state" id="emptyState"><p class="empty-title">Begin.</p></div>';
   $('lensMenu').classList.remove('open');
   $('lensBtn').classList.remove('open');
@@ -1304,39 +1424,47 @@ function cleanSourceTitle(raw) {
   return s || 'Archive passage';
 }
 
-function addMindTurn(speaker, gateObj, body, witnesses) {
+function renderWitnessDrawer(witnesses) {
+  if (!witnesses || !witnesses.length) return '';
+  const items = witnesses.map(w => {
+    const dtTag = w.created_at ? `${escapeHtml(w.created_at)} · ` : '';
+    const cleanSrc = dtTag + escapeHtml(cleanSourceTitle(w.work));
+    const clip = escapeHtml((w.text || '').slice(0, 260));
+    return `<div class="wit-item"><span class="wit-src">${cleanSrc}</span>"${clip}${w.text.length > 260 ? '…' : ''}"</div>`;
+  }).join('');
+  return `<details class="witnesses"><summary>${witnesses.length} source${witnesses.length === 1 ? '' : 's'}</summary><div class="wit-list">${items}</div></details>`;
+}
+
+function renderBadges(gateObj, loraMounted) {
+  const badges = [];
+  if (loraMounted === false) badges.push('<span class="gate-warn">base only · lora not mounted</span>');
+  const unv = gateObj ? Number(gateObj.unverified_count || 0) : 0;
+  if (unv > 0) badges.push(`<span class="gate-warn">${unv} unverified quote${unv === 1 ? '' : 's'}</span>`);
+  return badges.join(' ');
+}
+
+function addMindTurn(speaker, gateObj, body, witnesses, loraMounted) {
   clearEmpty();
   const el = document.createElement('article');
   el.className = 'turn-mind';
-  const unv = gateObj ? Number(gateObj.unverified_count || 0) : 0;
-  const warnHtml = unv > 0
-    ? `<span class="gate-warn">${unv} unverified quote${unv === 1 ? '' : 's'}</span>`
-    : '';
-  let witHtml = '';
-  if (witnesses && witnesses.length) {
-    const items = witnesses.map(w => {
-      const cleanSrc = escapeHtml(cleanSourceTitle(w.work));
-      const clip = escapeHtml((w.text || '').slice(0, 220));
-      return `<div class="wit-item"><span class="wit-src">${cleanSrc}</span>"${clip}${w.text.length > 220 ? '…' : ''}"</div>`;
-    }).join('');
-    witHtml = `<details class="witnesses"><summary>${witnesses.length} source${witnesses.length === 1 ? '' : 's'}</summary><div class="wit-list">${items}</div></details>`;
-  }
   el.innerHTML = `
     <div class="turn-head">
       <span class="speaker">${escapeHtml(speaker)}</span>
-      ${warnHtml}
+      <span>${renderBadges(gateObj, loraMounted)}</span>
     </div>
     <div class="mind-prose">${escapeHtml(body)}</div>
-    ${witHtml}
+    ${renderWitnessDrawer(witnesses)}
   `;
   $('feed').appendChild(el);
   $('feed').scrollTop = $('feed').scrollHeight;
+  return el;
 }
 
 async function submitPrompt() {
   const prompt = ta.value.trim();
   if (!prompt || $('send').disabled) return;
   addUserTurn(prompt);
+  SAVED_TURNS.push({ kind: 'user', text: prompt });
   ta.value = '';
   ta.style.height = 'auto';
   $('send').disabled = true;
@@ -1352,7 +1480,7 @@ async function submitPrompt() {
   const mindId = mode === 'solo' ? selVal : '';
 
   try {
-    const res = await fetch('/api/ask', {
+    const res = await fetch('/api/ask-stream', {
       method: 'POST',
       headers: {'Content-Type':'application/json'},
       body: JSON.stringify({
@@ -1365,20 +1493,69 @@ async function submitPrompt() {
         clearness: clearnessOn,
       })
     });
-    const data = await res.json();
-    waitEl.remove();
-    if (!res.ok) throw new Error(data.error || 'Request failed');
+    if (!res.ok || !res.body) {
+      const errData = await res.json().catch(() => ({ error: 'Request failed' }));
+      throw new Error(errData.error || 'Request failed');
+    }
+
     HISTORY.push({ role: 'user', content: prompt });
-    for (const turn of data.turns) {
-      const bodyTxt = (turn.reply || '').trim() || '(no response)';
-      addMindTurn(turn.speaker, turn.witness_gate, bodyTxt, turn.witnesses);
-      if ((turn.reply || '').trim()) {
-        HISTORY.push({ role: 'assistant', content: turn.reply.trim() });
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    let curEl = null;
+    let curProse = null;
+    let curText = '';
+    let curMeta = null;
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const frames = buf.split('\n\n');
+      buf = frames.pop() || '';
+      for (const frame of frames) {
+        const line = frame.split('\n').find(l => l.startsWith('data:'));
+        if (!line) continue;
+        const ev = JSON.parse(line.slice(5).trim());
+        if (ev.type === 'turn_start') {
+          if (waitEl.parentNode) waitEl.remove();
+          curText = '';
+          curMeta = ev;
+          curEl = addMindTurn(ev.speaker, null, '', [], ev.lora_mounted);
+          curProse = curEl.querySelector('.mind-prose');
+        } else if (ev.type === 'token' && curProse) {
+          curText += ev.text || '';
+          curProse.textContent = curText;
+          $('feed').scrollTop = $('feed').scrollHeight;
+        } else if (ev.type === 'turn_end' && curEl) {
+          const finalTxt = (ev.reply || curText || '').trim() || '(no response)';
+          curProse.textContent = finalTxt;
+          curEl.querySelector('.turn-head span:last-child').innerHTML = renderBadges(ev.witness_gate, ev.lora_mounted);
+          const witHtml = renderWitnessDrawer(ev.witnesses);
+          if (witHtml) curEl.insertAdjacentHTML('beforeend', witHtml);
+          if (finalTxt !== '(no response)') {
+            HISTORY.push({ role: 'assistant', content: finalTxt });
+          }
+          SAVED_TURNS.push({
+            kind: 'mind',
+            speaker: ev.speaker,
+            gate: ev.witness_gate,
+            body: finalTxt,
+            witnesses: ev.witnesses || [],
+            loraMounted: ev.lora_mounted,
+          });
+          persistThread();
+          $('feed').scrollTop = $('feed').scrollHeight;
+        } else if (ev.type === 'error') {
+          throw new Error(ev.error || 'Stream error');
+        }
       }
     }
+    if (waitEl.parentNode) waitEl.remove();
+    persistThread();
   } catch (err) {
-    waitEl.remove();
-    addMindTurn('Studio', { unverified_count: 1 }, String(err), []);
+    if (waitEl.parentNode) waitEl.remove();
+    addMindTurn('Studio', { unverified_count: 1 }, String(err), [], true);
   } finally {
     $('send').disabled = false;
     ta.focus();
@@ -1451,7 +1628,13 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
 
             if path == "/api/minds":
                 minds = discover_minds(minds_dir)
-                self._send_json(200, {"minds": list(minds.values()), "llm_url": safe_llm, "model": model})
+                lora_map = fetch_llama_lora_map(safe_llm)
+                out_minds = []
+                for mid, info in minds.items():
+                    m_copy = dict(info)
+                    m_copy["lora_mounted"] = (mid.lower() in lora_map) if lora_map else True
+                    out_minds.append(m_copy)
+                self._send_json(200, {"minds": out_minds, "llm_url": safe_llm, "model": model})
                 return
 
             if path == "/api/trace":
@@ -1547,7 +1730,7 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                     self._send_json(500, {"error": str(exc)})
                 return
 
-            if parsed.path != "/api/ask":
+            if parsed.path not in ("/api/ask", "/api/ask-stream"):
                 self._send_json(404, {"error": "not found"})
                 return
             try:
@@ -1567,12 +1750,64 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                     return
 
                 lora_map = fetch_llama_lora_map(safe_llm)
+                ret_query = build_retrieval_query(prompt, history)
                 if mode == "roundtable" and len(minds) >= 2:
                     mind_sources = {mid: Path(m["path"]) for mid, m in minds.items()}
-                    ranked = route_across_minds_zero_ram(prompt, mind_sources, temperature=0.55)
+                    ranked = route_across_minds_zero_ram(ret_query, mind_sources, temperature=0.55)
                     speakers = [mid for mid, _prob, _det in ranked[:2] if mid in minds]
                 else:
                     speakers = [mind_id if mind_id in minds else next(iter(minds.keys()))]
+
+                if parsed.path == "/api/ask-stream":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+
+                    def _emit(ev_obj: Dict[str, Any]) -> None:
+                        frame = f"data: {json.dumps(ev_obj, ensure_ascii=False)}\n\n".encode("utf-8")
+                        self.wfile.write(frame)
+                        self.wfile.flush()
+
+                    prior_s: List[Tuple[str, str]] = []
+                    try:
+                        for spk in speakers:
+                            info = minds[spk]
+                            mpath = Path(info["path"])
+                            if raw_weights:
+                                wits = []
+                            else:
+                                muted = get_muted_urns(mpath)
+                                raw_wits = retrieve_witnesses(mpath, ret_query, limit=12, allow_fiction=False)
+                                wits = [w for w in raw_wits if w.get("urn") not in muted][:3]
+                            sys_p = build_mind_system_prompt(
+                                info, wits, clearness, bar_plugta, raw_weights=raw_weights, prior_council_turns=prior_s
+                            )
+                            has_lora = spk.lower() in lora_map
+                            lora_scales = [{"id": lora_map[spk.lower()], "scale": 1.0}] if has_lora else None
+                            lora_mounted = has_lora if lora_map else True
+                            _emit({"type": "turn_start", "mind_id": spk, "speaker": info["display_name"], "lora_mounted": lora_mounted})
+                            parts: List[str] = []
+                            for tok in stream_local_llm(safe_llm, model, sys_p, prompt, history=history, lora_scales=lora_scales):
+                                parts.append(tok)
+                                _emit({"type": "token", "text": tok})
+                            reply = "".join(parts).strip()
+                            gate = verify_reply_citations(reply, wits)
+                            _emit({
+                                "type": "turn_end",
+                                "mind_id": spk,
+                                "speaker": info["display_name"],
+                                "reply": reply,
+                                "witnesses": wits,
+                                "witness_gate": gate,
+                                "lora_mounted": lora_mounted,
+                            })
+                            prior_s.append((info["display_name"], reply))
+                        _emit({"type": "done"})
+                    except Exception as exc:
+                        _emit({"type": "error", "error": str(exc)})
+                    return
 
                 turns = []
                 prior: List[Tuple[str, str]] = []
@@ -1583,17 +1818,24 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                         wits = []
                     else:
                         muted = get_muted_urns(mpath)
-                        raw_wits = retrieve_witnesses(mpath, prompt, limit=12, allow_fiction=False)
+                        raw_wits = retrieve_witnesses(mpath, ret_query, limit=12, allow_fiction=False)
                         wits = [w for w in raw_wits if w.get("urn") not in muted][:3]
-                        if not wits:
-                            wits = fetch_recent_anchor_witnesses(mpath, limit=2, excluded_urns=muted)
                     sys_p = build_mind_system_prompt(
                         info, wits, clearness, bar_plugta, raw_weights=raw_weights, prior_council_turns=prior
                     )
-                    lora_scales = [{"id": lora_map[spk.lower()], "scale": 1.0}] if spk.lower() in lora_map else None
+                    has_lora = spk.lower() in lora_map
+                    lora_scales = [{"id": lora_map[spk.lower()], "scale": 1.0}] if has_lora else None
+                    lora_mounted = has_lora if lora_map else True
                     reply = call_local_llm(safe_llm, model, sys_p, prompt, history=history, lora_scales=lora_scales)
                     gate = verify_reply_citations(reply, wits)
-                    turns.append({"mind_id": spk, "speaker": info["display_name"], "reply": reply, "witnesses": wits, "witness_gate": gate})
+                    turns.append({
+                        "mind_id": spk,
+                        "speaker": info["display_name"],
+                        "reply": reply,
+                        "witnesses": wits,
+                        "witness_gate": gate,
+                        "lora_mounted": lora_mounted,
+                    })
                     prior.append((info["display_name"], reply))
 
                 self._send_json(200, {"turns": turns})

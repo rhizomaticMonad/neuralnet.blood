@@ -1,93 +1,75 @@
-# `neuralnet.blood`
+# Chronomancer (`neuralnet.blood`)
 
-A **zero-dependency, zero-allocation 2026 frontier deep learning lab** written from first principles in **Blood Lang (`v0.0.21`)** — with an AVX2 FMA SIMD compute engine, compiler-enforced deterministic RNG & NaN guards, 2026 sequence architectures (`CausalGQA`, `GatedDeltaNet-2`, `SurpriseGDN2`, `InfiLoop`, `LLM-JEPA`, DeepSeek `Engram`/`mHC`/`GRPO`), a 16 GB laptop local-agent toolkit (guaranteed-valid JSON grammar decoding + `Q4_0` 4-bit quantization), and a matching Google Colab A100 scaling harness.
+**One local open model. Many sovereign `.mind` cartridges. Zero cloud rent.**
+
+Chronomancer is an open-source, offline-first mind foundry built in **Blood Lang** (`pkg/neuralnet`) and zero-dependency Python (`kiln/`, `minds/`). It turns curated public-domain works—or your own private essays, Obsidian notes, and Apple Voice Memos—into portable **`.mind` SQLite cartridges** (`~30–80 MB`) that run 100% offline in Airplane Mode on any **16 GB laptop**.
 
 ---
 
-## Quick Start
+## Why This Exists
 
-Requires [Blood `v0.0.21`](https://github.com/anomalyco/blood/releases). Zero external dependencies.
+- **Console + Cartridge:** One shared `2.5 GB` open base model (`Qwen3-4B-Instruct-2507`, Apache 2.0 via `llama-server`) provides language and logic; each `.mind` file carries **Pocket A** (*Hippocampus* — verbatim FTS5 + date-indexed SQLite archive) and **Pocket B** (*Neocortex* — `28 MB` LoRA voice weights trained strictly on 100%-verbatim human text via Reverse-Q / Instruction Backtranslation).
+- **Compile-Time Privacy Wall (Blood Lang):** Our entire Blood workspace (`pkg/neuralnet`) declares **zero `.Net` capability** in [`pkg/neuralnet/package.blood`](pkg/neuralnet/package.blood). Private ingestion and close-reading hygiene are physically incapable of opening a network socket at compile time—and scan 20,000 passages in `~210 ms`.
+- **Observable Curation & Verbatim Witness Gate:** The offline Studio includes a non-destructive **Trace Inspector** (`Lens → Inspect cartridge`) where the human holds the gavel (`Core | Archive | Quarantine`), exports a SHA-256 **Mastering & Audit Sheet**, and verifies direct quotes sub-millisecond against source passages.
+- **Anti-Sycophancy by Default:** Built-in *Challenge First (Bar Plugta)*, *Questions Only (Quaker Clearness)*, Honest Abstention, and zero-bleed **Sequential Roundtable** multi-LoRA hot-swapping.
 
+---
+
+## Quick Start (100% Offline on a 16 GB Laptop)
+
+### 1. Verify the Pure-Blood Engine
 ```bash
-# Run all 29 unit tests, finite-difference gradchecks, and zero-alloc @budget proofs
-blood test --release
+blood check && blood test
+```
 
-# Verify types, ownership, and 0 lint findings
-blood check && blood lint
+### 2. Run the Offline Multi-Mind Studio (`llama-server` + `studio_ui.py`)
+```bash
+# Terminal 1: Start local llama-server with Qwen3-4B + your mounted 28 MB GGUF cartridges
+llama-server \
+  -m ~/.chronomancer/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf \
+  --lora-init-without-apply \
+  --lora ~/.chronomancer/models/public_loras/leibniz.gguf,~/.chronomancer/models/public_loras/marcus_aurelius.gguf \
+  --cache-type-k q8_0 --cache-type-v q8_0 --ctx-size 4096 \
+  --host 127.0.0.1 --port 8080
 
-# Run the full Frontier Discovery Lab showcase
-blood run --release
+# Terminal 2: Launch the zero-dependency offline Studio UI + Observable Trace Inspector
+python3 kiln/studio_ui.py \
+  --minds-dir ~/.chronomancer/table_minds \
+  --llm-url http://127.0.0.1:8080/v1 \
+  --model qwen3-4b \
+  --host 127.0.0.1 --port 8787
+```
+Open `http://127.0.0.1:8787` (turn Wi-Fi off to verify zero network egress).
 
-# Run the 2026 6-Way Fair SOTA Championship (MQAR-Noise, RULER-VT, MQAR-Boilerplate)
-blood run --release -- bench 600
+### 3. Forge Your Own Private `.private.mind` Locally (Apple Silicon MLX)
+```bash
+# Optional local training deps (Studio UI itself needs zero pip packages)
+pip install -r kiln/requirements.txt
 
-# Run the 2x2 Causal Factorial Ablation (InfiLoop x LLM-JEPA on GatedDeltaNet-2)
-blood run --release -- ablate 600
+# 1. Ingest voice memos / markdown vault natively in pure Blood (zero .Net cap)
+blood run --release --package neuralnet -- mind ingest-voice <RecordingsDir> ~/.chronomancer/private_vault/clean
+blood run --release --package neuralnet -- mind personal my_name ~/.chronomancer/private_vault/clean ~/.chronomancer/private_vault/minds
 
-# Train a BPE + Looped Core + Engram + Muon/WSD model on ANY text/code file
-blood run --release -- train README.md 150 my_model.safetensors
+# 2. Audit in Studio (`Lens -> Inspect cartridge`) and train local 4B LoRA on CORE passages only
+python3 kiln/mlx_local/train_personal.py \
+  --mind-file ~/.chronomancer/private_vault/minds/my_name/my_name.private.mind \
+  --full-voice
 ```
 
 ---
 
-## Measured Highlights
+## Repository Map
 
-| Metric | Verified Result |
+| Path | Role |
 |---|---|
-| **Single-Core SIMD GEMM (`256×256`)** | **`53.14 GFLOP/s`** (`std.simd.f32x8` 4×16 FMA micro-kernel on Ryzen 5 3600) |
-| **Autograd Memory Budget** | **`@budget(max_heap_allocs: 0, max_buffer_copies: 0)`** proved for full Looped `MiniGpt` step |
-| **Streaming KV-Cache Speedup** | **`15.86×` faster** (`9.92 ms → 0.63 ms`) with bit-exact parity + O(1) prefix `rewind()` |
-| **Adaptive-Depth Early Exit** | **`59.5%` compute saved** (`25/28` tokens exit after loop 1, hard tokens run loop 3) |
-| **Constrained JSON Grammar (`grammar.blood`)** | **`100/100` (100%) RFC-8259 valid JSON** even under pure random Gaussian logits |
-| **4-Bit Block Quantization (`quant.blood`)** | **`6.17×` weight compression** (`0.9851` logit cosine sim, `95.5%` top-1 match) |
-| **2026 Championship Winner (`9,257` params)** | **`GDN2 + InfiLoop + JEPA (1-L × 2)` beats 2-L `CausalGQA` (`12,624` params) on all 3 tasks** (`+32.9%` super-additive synergy on 32-token boilerplate recall!) |
-| **Quality Gate** | **39/39 tests passing · `blood check` clean · `0` lint findings · `0` dead code** |
-| **Native `.mind` Spine (`mind.blood`, `peft_mlx.blood`)** | **15.1× faster** corpus auditor (`47.9 ms` vs `722.5 ms` Python), **`26 ms` zero-RAM routing**, compiler-enforced Privacy Data Diode (no `.Net` cap) |
-
-See [RESEARCH_LOG.md](RESEARCH_LOG.md) for the complete, unspun multi-seed tables, causal ablations, and honest limitations.
-
----
-
-## Module Map
-
-| File | What It Does |
-|---|---|
-| `rng.blood` | Effect-tracked deterministic `service Rng` + `Rng.Seeded(seed)` |
-| `tensor.blood` | Flat contiguous `f32` `Tensor`, Named `Axis`/`Shape` (blocks silent broadcasting), finite checks |
-| `compute.blood` | Zero-alloc `service Compute` (`Compute.Cpu`, `Compute.Simd` 4×16 AVX2, stackable `NanGuard` & `Profile`) |
-| `autograd.blood` | Reusable flat-slab `Tape` with exact analytical backward for `causal_gqa`, `rope`, `rms_norm_heads`, `delta_attn`, `gdn2_attn` (May 2026 Gated DeltaNet-2 + `SurpriseGDN2`), and `jepa_next_loss` |
-| `nn.blood` | `ParamStore`, `GradAccum` mini-batching, `WsdSchedule`, `AdamW`, **Muon** (5-step Newton-Schulz), `Linear`, `RmsNorm`, `SwiGlu` |
-| `gpt.blood` | `MiniGpt` with Looped Core, Oct 2026 `InfiLoop` streaming attention residual, `LLM-JEPA` head, and `EngramMemory` |
-| `kvcache.blood` | Streaming GQA + Looped + Engram `KvCache` with oMLX-style `KvSnapshot` & O(1) `rewind()` |
-| `bpe.blood` | Lossless byte-level `BpeTokenizer` & `CompactBpe` (~2.3× compression on code/prose) |
-| `safetensors.blood` | Memory-safe standard Hugging Face `.safetensors` encoder/decoder + atomic file save/load |
-| `frontier.blood` | DeepSeek `mHC` (Sinkhorn-Knopp Birkhoff projection), DeepSeek `Engram`, and DeepSeek-R1 `GRPO + RLVR` |
-| `neuro_memory.blood` | Catastrophic-interference benchmark (`SurpriseDelta` vs `FixedDeltaNet` vs `Hebbian`) + Adaptive-Depth generation |
-| `experiment.blood` | Strictly held-out `MQAR-Noise`, `RULER-VT`, and `MQAR-Boilerplate` benchmarks + private `runs.jsonl` ledger |
-| `grammar.blood` | Deterministic RFC-8259 JSON FSM logit masker for `CharTokenizer` & `CompactBpe` (0% invalid tool calls) |
-| `quant.blood` | `Q4_0` (block-32) symmetric 4-bit quantization, direct `linear_q4_into` matmul, and end-to-end model audit |
-| `main.blood` | CLI (`default` Discovery Lab, `bench`, `ablate`, `train`, `mind pack|inspect|route|query|audit|personal|convert-mlx|verify-quotes|replay|bagit|sync|ram-check`) |
-| `mind.blood` | Native `bsqlite` single-file `.mind` cartridge spine, compiler-enforced Privacy Data Diode, genre-aware Witness retriever, Zero-RAM semantic router, Witness vs. Scholion citation gate, 16 GB MacBook RAM governor & BagIt export |
-| `peft_mlx.blood` | Pure-Blood `PEFT -> Apple Silicon MLX` LoRA Safetensors converter with F32 parity verification |
-| `corpus.blood` | `15.1×` faster native 7-Point Corpus Hygiene Auditor & private `--personal` cartridge builder |
-| `neuralnet_tests.blood` & `mind_tests.blood` | 38 unit tests, finite-difference gradchecks, zero-alloc `@budget` proofs, Data Diode & fuzz checks |
-| `colab/` | Preemption-proof Google Colab Ultra A100 scaling harness (`scale_a100.py`, `train_blood_on_colab.sh`, `README.md`) |
-
----
-
-## Documentation & Architecture
-
-* **[VISION.md](VISION.md)**: The North Star & Philosophy — Authored Alignment, Technomysticism & the Shared Mental Plane, the Three Domains (`chronomancer.me` / `.dev` / `.world`), Metabolic Citation Karma, and the Anti-Sycophancy Trio.
-* **[docs/HORIZON_PLAYBOOK.md](docs/HORIZON_PLAYBOOK.md)**: Complete Commercial Strategy, 2026 Market Analysis, 3-Tier Atelier & Mastering Craft Protocol, Unified Monorepo Architecture, and the 6 Client-Readiness Engineering Fixes.
-* **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**: Architecture Decision Records (`ADR-01`–`ADR-09`) covering our Blood engine, Mind Cartridges, local privacy boundary, and clean seam into `../aimodel.blood`.
-* **[docs/ROADMAP.md](docs/ROADMAP.md)**: Verified project history (`v0.1` → `v0.8`) and falsifiable milestone gates across Track A (A100 architecture scaling), Track B (Mind Cartridge Factory), and Track C (`aimodel.blood` voice-note studio).
-* **[RESEARCH_LOG.md](RESEARCH_LOG.md)**: Append-only chronological lab notebook with exact multi-seed tables, causal ablations, and negative results.
-* **[minds/LIBRARY.md](minds/LIBRARY.md)**: Annotated Founding Library Compendium — **35 audited public-domain minds & sacred texts** (7.50M clean words, 91,991 verbatim indexed passages, 0 boilerplate leaks).
-* **[eval/golden_prompts.json](eval/golden_prompts.json)** & **[docs/MODEL_CARD_TEMPLATE.md](docs/MODEL_CARD_TEMPLATE.md)**: Frozen 15-prompt voice-note evaluation set and Hugging Face Mind Cartridge Model Card / `lineage.json` standard.
-
----
-
-## Scaling on Google Colab Ultra (A100) & Plugging Into `aimodel.blood`
-
-- **Scale to 2M–20M params on A100:** Follow the 3-step launch guide in [colab/README.md](colab/README.md). Checkpoints save atomically to Google Drive in standard `.safetensors` format.
-- **Future local agent integration (`../aimodel.blood`):** `kvcache.blood` (O(1) prefix caching), `grammar.blood` (guaranteed-valid JSON tool calls), `quant.blood` (`Q4_0` 6× smaller weights), and `safetensors.blood` are designed to drop directly behind `aimodel.blood`'s `service Llm` as a 100% local `Llm.Local` backend on a 16 GB MacBook.
+| [`pkg/neuralnet/`](pkg/neuralnet/) | Pure-Blood ML & `.mind` spine (`mind.blood`, `ingest.blood`, `corpus.blood`, `peft_mlx.blood`, SIMD autograd, `Q4_0`, `blood test` suite). **Zero `.Net` capability.** |
+| [`kiln/studio_ui.py`](kiln/studio_ui.py) | Zero-dependency offline Studio UI (Streaming Desk, Sequential Roundtable, Observable Trace Inspector, Human Gavel sidecar). |
+| [`kiln/hygiene.py`](kiln/hygiene.py) | Shared genre-aware hygiene auditor & non-destructive `.curation.json` ledger mirroring `pkg/neuralnet/ingest.blood`. |
+| [`kiln/audit_sheet.py`](kiln/audit_sheet.py) | Print-ready HTML & Markdown Client Mastering & Provenance Audit Sheet renderer. |
+| [`kiln/mlx_local/train_personal.py`](kiln/mlx_local/train_personal.py) | 100% local Apple Silicon MLX LoRA trainer (Clean ChatML + 100%-verbatim Reverse-Q + auto GGUF embed). |
+| [`kiln/mlx_to_gguf.py`](kiln/mlx_to_gguf.py) | Zero-PyTorch NumPy MLX → `llama.cpp` GGUF LoRA converter (`< 1 s`). |
+| [`minds/`](minds/) | Public-domain Founding Library (`catalog.json`, `build_mind_corpus.py`, `cartridge.py` date-aware retrieval & Witness Gate). |
+| [`site/index.html`](site/index.html) | Self-contained fine-press showcase page (`chronomancer.me`, zero external assets). |
+| [`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md) | Plain-English technical breakdown & Corpus Sizing Guide. |
+| [`docs/PRIOR_ART_AND_NOVELTY.md`](docs/PRIOR_ART_AND_NOVELTY.md) | Honest prior art, what Chronomancer innovates, Blood Lang differentiator, and four communication lenses. |
+| [`VISION.md`](VISION.md) | Core philosophy (Authored Alignment, Console + Cartridge, Anti-Sycophancy). |

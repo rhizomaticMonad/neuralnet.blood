@@ -1061,6 +1061,63 @@
           "start_occurrence": 2
         }
       ]
+    },
+    "wittgenstein": {
+      "display_name": "Ludwig Wittgenstein",
+      "era": "1889–1951",
+      "tradition": "Philosophy of Language & Logic",
+      "voice_notes": "Crystalline, aphoristic austerity on the limits of language, logical form, what can be said clearly versus what only shows itself, and where one must pass over in silence.",
+      "preserve_linebreaks": false,
+      "works": [
+        {
+          "title": "Tractatus Logico-Philosophicus (Preface)",
+          "wikisource_page": "Tractatus Logico-Philosophicus/Preface",
+          "translator": "C. K. Ogden & F. P. Ramsey (1922)",
+          "license": "Public Domain (US, pre-1929)"
+        },
+        {
+          "title": "Tractatus Logico-Philosophicus (1)",
+          "wikisource_page": "Tractatus Logico-Philosophicus/1",
+          "translator": "C. K. Ogden & F. P. Ramsey (1922)",
+          "license": "Public Domain (US, pre-1929)"
+        },
+        {
+          "title": "Tractatus Logico-Philosophicus (2)",
+          "wikisource_page": "Tractatus Logico-Philosophicus/2",
+          "translator": "C. K. Ogden & F. P. Ramsey (1922)",
+          "license": "Public Domain (US, pre-1929)"
+        },
+        {
+          "title": "Tractatus Logico-Philosophicus (3)",
+          "wikisource_page": "Tractatus Logico-Philosophicus/3",
+          "translator": "C. K. Ogden & F. P. Ramsey (1922)",
+          "license": "Public Domain (US, pre-1929)"
+        },
+        {
+          "title": "Tractatus Logico-Philosophicus (4)",
+          "wikisource_page": "Tractatus Logico-Philosophicus/4",
+          "translator": "C. K. Ogden & F. P. Ramsey (1922)",
+          "license": "Public Domain (US, pre-1929)"
+        },
+        {
+          "title": "Tractatus Logico-Philosophicus (5)",
+          "wikisource_page": "Tractatus Logico-Philosophicus/5",
+          "translator": "C. K. Ogden & F. P. Ramsey (1922)",
+          "license": "Public Domain (US, pre-1929)"
+        },
+        {
+          "title": "Tractatus Logico-Philosophicus (6)",
+          "wikisource_page": "Tractatus Logico-Philosophicus/6",
+          "translator": "C. K. Ogden & F. P. Ramsey (1922)",
+          "license": "Public Domain (US, pre-1929)"
+        },
+        {
+          "title": "Tractatus Logico-Philosophicus (7)",
+          "wikisource_page": "Tractatus Logico-Philosophicus/7",
+          "translator": "C. K. Ogden & F. P. Ramsey (1922)",
+          "license": "Public Domain (US, pre-1929)"
+        }
+      ]
     }
   }
 }

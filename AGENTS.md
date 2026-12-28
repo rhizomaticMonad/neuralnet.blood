@@ -8,4 +8,4 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
 - **Three-Tier Personal Mind Progression (`me.mind`):**
   1. `me_raw` — unfiltered solo voice memos + daily notes (authentic cadence & associative leaps; chores/lectures filtered out).
   2. `me_clean` — lightly proofread edition (ASR homophones/typos fixed while keeping verbatim phrasing & audio timecodes).
-  3. `me_core` — pruned high-signal Kernels (`aimodel kernels` `v1 -> v2 -> v3`) while raw/clean remain searchable in SQLite (`Hippocampus` vs. `Neocortex`).
+  3. `me_core` — pruned high-signal Core passages (audited in pure Blood + Studio Trace Inspector) while raw/clean remain searchable in SQLite (`Hippocampus` vs. `Neocortex`).
