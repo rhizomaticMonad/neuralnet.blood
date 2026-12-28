@@ -59,8 +59,42 @@ The entire cloud "personal AI / digital twin / voice PKM / legacy" sector suffer
 * **Why It Closes:** Eliminates both family deal-breakers: *AI putting fake words in Grandpa's mouth* (solved by the **Verbatim Witness Citation Gate**) and *the startup shutting down like HereAfter AI* (solved by a **single offline `.mind` file on an archival USB**).
 
 ### The 60-Second "Bam, Pow" Proof & Physical Delivery Ceremony
-1. **The "Airplane Mode" Cold Outreach Demo:** Pick 5–10 dream authors/founders with public essays. Spend `$5` on Colab to kiln a mini v0.1 `.mind`. Record a 60-second Loom: **visibly toggle macOS Wi-Fi OFF** → Left side: ChatGPT/NotebookLM giving generic bullet mush + paraphrased claims; Right side: their offline `.mind` answering in their unmistakable cadence with clickable verbatim Witness citations, then refusing to hallucinate on a trick question.
-2. **The Physical Sovereign Artifact (~$25 cost, turns a zip file into a $3,500–$10,000 asset):** Deliver bespoke commissions on a **laser-engraved anodized aluminum encrypted USB-C drive** inside a minimalist box containing `ClientName.mind`, the offline Mac runner + daily voice companion, and a printed **Witness & Air-Gap Verification Card** (word count, witness count, SHA-256 cartridge hash, 0-byte network-egress proof).
+1. **The "Airplane Mode" Cold Outreach Demo:** Pick 5–10 dream authors/founders with public essays. Spend `$5` on Colab (or 8 min locally on Apple Silicon) to kiln a mini v0.1 `.mind`. Record a 60-second screen capture: **visibly toggle macOS Wi-Fi OFF** → Left side: ChatGPT/NotebookLM giving generic bullet mush + paraphrased claims; Right side: their offline `.mind` answering in their unmistakable cadence with clickable verbatim Witness citations, then refusing to hallucinate on a trick question.
+2. **The Physical Sovereign Artifact (~$25 cost, turns a zip file into a $3,500–$10,000 asset):** Deliver bespoke commissions on a **laser-engraved anodized aluminum encrypted USB-C drive** inside a minimalist box containing `ClientName.mind`, the offline Mac/Windows runner (`llama-server` + Studio UI) + daily voice companion, and a printed **Witness & Air-Gap Verification Card** (word count, witness count, SHA-256 cartridge hash, 0-byte network-egress proof).
+
+---
+
+### 2B. Complete Client Offer Architecture (Corpus Sizing, The Alignment Practice & Founding Spots)
+
+#### Empirical Corpus Sizing Guide (What to Tell Any Prospect)
+| Archive Size (Clean First-Person Words) | Equivalent Source Material | Recommended Build Path |
+|---|---|---|
+| **`< 15,000` words** | A few essays or 1–2 hrs of audio | Start with a **Basted Cartridge** (SQLite Witnesses + Mind Pattern) + 2–3 guided interviews before training LoRA weights. |
+| **`15,000 – 45,000` words** | 1 short book, ~30 essays, or 3–5 hrs of clean solo audio | Viable LoRA (`r=16`, local RAFT Q&A synthesis + strict Witness grounding). |
+| **`50,000 – 250,000` words** *(Sweet Spot)* | 1–3 nonfiction books, ~100+ essays/memos, or 10–35 hrs of solo voice memos | **Peak voice fidelity & zero noise** (`marcus_aurelius` = 57K, `leibniz` = 191K). Distinct cadence, sharp worldview, fast mastering. |
+| **`500,000 – 2,000,000+` words** | 10+ years of journals or 2,000+ voice memos (Client #0 verified!) | **Two-Layer Split required:** 100% of clean notes/memos go into SQLite **Witnesses** (*Hippocampus* — total recall), while LoRA weights train **only on the pruned 50K–250K-word core** (*Neocortex* — sharp voice without everyday errands or old noise bleeding in). |
+
+#### The 3-Part High-Trust Offer (Why SaaS Tools Like Uare.ai / Delphi Can't Touch This)
+Software SaaS sells a rented chatbot widget. Chronomancer sells **authored clarity + a sovereign forever artifact**:
+
+1. **Part 1 — Pruning & Alignment Intake (Before Training):**
+   Sit with the client (1–2 sessions) to separate what stays in searchable archive from what enters their core weights—pruning outgrown beliefs, errands, and fluff, and chalking their **Mind Pattern** (*"Which convictions are truly your spine right now? Where should this mirror challenge your blind spots?"*). For most founders/authors, this pruning session alone is worth half the fee.
+2. **Part 2 — The Sovereign Cartridge + Living Framework:**
+   Deliver `ClientName.mind` + offline **Studio UI** running locally on the 16 GB laptop they already own (Airplane Mode, *Bar Plugta* counter-premise toggle, *Quaker Clearness* toggle, green/amber Witness Gate), paired with the simple **Capture → Prune → Mirror** daily habit (one-tap Apple Voice Memos with instant local `tsrp` extraction → timestamped Kernels `v1 → v2 → v3`).
+3. **Part 3 — Scheduled "Alignment & Cartridge Re-Mastering Review" ($500–$1,500 / Quarter or Semi-Annual):**
+   A fixed 60–90 minute review strictly anchored to the artifact (never unbounded life coaching):
+   * **Drift & Evolution Review:** Compare the last 90 days of Kernels & voice memos against what they declared 90 days ago—spot where thoughts deepened, where loops repeated, and where action drifted from stated philosophy.
+   * **Prune the Next Layer:** Decide together what earned promotion into `v(N+1)` core weights vs. what stays in archival SQLite.
+   * **Re-Master & Deliver:** Fold in the new 90 days of signal (and upgrade onto any newer Apache-2.0 base model when warranted), verify against `eval_replays`, and hand back the checksummed updated `.mind`.
+
+#### Founding Atelier Pre-Sale Offer (Fast-Close Structure for First 3–5 Clients)
+* **Why not pitch `$5,000` cold on Day 1:** Unfamiliar categories stall on `$5,000` cold wires. A capped **Founding Spot Deposit (`$350–$500`, 3–5 spots)** closes in 24 hours on warm leads or targeted cold outreach paired with the 60-second Wi-Fi-OFF proof.
+* **Exact Founding Spot Terms:**
+  * **Deposit:** `$350–$500` upfront to lock 1 of 3 Founding Spots (100% credited toward full mastering).
+  * **48-Hour Deliverable:** A working v0.1 `.mind` file built from their essays/notes/voice memos running **100% offline on their laptop** + a **45-minute Pruning & Alignment Review call**.
+  * **Conversion:** Roll the `$500` straight into **Founding Sovereign Mastering (`$2,500–$3,500` Founding Rate vs. `$5,000` standard)** + optional **$500–$1,000/quarter Alignment & Re-Mastering Review**. If v0.1 doesn't blow them away, they keep the v0.1 file and owe nothing more.
+* **One-Paragraph Pitch (Lead With Proof, Not 10 Layers of Philosophy):**
+  > *"Most AI tools rent your thoughts back to you from a cloud server, flatter your assumptions, and invent fake quotes. I take your real essays, notes, and voice memos, help you prune out the noise into your true philosophical spine, and master them into a single ~50 MB `.mind` file that runs 100% offline on your laptop—in your unmistakable voice, with zero cloud upload, verified verbatim citations, and built-in pushback against your blind spots. I'm opening 3 Founding Spots this week at a $500 deposit (100% credited): in 48 hours you get a working offline v0.1 of your own mind plus a 45-minute Alignment & Pruning session, and if you want to keep going, we set up your daily capture framework and optional quarterly Alignment & Re-Mastering reviews."*
 
 ---
 
