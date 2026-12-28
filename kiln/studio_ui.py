@@ -181,7 +181,7 @@ def build_mind_system_prompt(
     return base
 
 
-INDEX_HTML = """<!doctype html>
+INDEX_HTML = r"""<!doctype html>
 <html lang="en" data-theme="ink">
 <head>
 <meta charset="utf-8" />
@@ -682,7 +682,7 @@ function addUserTurn(text) {
   clearEmpty();
   const el = document.createElement('div');
   el.className = 'turn-user';
-  el.innerHTML = `<div class="turn-label">You</div><div class="turn-body">${escapeHtml(text).replace(/\\n/g,'<br/>')}</div>`;
+  el.innerHTML = `<div class="turn-label">You</div><div class="turn-body">${escapeHtml(text).replace(/\n/g,'<br/>')}</div>`;
   $('feed').appendChild(el);
   $('feed').scrollTop = $('feed').scrollHeight;
 }
