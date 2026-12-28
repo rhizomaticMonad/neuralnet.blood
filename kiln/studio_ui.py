@@ -129,7 +129,10 @@ def call_local_llm(
     try:
         with urllib.request.urlopen(req, timeout=120.0) as resp:
             body = json.loads(resp.read().decode("utf-8"))
-        return str(body["choices"][0]["message"]["content"]).strip()
+        text = str(body["choices"][0]["message"]["content"])
+        for tok in ("<think>", "</think>", "<tool_call>", "</tool_call>"):
+            text = text.replace(tok, "")
+        return text.strip()
     except urllib.error.URLError as exc:
         raise RuntimeError(
             f"Local LLM server unreachable at {url} ({exc}). "
