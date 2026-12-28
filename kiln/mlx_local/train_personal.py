@@ -120,6 +120,8 @@ def load_witnesses_from_mind(mind_path: Path, core_only: bool = True) -> Tuple[D
     else:
         selected = [it for it in all_items if it["effective_disposition"] != "QUARANTINED"]
 
+    strip_cv = str(meta.get("voice_mode", "")).strip().lower() == "scriptural_lens"
+    cv_re = re.compile(r"\[\d{1,3}:\d{1,3}\]\s*")
     witnesses = [
         {
             "urn": it["urn"],
@@ -129,7 +131,7 @@ def load_witnesses_from_mind(mind_path: Path, core_only: bool = True) -> Tuple[D
             "created_at": it["created_at"],
             "word_count": int(it["word_count"] or 0),
             "score": float(it.get("score", 0.0) or 0.0),
-            "text": it["text"],
+            "text": cv_re.sub("", it["text"]).strip() if strip_cv else it["text"],
         }
         for it in selected
         if (it["text"] or "").strip()

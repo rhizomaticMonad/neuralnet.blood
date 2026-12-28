@@ -27,6 +27,7 @@ import json
 import re
 import sqlite3
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -111,7 +112,17 @@ def discover_minds(minds_dir: Path) -> Dict[str, Dict[str, Any]]:
         try:
             meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
             w_cnt = conn.execute("SELECT COUNT(*) FROM witnesses").fetchone()[0]
-            adapters = [r[0] for r in conn.execute("SELECT name FROM adapter_blobs").fetchall()]
+            tables = {
+                r[0]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')").fetchall()
+            }
+            ad_rows = conn.execute("SELECT name, length(payload) FROM adapter_blobs").fetchall()
+            adapters = [r[0] for r in ad_rows]
+            gguf_bytes = next((int(r[1] or 0) for r in ad_rows if r[0] == "gguf"), 0)
+            mlx_bytes = next((int(r[1] or 0) for r in ad_rows if r[0] == "mlx"), 0)
+            adapter_mb = round((gguf_bytes or mlx_bytes) / (1024 * 1024), 1)
+            has_fts5 = "witnesses_fts" in tables
+            has_semantic = "witness_embeddings" in tables
         except Exception:
             continue
         finally:
@@ -133,6 +144,10 @@ def discover_minds(minds_dir: Path) -> Dict[str, Dict[str, Any]]:
             "trust_domain": meta.get("trust_domain", "PRIVATE"),
             "witnesses": w_cnt,
             "adapters": adapters,
+            "adapter_mb": adapter_mb,
+            "has_fts5": has_fts5,
+            "has_semantic": has_semantic,
+            "semantic_model": meta.get("semantic_model", ""),
             "file_name": p.name,
             "size_mb": size_mb,
             "corpus_sha": (meta.get("corpus_sha256", "") or "")[:10],
@@ -416,14 +431,12 @@ def build_mind_prompts(
     if raw_weights:
         return "", "", 0.55
     voice_mode = str(info.get("voice_mode", "persona")).strip().lower()
-    temperature = 0.15 if voice_mode == "textual_witness" else 0.55
+    temperature = 0.15 if voice_mode == "textual_witness" else (0.35 if voice_mode == "scriptural_lens" else 0.55)
     evidence_rule = (
-        "EVIDENCE CONTRACT: The numbered Archive passages [1]..[N] attached to the current question are your "
-        "SOLE authorized source for specific counts, names, genealogies, dates, and Book Chapter:Verse citations. "
-        "NEVER guess, extrapolate, or cite a Book Chapter:Verse, date, list, or count that is not explicitly written "
-        "in [1]..[N]. Carefully distinguish who is speaking and whose father/brother/son is named in each verse. "
-        "If [1]..[N] do not explicitly state an exact answer, say plainly what the retrieved passages show and that "
-        "the exact detail is not stated in them."
+        "EVIDENCE CONTRACT: For specific counts, names, genealogies, dates, and Book Chapter:Verse citations, "
+        "the numbered Archive passages [1]..[N] attached to the current question are your SOLE authorized source—NEVER "
+        "invent or extrapolate a citation, date, list, or count that is not explicitly written in [1]..[N]. "
+        "Carefully distinguish who is speaking and whose father/brother/son is named in each verse."
     )
     if clearness:
         base = (
@@ -438,12 +451,26 @@ def build_mind_prompts(
             "with their exact Book Chapter:Verse citation first, then give a clear, accurate answer in plain English. "
             "(2) Name the specific book, genre, and speaker (e.g., Qoheleth in Ecclesiastes, the Johannine Prologue, Davidic Psalm) "
             "without flattening Scripture into generic platitudes. "
-            "(3) NEVER roleplay or speak in first-person as God, NEVER preach or flatter, and NEVER emit AI disclaimers.\n\n"
+            "(3) NEVER roleplay or speak in first-person as God, NEVER preach or flatter, and NEVER emit AI disclaimers. "
+            "(4) If [1]..[N] do not explicitly state an exact fact or count asked for, say plainly what the retrieved passages show.\n\n"
+            + evidence_rule
+        )
+    elif voice_mode == "scriptural_lens":
+        base = (
+            f"You are speaking through {info['display_name']}—a literary and contemplative Wisdom lens shaped by "
+            "Job, Psalms, Proverbs, Ecclesiastes, Isaiah, and the Gospels. "
+            "RULES: (1) Anchor every reflection in exact verbatim verses from the Archive passages [1]..[N] in double quotes "
+            "with their Book Chapter:Verse citation, then weave a concise, resonant meditation in the living cadence of Wisdom literature. "
+            "(2) Draw real connections between the retrieved texts and the human question without corporate or AI filler. "
+            "(3) NEVER claim in first-person to be God or invent verses that are not in [1]..[N].\n\n"
             + evidence_rule
         )
     else:
         base = (
-            f"You are speaking as {info['display_name']}.\n\n"
+            f"You are speaking as {info['display_name']}. "
+            "For open philosophical or personal questions, speak directly in your authentic voice without meta-commentary "
+            "like 'the archive passages do not contain...'. "
+            "Only abstain when asked for a specific person, date, event, or count that is absent from [1]..[N].\n\n"
             + evidence_rule
         )
     if bar_plugta:
@@ -523,12 +550,12 @@ INDEX_HTML = r"""<!doctype html>
     flex-direction: column;
   }
 
-  /* View toggling: Desk remains 100% pure & uncluttered */
+  /* View toggling: Desk remains 100% pure & uncluttered when Engine X-Ray is closed */
   body[data-view="desk"] #traceView { display: none; }
   body[data-view="trace"] #deskHeader,
-  body[data-view="trace"] #deskMain { display: none; }
+  body[data-view="trace"] #deskShell { display: none; }
 
-  /* Disciplined single-line header: one voice picker, one quiet Lens menu, one offline dot */
+  /* Disciplined single-line header: voice picker, Engine X-Ray toggle, Lens menu */
   header#deskHeader {
     width: 100%;
     max-width: 720px;
@@ -538,6 +565,10 @@ INDEX_HTML = r"""<!doctype html>
     align-items: center;
     justify-content: space-between;
     gap: 16px;
+    transition: max-width 180ms ease;
+  }
+  body[data-engine="on"] header#deskHeader {
+    max-width: 1180px;
   }
   .voice-wrap {
     display: flex;
@@ -658,16 +689,220 @@ INDEX_HTML = r"""<!doctype html>
   }
   .pop-meta:hover { color: var(--text-soft); }
 
-  /* Centered quiet study column */
-  main#deskMain {
+  /* Desk Shell: centered study column + optional live Engine X-Ray Glass Cockpit */
+  #deskShell {
     flex: 1;
     width: 100%;
     max-width: 720px;
     margin: 0 auto;
-    padding: 20px 28px 28px;
+    display: flex;
+    min-height: 0;
+    transition: max-width 180ms ease;
+  }
+  body[data-engine="on"] #deskShell {
+    max-width: 1180px;
+    gap: 0;
+  }
+  main#deskMain {
+    flex: 1;
+    min-width: 0;
+    padding: 14px 28px 28px;
     display: flex;
     flex-direction: column;
     min-height: 0;
+  }
+  aside#enginePanel {
+    display: none;
+    width: 400px;
+    flex-shrink: 0;
+    border-left: 1px solid var(--hairline);
+    padding: 14px 22px 24px;
+    overflow-y: auto;
+    font-family: var(--sans);
+    background: var(--bg);
+    scrollbar-width: thin;
+  }
+  body[data-engine="on"] aside#enginePanel {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .quiet-btn.active { color: var(--gold); }
+
+  /* Engine X-Ray cards */
+  .eng-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--hairline);
+  }
+  .eng-title {
+    font-family: var(--mono);
+    font-size: 0.68rem;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--gold);
+  }
+  .eng-sub {
+    font-family: var(--mono);
+    font-size: 0.64rem;
+    color: var(--muted);
+  }
+  .eng-card {
+    background: var(--surface);
+    border: 1px solid var(--hairline);
+    border-radius: 7px;
+    padding: 11px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .eng-card-lbl {
+    font-family: var(--mono);
+    font-size: 0.62rem;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .eng-kv {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 5px 12px;
+    font-size: 0.76rem;
+    line-height: 1.45;
+  }
+  .eng-k {
+    font-family: var(--mono);
+    font-size: 0.66rem;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .eng-v {
+    color: var(--text-soft);
+    word-break: break-word;
+  }
+  .eng-v code {
+    font-family: var(--mono);
+    font-size: 0.7rem;
+    color: var(--text);
+  }
+  .pill-ok {
+    font-family: var(--mono); font-size: 0.62rem; color: var(--ok);
+    background: var(--ok-bg); padding: 1px 6px; border-radius: 3px;
+  }
+  .pill-gold {
+    font-family: var(--mono); font-size: 0.62rem; color: var(--gold);
+    background: var(--gold-bg); padding: 1px 6px; border-radius: 3px;
+  }
+  .pill-warn {
+    font-family: var(--mono); font-size: 0.62rem; color: var(--warn);
+    background: var(--warn-bg); padding: 1px 6px; border-radius: 3px;
+  }
+  .pill-muted {
+    font-family: var(--mono); font-size: 0.62rem; color: var(--text-soft);
+    background: var(--hairline); padding: 1px 6px; border-radius: 3px;
+  }
+
+  /* Roundtable router probability bars */
+  .rt-row {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    font-size: 0.74rem;
+  }
+  .rt-row-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .rt-name { color: var(--text-soft); }
+  .rt-row.picked .rt-name { color: var(--text); font-weight: 500; }
+  .rt-pct { font-family: var(--mono); font-size: 0.66rem; color: var(--muted); }
+  .rt-row.picked .rt-pct { color: var(--gold); }
+  .rt-bar-bg {
+    height: 4px;
+    border-radius: 2px;
+    background: var(--hairline);
+    overflow: hidden;
+  }
+  .rt-bar-fill {
+    height: 100%;
+    background: var(--muted);
+    border-radius: 2px;
+  }
+  .rt-row.picked .rt-bar-fill { background: var(--gold); }
+  .rt-sig {
+    font-family: var(--mono);
+    font-size: 0.6rem;
+    color: var(--muted);
+  }
+
+  /* Scout passage cards inside Engine X-Ray */
+  .scout-item {
+    border-top: 1px solid var(--hairline);
+    padding-top: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .scout-item:first-of-type { border-top: none; padding-top: 0; }
+  .scout-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .scout-src {
+    font-family: var(--mono);
+    font-size: 0.66rem;
+    color: var(--text);
+  }
+  .scout-urn {
+    font-family: var(--mono);
+    font-size: 0.59rem;
+    color: var(--muted);
+    word-break: break-all;
+  }
+  .scout-txt {
+    font-family: var(--serif);
+    font-size: 0.8rem;
+    line-height: 1.48;
+    color: var(--text-soft);
+  }
+
+  /* Quiet 1-line Roundtable Router Ledger inside the chat feed */
+  .router-ledger {
+    font-family: var(--mono);
+    font-size: 0.66rem;
+    color: var(--muted);
+    padding: 7px 12px;
+    border: 1px solid var(--hairline);
+    border-radius: 6px;
+    background: var(--surface);
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+  }
+  .router-ledger .rl-tag { color: var(--gold); text-transform: uppercase; letter-spacing: 0.08em; }
+  .router-ledger .rl-hit { color: var(--text-soft); }
+  .turn-mind.selected-turn { border-left-color: var(--gold); }
+  .turn-mind { cursor: pointer; }
+  @media (max-width: 960px) {
+    body[data-engine="on"] #deskShell { flex-direction: column; }
+    aside#enginePanel {
+      width: 100%;
+      border-left: none;
+      border-top: 1px solid var(--hairline);
+      max-height: 44vh;
+    }
   }
   #feed {
     flex: 1;
@@ -1066,6 +1301,7 @@ INDEX_HTML = r"""<!doctype html>
   </div>
   <div class="header-right">
     <span class="active-modes" id="activeModes"></span>
+    <button type="button" class="quiet-btn" id="engineBtn" title="Show or hide live Engine X-Ray panel">Engine</button>
     <button type="button" class="quiet-btn" id="lensBtn">Lens</button>
     <div class="popover" id="lensMenu">
       <button type="button" class="pop-item" id="barPlugta">
@@ -1096,6 +1332,7 @@ INDEX_HTML = r"""<!doctype html>
   </div>
 </header>
 
+<div id="deskShell">
 <main id="deskMain">
   <div id="feed">
     <div class="empty-state" id="emptyState">
@@ -1108,6 +1345,15 @@ INDEX_HTML = r"""<!doctype html>
     <button id="send" type="button" aria-label="Send">→</button>
   </div>
 </main>
+
+<aside id="enginePanel" aria-label="Behind-the-scenes Engine X-Ray">
+  <div class="eng-head">
+    <span class="eng-title">Engine X-Ray</span>
+    <span class="eng-sub" id="engStatus">idle · offline</span>
+  </div>
+  <div id="engBody"></div>
+</aside>
+</div>
 
 <section id="traceView" aria-label="Observable Trace Inspector">
   <div class="trace-top">
@@ -1184,10 +1430,14 @@ INDEX_HTML = r"""<!doctype html>
 <script>
 const $ = id => document.getElementById(id);
 let MINDS = [];
+let CONSOLE_MODEL = 'local';
 let HISTORY = [];
 let rawWeightsOn = false;
 let barPlugtaOn = false;
 let clearnessOn = false;
+let engineOpen = false;
+let inspectedTurnIdx = -1;
+let lastRouting = null;
 
 let traceState = {
   mindId: '',
@@ -1248,22 +1498,248 @@ function persistThread() {
   } catch (_) {}
 }
 
+function setEngineOpen(open, persist) {
+  engineOpen = Boolean(open);
+  document.body.setAttribute('data-engine', engineOpen ? 'on' : 'off');
+  $('engineBtn').classList.toggle('active', engineOpen);
+  if (persist) {
+    try { localStorage.setItem('chronomancer_engine_panel', engineOpen ? 'on' : 'off'); } catch (_) {}
+  }
+  if (engineOpen) renderEnginePanel();
+}
+
+function initEnginePref() {
+  let pref = null;
+  try { pref = localStorage.getItem('chronomancer_engine_panel'); } catch (_) {}
+  if (pref === 'on') setEngineOpen(true, false);
+  else if (pref === 'off') setEngineOpen(false, false);
+  else setEngineOpen(window.innerWidth >= 1040, false);
+}
+
+$('engineBtn').addEventListener('click', () => setEngineOpen(!engineOpen, true));
+
+function scoutBadgeHtml(mode) {
+  const m = String(mode || 'bm25').toLowerCase();
+  if (m === 'exact_verse') return '<span class="pill-ok">EXACT VERSE</span>';
+  if (m === 'date') return '<span class="pill-ok">DATE</span>';
+  if (m === 'hybrid') return '<span class="pill-gold">HYBRID · KW+SEM</span>';
+  if (m === 'semantic') return '<span class="pill-gold">SEMANTIC</span>';
+  return '<span class="pill-muted">BM25</span>';
+}
+
+function renderRouterCard(routing) {
+  if (!Array.isArray(routing) || !routing.length) return '';
+  const rows = routing.map(r => {
+    const pct = Math.round((Number(r.prob) || 0) * 100);
+    return `
+      <div class="rt-row ${r.picked ? 'picked' : ''}">
+        <div class="rt-row-top">
+          <span class="rt-name">${escapeHtml(r.display_name || r.mind_id)}${r.picked ? ' · speaking' : ''}</span>
+          <span class="rt-pct">${pct}%</span>
+        </div>
+        <div class="rt-bar-bg"><div class="rt-bar-fill" style="width:${Math.max(2, pct)}%"></div></div>
+        <div class="rt-sig">centroid ${(r.centroid ?? 0).toFixed(2)} · bm25 ${(r.witness_bm25 ?? 0).toFixed(2)} · profile ${(r.profile ?? 0).toFixed(2)}</div>
+      </div>`;
+  }).join('');
+  return `
+    <div class="eng-card">
+      <div class="eng-card-lbl"><span>Roundtable Router · Zero-RAM</span><span>${routing.length} minds scored</span></div>
+      ${rows}
+    </div>`;
+}
+
+function renderEngineIdle() {
+  const selVal = $('voiceSelect').value;
+  $('engStatus').textContent = 'ready · loopback';
+  if (selVal === '__roundtable__') {
+    const listHtml = MINDS.map(m => {
+      const partB = (m.voice_mode === 'textual_witness' || !m.adapters || !m.adapters.length)
+        ? '<span class="pill-muted">Basted 0 MB</span>'
+        : (m.lora_mounted ? `<span class="pill-ok">LoRA ${m.adapter_mb || '?'} MB</span>` : '<span class="pill-warn">LoRA unmounted</span>');
+      const idxTag = m.has_semantic ? 'FTS5 + 256d Sem' : (m.has_fts5 ? 'FTS5' : 'Scan');
+      return `<div class="rt-row"><div class="rt-row-top"><span class="rt-name">${escapeHtml(m.display_name)}</span>${partB}</div><div class="rt-sig">${Number(m.witnesses || 0).toLocaleString()} passages · ${idxTag} · ${m.voice_mode}</div></div>`;
+    }).join('');
+    $('engBody').innerHTML = `
+      <div class="eng-card">
+        <div class="eng-card-lbl"><span>Console</span><span class="pill-ok">OFFLINE</span></div>
+        <div class="eng-kv">
+          <span class="eng-k">Engine</span><span class="eng-v"><code>${escapeHtml(CONSOLE_MODEL)}</code> on <code>127.0.0.1</code></span>
+          <span class="eng-k">Mode</span><span class="eng-v">Sequential Roundtable (top 2 routed per turn, 0% LoRA cross-bleed)</span>
+        </div>
+      </div>
+      <div class="eng-card">
+        <div class="eng-card-lbl"><span>Seated At The Table</span><span>${MINDS.length} cartridges</span></div>
+        ${listHtml}
+      </div>`;
+    return;
+  }
+  const cur = MINDS.find(m => m.mind_id === selVal) || MINDS[0];
+  if (!cur) {
+    $('engBody').innerHTML = '<div class="eng-card"><span class="eng-v">No cartridges loaded.</span></div>';
+    return;
+  }
+  const isBasted = (cur.voice_mode === 'textual_witness' || !cur.adapters || !cur.adapters.length);
+  const partBLabel = isBasted
+    ? 'Basted (0 MB LoRA · pure textual witness)'
+    : `${cur.adapter_mb || '?'} MB GGUF LoRA (${cur.lora_mounted ? 'mounted · scale 1.0' : 'NOT mounted'})`;
+  const idxLabel = [cur.has_fts5 ? 'FTS5 BM25' : null, cur.has_semantic ? '256d Semantic' : null].filter(Boolean).join(' + ') || 'Scan';
+  $('engBody').innerHTML = `
+    <div class="eng-card">
+      <div class="eng-card-lbl"><span>Active Cartridge Anatomy</span><span class="pill-ok">${escapeHtml(cur.trust_domain || 'PRIVATE')}</span></div>
+      <div class="eng-kv">
+        <span class="eng-k">Console</span><span class="eng-v"><code>${escapeHtml(CONSOLE_MODEL)}</code> (loopback)</span>
+        <span class="eng-k">Part A</span><span class="eng-v">${Number(cur.witnesses || 0).toLocaleString()} verbatim passages · <code>${idxLabel}</code></span>
+        <span class="eng-k">Part B</span><span class="eng-v">${escapeHtml(partBLabel)}</span>
+        <span class="eng-k">Voice</span><span class="eng-v"><code>${escapeHtml(cur.voice_mode || 'persona')}</code> · ${cur.size_mb ?? '?'} MB single SQLite</span>
+      </div>
+    </div>
+    <div class="eng-card">
+      <div class="eng-card-lbl"><span>Live Relay</span><span>waiting for prompt</span></div>
+      <div class="eng-v" style="font-size:0.75rem;">Send a prompt to watch Part A's dual scouts (Keyword + Semantic Index), Part B's LoRA isolation, and the Witness Gate run in real time. Click any reply in the thread to inspect its turn.</div>
+    </div>`;
+}
+
+function renderEnginePanel(liveOverride) {
+  if (!engineOpen) return;
+  const item = liveOverride || (inspectedTurnIdx >= 0 ? SAVED_TURNS[inspectedTurnIdx] : null);
+  if (!item || item.kind !== 'mind') {
+    if (lastRouting && lastRouting.length) {
+      $('engStatus').textContent = 'routing…';
+      $('engBody').innerHTML = renderRouterCard(lastRouting);
+      return;
+    }
+    renderEngineIdle();
+    return;
+  }
+  const dbg = item.debug || {};
+  const gate = item.gate || {};
+  const wits = item.witnesses || [];
+  const routing = item.routing || dbg.routing || lastRouting;
+  const isAmber = gate.cockpit_state === 'AMBER';
+  const gatePill = item._streaming
+    ? '<span class="pill-muted">GENERATING…</span>'
+    : (isAmber ? '<span class="pill-warn">AMBER</span>' : '<span class="pill-ok">DARK_NOMINAL</span>');
+  const partBPill = dbg.part_b_mode === 'basted'
+    ? '<span class="pill-muted">BASTED · 0 MB</span>'
+    : (item.loraMounted === false ? '<span class="pill-warn">BASE ONLY</span>' : `<span class="pill-ok">LoRA ${dbg.lora_mb || '?'} MB · 1.0</span>`);
+
+  $('engStatus').textContent = item._streaming
+    ? `streaming · ${item.speaker}`
+    : `${item.speaker}${dbg.gen_ms ? ' · ' + (dbg.gen_ms / 1000).toFixed(2) + 's' : ''}`;
+
+  const speedStr = dbg.tok_per_sec
+    ? `${dbg.tok_per_sec} tok/s · ${(dbg.gen_ms / 1000).toFixed(2)}s`
+    : (item._streaming ? 'streaming tokens…' : '—');
+
+  const scoutsHtml = wits.length
+    ? wits.map((w, i) => `
+        <div class="scout-item">
+          <div class="scout-head">
+            <span class="scout-src">[${i + 1}] ${escapeHtml(cleanSourceTitle(w.work))}${w.section && w.section !== 'Main' ? ', ' + escapeHtml(w.section) : ''}</span>
+            <span>${scoutBadgeHtml(w.retrieval_mode)} <span class="eng-k">${w.score ?? ''}</span></span>
+          </div>
+          <div class="scout-urn">${escapeHtml(w.urn || '')}</div>
+          <div class="scout-txt">"${escapeHtml((w.text || '').slice(0, 220))}${(w.text || '').length > 220 ? '…' : ''}"</div>
+        </div>`).join('')
+    : '<div class="eng-v" style="font-size:0.75rem;">No archive passages matched (honest abstention active).</div>';
+
+  const verList = (gate.verified || []).map(v =>
+    `<div class="eng-v" style="font-size:0.72rem;"><span class="pill-ok">VERIFIED</span> "${escapeHtml(v.quote.slice(0, 90))}${v.quote.length > 90 ? '…' : ''}" <span class="eng-k">${escapeHtml(v.urn || '')}</span></div>`
+  ).join('');
+  const unvList = (gate.unverified || []).map(u =>
+    `<div class="eng-v" style="font-size:0.72rem;"><span class="pill-warn">UNVERIFIED QUOTE</span> "${escapeHtml(u.quote.slice(0, 90))}"</div>`
+  ).join('');
+  const unrList = (gate.unretrieved_citations || []).map(c =>
+    `<div class="eng-v" style="font-size:0.72rem;"><span class="pill-warn">UNRETRIEVED ${escapeHtml(c.kind || '')}</span> <code>${escapeHtml(c.citation || '')}</code></div>`
+  ).join('');
+  const gateDetail = (verList || unvList || unrList)
+    ? (verList + unvList + unrList)
+    : `<div class="eng-v" style="font-size:0.74rem;">${item._streaming ? 'Pending end of turn…' : 'Zero forged quotes · zero unretrieved citations.'}</div>`;
+
+  const copyAction = (!item._streaming && inspectedTurnIdx >= 0)
+    ? `<button type="button" class="line-btn" id="engCopyBtn" style="align-self:flex-start;">Copy turn trace (.md)</button>`
+    : '';
+
+  $('engBody').innerHTML = `
+    <div class="eng-card">
+      <div class="eng-card-lbl"><span>Pipeline Relay</span>${gatePill}</div>
+      <div class="eng-kv">
+        <span class="eng-k">Console</span><span class="eng-v"><code>${escapeHtml(dbg.console_model || CONSOLE_MODEL)}</code> · ${speedStr}</span>
+        <span class="eng-k">Part A</span><span class="eng-v">${wits.length} of ${Number(dbg.total_witnesses || 0).toLocaleString()} passages · <code>${dbg.retrieval_ms ?? '?'} ms</code>${dbg.muted_count ? ` · ${dbg.muted_count} muted` : ''}</span>
+        <span class="eng-k">Part B</span><span class="eng-v">${partBPill} · <code>${escapeHtml(dbg.voice_mode || 'persona')}</code> · temp <code>${dbg.temperature ?? '?'}</code></span>
+      </div>
+    </div>
+    ${renderRouterCard(routing)}
+    <div class="eng-card">
+      <div class="eng-card-lbl"><span>Query &amp; Guard</span>${dbg.pushback_detected ? '<span class="pill-gold">PUSHBACK · QUARANTINED ' + (dbg.quarantined_history || 0) + '</span>' : '<span class="pill-muted">DIRECT</span>'}</div>
+      <div class="eng-kv">
+        <span class="eng-k">Search</span><span class="eng-v"><code>${escapeHtml(dbg.retrieval_query || '')}</code></span>
+        <span class="eng-k">History</span><span class="eng-v">${dbg.quarantined_history ? `${dbg.quarantined_history} prior assistant turn(s) quarantined` : 'Clean window (witnesses placed after history)'}</span>
+      </div>
+    </div>
+    <div class="eng-card">
+      <div class="eng-card-lbl"><span>Part A · Retrieved Scouts</span><span>${wits.length} passed to model</span></div>
+      ${scoutsHtml}
+    </div>
+    <div class="eng-card">
+      <div class="eng-card-lbl"><span>Witness Gate Audit</span><span>${gate.verified_count ?? 0} verified</span></div>
+      ${gateDetail}
+    </div>
+    ${copyAction}
+  `;
+  const cBtn = $('engCopyBtn');
+  if (cBtn) {
+    cBtn.addEventListener('click', () => copyTextSafe(formatTurnTraceMarkdown(inspectedTurnIdx), cBtn));
+  }
+}
+
+function selectTurnForEngine(turnIdx) {
+  inspectedTurnIdx = turnIdx;
+  document.querySelectorAll('.turn-mind.selected-turn').forEach(el => el.classList.remove('selected-turn'));
+  const target = document.querySelector(`.turn-mind[data-turn-idx="${turnIdx}"]`);
+  if (target) target.classList.add('selected-turn');
+  renderEnginePanel();
+}
+
+function addRouterLedger(routing) {
+  if (!Array.isArray(routing) || !routing.length) return;
+  clearEmpty();
+  const el = document.createElement('div');
+  el.className = 'router-ledger';
+  const topChips = routing.slice(0, 5).map(r => {
+    const pct = Math.round((Number(r.prob) || 0) * 100);
+    return `<span class="${r.picked ? 'rl-hit' : ''}">${escapeHtml(r.display_name || r.mind_id)} ${pct}%</span>`;
+  }).join('<span>·</span>');
+  el.innerHTML = `<span class="rl-tag">Table Router</span>${topChips}`;
+  $('feed').appendChild(el);
+  $('feed').scrollTop = $('feed').scrollHeight;
+}
+
 function restoreThread() {
   HISTORY = [];
   SAVED_TURNS = [];
+  inspectedTurnIdx = -1;
+  lastRouting = null;
   $('feed').innerHTML = '<div class="empty-state" id="emptyState"><p class="empty-title">Begin.</p></div>';
   try {
     const raw = localStorage.getItem(threadStorageKey());
-    if (!raw) return;
-    const obj = JSON.parse(raw);
-    HISTORY = Array.isArray(obj.history) ? obj.history : [];
-    SAVED_TURNS = Array.isArray(obj.turns) ? obj.turns : [];
-    for (let i = 0; i < SAVED_TURNS.length; i++) {
-      const item = SAVED_TURNS[i];
-      if (item.kind === 'user') addUserTurn(item.text);
-      else if (item.kind === 'mind') addMindTurn(item.speaker, item.gate, item.body, item.witnesses, item.loraMounted, i);
+    if (raw) {
+      const obj = JSON.parse(raw);
+      HISTORY = Array.isArray(obj.history) ? obj.history : [];
+      SAVED_TURNS = Array.isArray(obj.turns) ? obj.turns : [];
+      for (let i = 0; i < SAVED_TURNS.length; i++) {
+        const item = SAVED_TURNS[i];
+        if (item.kind === 'user') addUserTurn(item.text);
+        else if (item.kind === 'routing') addRouterLedger(item.routing);
+        else if (item.kind === 'mind') {
+          addMindTurn(item.speaker, item.gate, item.body, item.witnesses, item.loraMounted, i);
+          inspectedTurnIdx = i;
+        }
+      }
     }
   } catch (_) {}
+  if (inspectedTurnIdx >= 0) selectTurnForEngine(inspectedTurnIdx);
+  else renderEnginePanel();
 }
 
 async function boot(preserveSelected) {
@@ -1271,6 +1747,7 @@ async function boot(preserveSelected) {
   const res = await fetch('/api/minds');
   const data = await res.json();
   MINDS = data.minds || [];
+  CONSOLE_MODEL = data.model || 'local';
 
   const sel = $('voiceSelect');
   sel.innerHTML = '';
@@ -1579,20 +2056,30 @@ $('copyThreadTrace').addEventListener('click', async () => {
 
 $('feed').addEventListener('click', async e => {
   const btn = e.target.closest('button.copy-trace-btn');
-  if (!btn) return;
-  const idx = Number(btn.dataset.turnIdx);
-  if (!Number.isNaN(idx)) {
-    await copyTextSafe(formatTurnTraceMarkdown(idx), btn);
+  if (btn) {
+    const idx = Number(btn.dataset.turnIdx);
+    if (!Number.isNaN(idx)) {
+      await copyTextSafe(formatTurnTraceMarkdown(idx), btn);
+    }
+    return;
+  }
+  const card = e.target.closest('article.turn-mind');
+  if (card && card.dataset.turnIdx !== undefined) {
+    const idx = Number(card.dataset.turnIdx);
+    if (!Number.isNaN(idx)) selectTurnForEngine(idx);
   }
 });
 
 $('resetChat').addEventListener('click', () => {
   HISTORY = [];
   SAVED_TURNS = [];
+  inspectedTurnIdx = -1;
+  lastRouting = null;
   try { localStorage.removeItem(threadStorageKey()); } catch (_) {}
   $('feed').innerHTML = '<div class="empty-state" id="emptyState"><p class="empty-title">Begin.</p></div>';
   $('lensMenu').classList.remove('open');
   $('lensBtn').classList.remove('open');
+  renderEnginePanel();
 });
 
 const ta = $('prompt');
@@ -1660,6 +2147,7 @@ function addMindTurn(speaker, gateObj, body, witnesses, loraMounted, turnIdx) {
   clearEmpty();
   const el = document.createElement('article');
   el.className = 'turn-mind';
+  if (typeof turnIdx === 'number' && turnIdx >= 0) el.dataset.turnIdx = String(turnIdx);
   el.innerHTML = `
     <div class="turn-head">
       <span class="speaker">${escapeHtml(speaker)}</span>
@@ -1719,6 +2207,7 @@ async function submitPrompt() {
     let curProse = null;
     let curText = '';
     let curMeta = null;
+    let curRouting = null;
 
     while (true) {
       const { value, done } = await reader.read();
@@ -1730,12 +2219,28 @@ async function submitPrompt() {
         const line = frame.split('\n').find(l => l.startsWith('data:'));
         if (!line) continue;
         const ev = JSON.parse(line.slice(5).trim());
-        if (ev.type === 'turn_start') {
+        if (ev.type === 'routing') {
+          curRouting = ev.routing || [];
+          lastRouting = curRouting;
+          addRouterLedger(curRouting);
+          SAVED_TURNS.push({ kind: 'routing', routing: curRouting });
+          renderEnginePanel();
+        } else if (ev.type === 'turn_start') {
           if (waitEl.parentNode) waitEl.remove();
           curText = '';
           curMeta = ev;
           curEl = addMindTurn(ev.speaker, null, '', [], ev.lora_mounted);
           curProse = curEl.querySelector('.mind-prose');
+          renderEnginePanel({
+            kind: 'mind',
+            _streaming: true,
+            speaker: ev.speaker,
+            loraMounted: ev.lora_mounted,
+            witnesses: ev.witnesses || [],
+            debug: ev.debug || {},
+            routing: curRouting,
+            gate: {},
+          });
         } else if (ev.type === 'token' && curProse) {
           curText += ev.text || '';
           curProse.textContent = curText;
@@ -1745,6 +2250,7 @@ async function submitPrompt() {
           curProse.textContent = finalTxt;
           curEl.querySelector('.turn-head span:last-child').innerHTML = renderBadges(ev.witness_gate, ev.lora_mounted);
           const turnIdx = SAVED_TURNS.length;
+          curEl.dataset.turnIdx = String(turnIdx);
           const isAmber = Boolean(ev.witness_gate && ev.witness_gate.cockpit_state === 'AMBER');
           if (finalTxt !== '(no response)') {
             HISTORY.push({ role: 'assistant', content: finalTxt, amber: isAmber });
@@ -1757,9 +2263,11 @@ async function submitPrompt() {
             witnesses: ev.witnesses || [],
             loraMounted: ev.lora_mounted,
             debug: ev.debug || {},
+            routing: curRouting,
           });
           const witHtml = renderWitnessDrawer(ev.witnesses, turnIdx);
           if (witHtml) curEl.insertAdjacentHTML('beforeend', witHtml);
+          selectTurnForEngine(turnIdx);
           persistThread();
           $('feed').scrollTop = $('feed').scrollHeight;
         } else if (ev.type === 'error') {
@@ -1778,6 +2286,7 @@ async function submitPrompt() {
   }
 }
 
+initEnginePref();
 boot(false);
 </script>
 </body>
@@ -1969,10 +2478,26 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                 lora_map = fetch_llama_lora_map(safe_llm)
                 ret_query = build_retrieval_query(prompt, history)
                 pushback = is_pushback_prompt(prompt)
+                routing_list: List[Dict[str, Any]] = []
                 if mode == "roundtable" and len(minds) >= 2:
                     mind_sources = {mid: Path(m["path"]) for mid, m in minds.items()}
-                    ranked = route_across_minds_zero_ram(ret_query, mind_sources, temperature=0.55)
+                    voice_profiles = {
+                        mid: f"{m.get('tradition', '')} {m.get('voice_notes', '')}" for mid, m in minds.items()
+                    }
+                    ranked = route_across_minds_zero_ram(
+                        ret_query, mind_sources, voice_profiles=voice_profiles, temperature=0.55
+                    )
                     speakers = [mid for mid, _prob, _det in ranked[:2] if mid in minds]
+                    spk_set = set(speakers)
+                    for mid, prob, det in ranked:
+                        if mid in minds:
+                            routing_list.append({
+                                "mind_id": mid,
+                                "display_name": minds[mid]["display_name"],
+                                "prob": round(float(prob), 4),
+                                "picked": mid in spk_set,
+                                **det,
+                            })
                 else:
                     speakers = [mind_id if mind_id in minds else next(iter(minds.keys()))]
 
@@ -1990,15 +2515,21 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
 
                     prior_s: List[Tuple[str, str]] = []
                     try:
+                        if routing_list:
+                            _emit({"type": "routing", "routing": routing_list})
                         for spk in speakers:
                             info = minds[spk]
                             mpath = Path(info["path"])
+                            t_ret0 = time.perf_counter()
+                            muted_count = 0
                             if raw_weights:
                                 wits = []
                             else:
                                 muted = get_muted_urns(mpath)
+                                muted_count = len(muted)
                                 raw_wits = retrieve_witnesses(mpath, ret_query, limit=18, allow_fiction=False)
                                 wits = [w for w in raw_wits if w.get("urn") not in muted][:5]
+                            retrieval_ms = round((time.perf_counter() - t_ret0) * 1000.0, 1)
                             sys_p, wit_blk, temp = build_mind_prompts(
                                 info, wits, clearness, bar_plugta, raw_weights=raw_weights, prior_council_turns=prior_s
                             )
@@ -2016,7 +2547,28 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                             else:
                                 lora_scales = None
                             lora_mounted = True if is_basted else (has_lora if lora_map else True)
-                            _emit({"type": "turn_start", "mind_id": spk, "speaker": info["display_name"], "lora_mounted": lora_mounted})
+                            dbg_start = {
+                                "console_model": model,
+                                "retrieval_query": ret_query,
+                                "retrieval_ms": retrieval_ms,
+                                "total_witnesses": info.get("witnesses", 0),
+                                "muted_count": muted_count,
+                                "voice_mode": info.get("voice_mode", "persona"),
+                                "part_b_mode": "basted" if is_basted else "lora",
+                                "lora_mb": info.get("adapter_mb", 0),
+                                "temperature": temp,
+                                "quarantined_history": q_n,
+                                "pushback_detected": pushback,
+                            }
+                            _emit({
+                                "type": "turn_start",
+                                "mind_id": spk,
+                                "speaker": info["display_name"],
+                                "lora_mounted": lora_mounted,
+                                "witnesses": wits,
+                                "debug": dbg_start,
+                            })
+                            t_gen0 = time.perf_counter()
                             parts: List[str] = []
                             for tok in stream_local_llm(
                                 safe_llm, model, sys_p, prompt, history=history, lora_scales=lora_scales,
@@ -2024,15 +2576,16 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                             ):
                                 parts.append(tok)
                                 _emit({"type": "token", "text": tok})
+                            gen_ms = round((time.perf_counter() - t_gen0) * 1000.0, 1)
                             reply = "".join(parts).strip()
-                            gate = verify_reply_citations(reply, wits)
-                            dbg = {
-                                "retrieval_query": ret_query,
-                                "voice_mode": info.get("voice_mode", "persona"),
-                                "temperature": temp,
-                                "quarantined_history": q_n,
-                                "pushback_detected": pushback,
-                            }
+                            approx_toks = max(1, int(round(len(reply.split()) * 1.33)))
+                            tok_s = round(approx_toks / max(0.05, gen_ms / 1000.0), 1)
+                            gate_wits = list(wits) + [
+                                {"urn": f"roundtable:{p_spk}", "work": f"Roundtable · {p_spk}", "section": "prior turn", "text": p_rep, "full_text": p_rep}
+                                for p_spk, p_rep in prior_s
+                            ]
+                            gate = verify_reply_citations(reply, gate_wits)
+                            dbg = {**dbg_start, "gen_ms": gen_ms, "approx_tokens": approx_toks, "tok_per_sec": tok_s}
                             _emit({
                                 "type": "turn_end",
                                 "mind_id": spk,
@@ -2054,12 +2607,16 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                 for spk in speakers:
                     info = minds[spk]
                     mpath = Path(info["path"])
+                    t_ret0 = time.perf_counter()
+                    muted_count = 0
                     if raw_weights:
                         wits = []
                     else:
                         muted = get_muted_urns(mpath)
+                        muted_count = len(muted)
                         raw_wits = retrieve_witnesses(mpath, ret_query, limit=18, allow_fiction=False)
                         wits = [w for w in raw_wits if w.get("urn") not in muted][:5]
+                    retrieval_ms = round((time.perf_counter() - t_ret0) * 1000.0, 1)
                     sys_p, wit_blk, temp = build_mind_prompts(
                         info, wits, clearness, bar_plugta, raw_weights=raw_weights, prior_council_turns=prior
                     )
@@ -2072,17 +2629,34 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                     else:
                         lora_scales = None
                     lora_mounted = True if is_basted else (has_lora if lora_map else True)
+                    t_gen0 = time.perf_counter()
                     reply, q_n = call_local_llm(
                         safe_llm, model, sys_p, prompt, history=history, lora_scales=lora_scales,
                         temperature=temp, witness_block=wit_blk, quarantine_last_assistant=pushback,
                     )
-                    gate = verify_reply_citations(reply, wits)
+                    gen_ms = round((time.perf_counter() - t_gen0) * 1000.0, 1)
+                    approx_toks = max(1, int(round(len(reply.split()) * 1.33)))
+                    tok_s = round(approx_toks / max(0.05, gen_ms / 1000.0), 1)
+                    gate_wits = list(wits) + [
+                        {"urn": f"roundtable:{p_spk}", "work": f"Roundtable · {p_spk}", "section": "prior turn", "text": p_rep, "full_text": p_rep}
+                        for p_spk, p_rep in prior
+                    ]
+                    gate = verify_reply_citations(reply, gate_wits)
                     dbg = {
+                        "console_model": model,
                         "retrieval_query": ret_query,
+                        "retrieval_ms": retrieval_ms,
+                        "total_witnesses": info.get("witnesses", 0),
+                        "muted_count": muted_count,
                         "voice_mode": info.get("voice_mode", "persona"),
+                        "part_b_mode": "basted" if is_basted else "lora",
+                        "lora_mb": info.get("adapter_mb", 0),
                         "temperature": temp,
                         "quarantined_history": q_n,
                         "pushback_detected": pushback,
+                        "gen_ms": gen_ms,
+                        "approx_tokens": approx_toks,
+                        "tok_per_sec": tok_s,
                     }
                     turns.append({
                         "mind_id": spk,
@@ -2095,7 +2669,7 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                     })
                     prior.append((info["display_name"], reply))
 
-                self._send_json(200, {"turns": turns})
+                self._send_json(200, {"turns": turns, "routing": routing_list})
             except Exception as exc:
                 self._send_json(500, {"error": str(exc)})
 

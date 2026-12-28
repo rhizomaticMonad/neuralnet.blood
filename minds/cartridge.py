@@ -1322,6 +1322,7 @@ def retrieve_witnesses(
                                 "full_text": f"[{c_n}:{v_n}] {txt}",
                                 "score": 85.0,
                                 "term_hits": 2,
+                                "retrieval_mode": "exact_verse",
                             },
                         ))
                     ctx_rows = conn.execute(
@@ -1345,6 +1346,7 @@ def retrieve_witnesses(
                                 "full_text": joined,
                                 "score": 70.0,
                                 "term_hits": 2,
+                                "retrieval_mode": "exact_verse",
                             },
                         ))
                 else:
@@ -1383,6 +1385,7 @@ def retrieve_witnesses(
                                         "full_text": joined,
                                         "score": sc,
                                         "term_hits": 2,
+                                        "retrieval_mode": "exact_verse",
                                     },
                                 ))
                                 cur_b, cur_w, chunk_i = [], 0, chunk_i + 1
@@ -1406,6 +1409,7 @@ def retrieve_witnesses(
                                     "full_text": joined,
                                     "score": sc,
                                     "term_hits": 2,
+                                    "retrieval_mode": "exact_verse",
                                 },
                             ))
 
@@ -1540,6 +1544,7 @@ def retrieve_witnesses(
                     "full_text": text,
                     "score": round(score, 3),
                     "term_hits": max(1, t_hits),
+                    "retrieval_mode": "date",
                 },
             )
         )
