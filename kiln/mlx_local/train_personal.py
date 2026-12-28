@@ -239,6 +239,7 @@ def build_mlx_dataset(
     recency_boost: float,
     seed: int,
     qa_pairs: Optional[List[Dict[str, Any]]] = None,
+    full_voice: bool = False,
 ) -> Dict[str, Any]:
     """
     Create MLX-compatible `train.jsonl` and `valid.jsonl` mixing:
@@ -311,10 +312,23 @@ def build_mlx_dataset(
 
     rng.shuffle(voice_rows)
     if qa_rows:
-        # Balanced mix: 65% grounded Q&A, 20% raw authentic voice, 15% general conversational anchor
-        voice_cap = max(20, int(len(qa_rows) * 0.30))
-        anchor_target = max(16, int(len(qa_rows) * 0.22))
-        examples = list(qa_rows) + voice_rows[:voice_cap]
+        if full_voice:
+            # Deep core mode (v3+): train across ALL clean curated passages + balanced Reverse-Q + 12% anchor!
+            # Deduplicate voice_rows by completion text once so every passage is seen without flooding.
+            seen_v: set[str] = set()
+            uniq_voice: List[Dict[str, str]] = []
+            for vr in voice_rows:
+                key = vr["completion"][:160]
+                if key not in seen_v:
+                    seen_v.add(key)
+                    uniq_voice.append(vr)
+            anchor_target = max(24, int((len(qa_rows) + len(uniq_voice)) * 0.12))
+            examples = list(qa_rows) + uniq_voice
+        else:
+            # Balanced mix: 65% grounded Q&A, 20% raw authentic voice, 15% general conversational anchor
+            voice_cap = max(20, int(len(qa_rows) * 0.30))
+            anchor_target = max(16, int(len(qa_rows) * 0.22))
+            examples = list(qa_rows) + voice_rows[:voice_cap]
     else:
         anchor_target = max(20, min(200, len(voice_rows) // 6))
         examples = list(voice_rows)
@@ -432,6 +446,7 @@ def main() -> None:
     parser.add_argument("--max-seq-length", type=int, default=1024)
     parser.add_argument("--recency-boost", type=float, default=2.0, help="Weight multiplier for recent (last 2 yrs) notes")
     parser.add_argument("--offline", action="store_true", help="Set HF_HUB_OFFLINE=1 (Airplane Mode, requires pre-cached base)")
+    parser.add_argument("--full-voice", action="store_true", help="Include ALL unique curated voice passages (deep v3+ core training)")
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--dry-run", action="store_true", help="Build dataset and print exact mlx_lm.lora command without training")
     args = parser.parse_args()
@@ -454,7 +469,7 @@ def main() -> None:
             offline=args.offline,
         )
 
-    stats = build_mlx_dataset(meta, witnesses, data_dir, recency_boost=args.recency_boost, seed=args.seed, qa_pairs=qa_pairs)
+    stats = build_mlx_dataset(meta, witnesses, data_dir, recency_boost=args.recency_boost, seed=args.seed, qa_pairs=qa_pairs, full_voice=args.full_voice)
     auto_iters = max(60, min(240, int(math.ceil((stats["train_examples"] * 2.0) / max(1, args.batch_size * 4)))))
     eff_iters = args.iters if args.iters > 0 else auto_iters
 
