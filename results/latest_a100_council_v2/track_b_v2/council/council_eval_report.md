@@ -1,4 +1,4 @@
-# Do the part for sure I don't understand what the fuck you're talking about all this language, Man, there's been so much today, man that I like.Arrow Mixture-of-Minds Council Evaluation (8 Experts)
+# Arrow Mixture-of-Minds Council Evaluation (8 Experts)
 
 - **Experts Loaded:** `marcus_aurelius, jung, dubois, harper, leibniz, keats, wilde, dhammapada`
 - **Base Model:** `Qwen/Qwen2.5-7B-Instruct` | **top-k:** `2` | **Wet Scale:** `1.0` | **Native PEFT Token Arrow:** `False`
