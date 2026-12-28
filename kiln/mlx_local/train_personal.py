@@ -249,11 +249,8 @@ def build_mlx_dataset(
     """
     data_dir.mkdir(parents=True, exist_ok=True)
     display_name = meta.get("display_name", "Personal Mind")
-    sys_prompt = (
-        f"You are speaking in the grounded, unvarnished voice and conceptual perspective of {display_name}. "
-        "Answer the user's question directly. Never flatter, never use generic assistant filler or bullet lists, "
-        "and never fabricate quotes."
-    )
+    # Exact match with `studio_ui.py` minimal trigger (zero train/serve prompt shift!)
+    sys_prompt = f"You are speaking as {display_name}."
 
     now_year = dt.datetime.now(dt.timezone.utc).year
     rng = random.Random(seed)
@@ -266,8 +263,9 @@ def build_mlx_dataset(
         ChatDataset CANNOT inject `<think>\\n\\n</think>\\n\\n` / stray `<tool_call>` tokens
         into the unmasked assistant target!
         """
+        sys_block = f"<|im_start|>system\n{strip_stray_special_tokens(sys_c)}<|im_end|>\n" if sys_c.strip() else ""
         prompt = (
-            f"<|im_start|>system\n{strip_stray_special_tokens(sys_c)}<|im_end|>\n"
+            f"{sys_block}"
             f"<|im_start|>user\n{strip_stray_special_tokens(user_c)}<|im_end|>\n"
             f"<|im_start|>assistant\n"
         )
@@ -278,19 +276,24 @@ def build_mlx_dataset(
         for idx, p in enumerate(qa_pairs):
             # CRITICAL: Never put the exact target passage `p["passage"]` into the system prompt
             # when `p["answer"] == p["passage"]` (Reverse-Q), or the LoRA learns a trivial
-            # copy-from-context shortcut! Instead include ONLY orthogonal/background archive notes
-            # on 50% of turns so the LoRA learns to ignore irrelevant context and speak freshly.
-            sys_use = sys_prompt
-            if idx % 2 == 0 and len(qa_pairs) >= 4:
+            # copy-from-context shortcut! Mix:
+            #   - 20% empty system prompt (so `Raw Weights` mode fires the authentic voice too!)
+            #   - 40% minimal trigger + orthogonal archive passages (exact match with Studio UI)
+            #   - 40% minimal trigger alone
+            if idx % 5 == 0:
+                sys_use = ""
+            elif idx % 2 == 0 and len(qa_pairs) >= 4:
                 bg1 = qa_pairs[(idx + max(1, len(qa_pairs) // 3)) % len(qa_pairs)]
                 bg2 = qa_pairs[(idx + max(2, (2 * len(qa_pairs)) // 3)) % len(qa_pairs)]
                 b1_clip = " ".join(bg1["passage"].split()[:90])
                 b2_clip = " ".join(bg2["passage"].split()[:90])
                 sys_use = (
-                    f"{sys_prompt}\n\nBackground Archive Notes (do not copy verbatim; ignore if off-topic):\n"
-                    f"[1] ({bg1['work_title']}, {bg1['section']}): {b1_clip}\n"
-                    f"[2] ({bg2['work_title']}, {bg2['section']}): {b2_clip}"
+                    f"{sys_prompt}\n\nArchive passages:\n"
+                    f"[1] ({bg1['work_title']}, {bg1['section']}): \"{b1_clip}\"\n"
+                    f"[2] ({bg2['work_title']}, {bg2['section']}): \"{b2_clip}\""
                 )
+            else:
+                sys_use = sys_prompt
             row = format_clean_pair(sys_use, p["question"], p["answer"])
             for _ in range(3):
                 qa_rows.append(row)

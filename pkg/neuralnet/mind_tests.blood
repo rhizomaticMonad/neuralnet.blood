@@ -498,7 +498,8 @@ Um, I realized that [[Monadology|living mirrors]] reflect [[culture]] yet stay d
             std.sys.Fs.write_atomic(std.path.join(vault_dir, ".obsidian/config.md"), std.bytes.of_str("hidden obsidian config should be skipped forever and ever and ever").view_of())?
             let good_note: str = "I noticed something curious about how human societies preserve memory through story rather than pure rules. When a culture loses its living tension and paradox, people repeat the words without feeling what they mean, yet the moment someone speaks from lived experience the whole pattern wakes back up again."
             let errand_note: str = "Remember to pick up broccoli and chicken breast at the grocery store after the car wash and oil change today before the dentist appointment and haircut at three o clock in the afternoon with venmo receipt."
-            std.sys.Fs.write_atomic(std.path.join(vault_dir, "2026.11.12_reflection.md"), std.bytes.of_str("${good_note}\n\n${errand_note}\n").view_of())?
+            let spec_note: str = "#### Archivist Preserve one field called origin and provenance: who are you and the agent loop where the person accepts or rejects what it found in sqlite and jsonl with a system prompt for schema_version checks across human culture and truth."
+            std.sys.Fs.write_atomic(std.path.join(vault_dir, "2026.11.12_reflection.md"), std.bytes.of_str("${good_note}\n\n${errand_note}\n\n${spec_note}\n").view_of())?
             let orep: VaultIngestReport = ingest_obsidian_vault_blood(vault_dir, ing_dir, "2025-11-01", true)?
             assert orep.notes_kept == 1 && orep.total_words > 40
 
@@ -511,17 +512,18 @@ Um, I realized that [[Monadology|living mirrors]] reflect [[culture]] yet stay d
                 display_name: "Me"
                 append: false
             })?
-            assert l0.witnesses == 2
+            assert l0.witnesses == 3
 
             let core_dir: str = std.path.join(root, "core_out")
             let rev_md: str = std.path.join(root, "review.md")
             let crep: CoreExtractReport = extract_core_blood(l0.path, core_dir, rev_md, 10)?
-            assert crep.total_witnesses == 2
+            assert crep.total_witnesses == 3
             assert crep.textured_hits == 1
             assert crep.exported_count == 1
             let rev_txt: str = std.sys.Fs.read_text(rev_md)?
             assert rev_txt.contains("living tension and paradox")
             assert !rev_txt.contains("broccoli")
+            assert !rev_txt.contains("Archivist")
             ()
         }
         td.close()?

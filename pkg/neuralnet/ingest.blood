@@ -84,6 +84,11 @@ priv const MUNDANE_PHRASES: [str; 34] = [
     "playstation", "w-2g", "tax form", "venmo", "receipt", "invoice number"
 ]
 
+priv const SPEC_DOC_MARKERS: [str; 10] = [
+    "####", "### ", "## ", "**", "system prompt",
+    "schema_version", "agent loop", "provenance:", "jsonl", "sqlite"
+]
+
 priv const TENSION_MARKERS: [str; 40] = [
     " but ", " yet ", " however ", " instead ", " rather than ", " paradox",
     " tension", " irony", " realize", " realized", " wonder", " question",
@@ -869,6 +874,9 @@ pub fn score_close_reading_passage(text: str, created_at: str, now_year: u64) ->
     }
 
     let padded: str = " ${ascii_lower(trimmed)} "
+    for sm in SPEC_DOC_MARKERS {
+        if padded.contains(sm) { return -1.0 }
+    }
     let url_hits: u64 = count_substr(padded, "http://") + count_substr(padded, "https://")
     if url_hits >= 2 || count_char_byte(padded, '{') >= 4 { return -1.0 }
 
