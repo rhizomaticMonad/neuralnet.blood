@@ -118,7 +118,9 @@ def call_local_llm(
     temperature: float = 0.7,
 ) -> str:
     url = f"{assert_loopback_url(llm_base_url)}/chat/completions"
-    msgs: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
+    msgs: List[Dict[str, str]] = []
+    if system_prompt.strip():
+        msgs.append({"role": "system", "content": system_prompt})
     if history:
         for h in history[-12:]:
             role = h.get("role")
@@ -155,36 +157,29 @@ def build_mind_system_prompt(
     witnesses: List[Dict[str, Any]],
     clearness: bool,
     bar_plugta: bool,
+    raw_weights: bool = False,
     prior_council_turns: Optional[List[Tuple[str, str]]] = None,
 ) -> str:
+    if raw_weights:
+        return ""
     if clearness:
         base = (
             f"QUAKER CLEARNESS MODE ({info['display_name']}): Give ZERO praise, ZERO flattery, ZERO advice, "
             "and ZERO leading 'Have you tried...?' suggestions. Ask only 2-4 honest, open, incisive questions "
-            "grounded in your lens that hand authorship back to the speaker. Never use em-dashes."
+            "grounded in your lens that hand authorship back to the speaker."
         )
     else:
-        base = (
-            f"You are a grounded, honest conversational mirror trained on the real writings and voice memos of {info['display_name']}. "
-            f"Voice profile: {info.get('voice_notes', '')} "
-            "Answer directly in natural, sober human speech. Never claim to be sentient or a ghost in the machine, "
-            "never flatter, never use em-dashes, never use 'not just X, it is Y' AI slogans or bullet lists, "
-            "and never invent quotes: only quote verbatim from the Verified Witnesses below."
-        )
+        base = f"You are speaking as {info['display_name']}."
     if bar_plugta:
         base += (
-            "\n\nBAR PLUGTA (ANTI-ELAZAR) RULE: Explicitly challenge the speaker's strongest hidden premise. "
-            "Name the sharpest blind spot or contradiction before offering any agreement."
+            "\n\nBAR PLUGTA: Challenge the speaker's strongest hidden premise and name the sharpest blind spot first."
         )
     if prior_council_turns:
         prior_txt = "\n".join(f"- {speaker}: {reply}" for speaker, reply in prior_council_turns)
-        base += (
-            "\n\nPrevious voices at this Roundtable (engage, challenge, or extend them in your OWN distinct "
-            "cadence, and do NOT merge into generic consensus):\n" + prior_txt
-        )
+        base += "\n\nPrevious voices at this Roundtable:\n" + prior_txt
     if witnesses:
         cited = "\n".join(f"[{i}] ({w['work']}, {w['section']}): \"{w['text']}\"" for i, w in enumerate(witnesses, 1))
-        base += "\n\nVerified Verbatim Witnesses:\n" + cited
+        base += "\n\nArchive passages:\n" + cited
     return base
 
 
@@ -582,6 +577,7 @@ INDEX_HTML = r"""<!doctype html>
       <option value="roundtable">Roundtable</option>
     </select>
     <select id="mind" class="ctl-select" title="Active .mind Cartridge"></select>
+    <button type="button" class="chip" id="rawWeights" title="Zero system prompt, zero RAG — pure unclamped weights">Raw Weights</button>
     <button type="button" class="chip" id="barPlugta">Bar Plugta</button>
     <button type="button" class="chip" id="clearness">Clearness</button>
     <button type="button" class="chip" id="themeToggle" title="Toggle Ink / Paper">Paper</button>
@@ -614,6 +610,7 @@ INDEX_HTML = r"""<!doctype html>
 const $ = id => document.getElementById(id);
 let MINDS = [];
 let HISTORY = [];
+let rawWeightsOn = false;
 let barPlugtaOn = false;
 let clearnessOn = false;
 
@@ -652,6 +649,10 @@ async function boot() {
 $('mind').addEventListener('change', updateMetaBar);
 $('mode').addEventListener('change', () => {
   $('mind').style.display = $('mode').value === 'solo' ? 'inline-block' : 'none';
+});
+$('rawWeights').addEventListener('click', () => {
+  rawWeightsOn = !rawWeightsOn;
+  $('rawWeights').classList.toggle('active', rawWeightsOn);
 });
 $('barPlugta').addEventListener('click', () => {
   barPlugtaOn = !barPlugtaOn;
@@ -760,6 +761,7 @@ async function submitPrompt() {
         mind_id: $('mind').value,
         prompt,
         history: HISTORY.slice(-12),
+        raw_weights: rawWeightsOn,
         bar_plugta: barPlugtaOn,
         clearness: clearnessOn,
       })
@@ -837,6 +839,7 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                 mind_id = str(req_obj.get("mind_id", ""))
                 clearness = bool(req_obj.get("clearness", False))
                 bar_plugta = bool(req_obj.get("bar_plugta", False))
+                raw_weights = bool(req_obj.get("raw_weights", False))
 
                 minds = discover_minds(minds_dir)
                 if not minds:
@@ -855,8 +858,10 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                 prior: List[Tuple[str, str]] = []
                 for spk in speakers:
                     info = minds[spk]
-                    wits = retrieve_witnesses(Path(info["path"]), prompt, limit=3, allow_fiction=False)
-                    sys_p = build_mind_system_prompt(info, wits, clearness, bar_plugta, prior_council_turns=prior)
+                    wits = [] if raw_weights else retrieve_witnesses(Path(info["path"]), prompt, limit=3, allow_fiction=False)
+                    sys_p = build_mind_system_prompt(
+                        info, wits, clearness, bar_plugta, raw_weights=raw_weights, prior_council_turns=prior
+                    )
                     lora_scales = [{"id": lora_map[spk.lower()], "scale": 1.0}] if spk.lower() in lora_map else None
                     reply = call_local_llm(safe_llm, model, sys_p, prompt, history=history, lora_scales=lora_scales)
                     gate = verify_reply_citations(reply, wits)
