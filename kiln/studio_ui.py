@@ -71,6 +71,7 @@ def discover_minds(minds_dir: Path) -> Dict[str, Dict[str, Any]]:
         finally:
             conn.close()
         mid = meta.get("mind_id") or p.stem.replace(".private", "")
+        size_mb = round(p.stat().st_size / (1024 * 1024), 1)
         found[mid] = {
             "mind_id": mid,
             "display_name": meta.get("display_name", mid),
@@ -79,6 +80,9 @@ def discover_minds(minds_dir: Path) -> Dict[str, Dict[str, Any]]:
             "trust_domain": meta.get("trust_domain", "PRIVATE"),
             "witnesses": w_cnt,
             "adapters": adapters,
+            "file_name": p.name,
+            "size_mb": size_mb,
+            "corpus_sha": (meta.get("corpus_sha256", "") or "")[:10],
             "path": str(p),
         }
     return found
@@ -178,100 +182,552 @@ def build_mind_system_prompt(
 
 
 INDEX_HTML = """<!doctype html>
-<html lang="en">
+<html lang="en" data-theme="ink">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Chronomancer — Offline Sovereign Studio</title>
+<title>Chronomancer</title>
 <style>
-  :root { --bg:#0e1014; --panel:#161a22; --border:#272d3a; --text:#e8ecf3; --muted:#95a0b5; --accent:#d8b26e; --ok:#3fb950; --warn:#d29922; }
-  * { box-sizing:border-box; }
-  body { margin:0; font-family: ui-serif, Georgia, Cambria, serif; background:var(--bg); color:var(--text); display:flex; min-height:100vh; }
-  aside { width:290px; background:var(--panel); border-right:1px solid var(--border); padding:20px; display:flex; flex-direction:column; gap:14px; }
-  main { flex:1; display:flex; flex-direction:column; max-width:920px; margin:0 auto; padding:24px; width:100%; }
-  h1 { font-size:1.15rem; margin:0; letter-spacing:0.04em; color:var(--accent); }
-  .sub { font-family: ui-monospace, SFMono-Regular, monospace; font-size:0.75rem; color:var(--muted); }
-  label { display:block; font-family: ui-sans-serif, system-ui, sans-serif; font-size:0.78rem; color:var(--muted); margin-bottom:4px; }
-  select, textarea, button { width:100%; font-family:inherit; background:#0b0d11; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:10px; }
-  textarea { min-height:92px; resize:vertical; font-size:1rem; line-height:1.5; }
-  button { background:var(--accent); color:#111; font-family: ui-sans-serif, system-ui, sans-serif; font-weight:600; cursor:pointer; border:none; }
-  button:disabled { opacity:0.5; cursor:wait; }
-  .toggles { display:flex; flex-direction:column; gap:8px; font-family: ui-sans-serif, system-ui, sans-serif; font-size:0.84rem; }
-  .toggles label { display:flex; align-items:center; gap:8px; color:var(--text); margin:0; cursor:pointer; }
-  .toggles input { width:auto; }
-  #feed { flex:1; overflow-y:auto; display:flex; flex-direction:column; gap:16px; margin-bottom:18px; }
-  .card { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:16px 18px; line-height:1.65; }
-  .meta { display:flex; justify-content:space-between; align-items:center; gap:8px; font-family: ui-sans-serif, system-ui, sans-serif; font-size:0.78rem; color:var(--muted); margin-bottom:8px; }
-  .badge { padding:2px 8px; border-radius:999px; font-weight:600; font-size:0.72rem; }
-  .ok { background:rgba(63,185,80,0.16); color:var(--ok); }
-  .warn { background:rgba(210,153,34,0.18); color:var(--warn); }
-  .wits { margin-top:10px; padding-top:10px; border-top:1px dashed var(--border); font-size:0.84rem; color:var(--muted); }
-  .composer { display:flex; flex-direction:column; gap:10px; }
+  :root {
+    --bg: #0b0c0e;
+    --surface: #111317;
+    --surface-2: #171a20;
+    --hairline: rgba(255, 255, 255, 0.08);
+    --hairline-strong: rgba(255, 255, 255, 0.14);
+    --text: #eceae4;
+    --text-soft: #b9b5ab;
+    --muted: #76746e;
+    --gold: #c9a96e;
+    --gold-dim: rgba(201, 169, 110, 0.14);
+    --ok: #5bb98b;
+    --ok-dim: rgba(91, 185, 139, 0.12);
+    --warn: #d4a054;
+    --warn-dim: rgba(212, 160, 84, 0.14);
+    --serif: "New York", "Iowan Old Style", "Charter", "Palatino Linotype", Georgia, serif;
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+    --mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, monospace;
+  }
+  [data-theme="paper"] {
+    --bg: #f6f3ec;
+    --surface: #fbf9f4;
+    --surface-2: #efeae0;
+    --hairline: rgba(28, 25, 20, 0.09);
+    --hairline-strong: rgba(28, 25, 20, 0.18);
+    --text: #1b1916;
+    --text-soft: #4c4841;
+    --muted: #847e73;
+    --gold: #8c6628;
+    --gold-dim: rgba(140, 102, 40, 0.10);
+    --ok: #26734d;
+    --ok-dim: rgba(38, 115, 77, 0.10);
+    --warn: #9a6518;
+    --warn-dim: rgba(154, 101, 24, 0.12);
+  }
+
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--serif);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* Architectural top bar */
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    background: color-mix(in srgb, var(--bg) 84%, transparent);
+    border-bottom: 1px solid var(--hairline);
+    padding: 14px 28px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+  }
+  .brand {
+    display: flex;
+    align-items: baseline;
+    gap: 14px;
+    min-width: 0;
+  }
+  .wordmark {
+    font-family: var(--serif);
+    font-size: 0.96rem;
+    font-weight: 500;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: var(--text);
+  }
+  .cartridge-pill {
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    color: var(--muted);
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .cartridge-pill strong {
+    color: var(--gold);
+    font-weight: 500;
+  }
+
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-family: var(--sans);
+  }
+  .chip, .ctl-select {
+    appearance: none;
+    background: transparent;
+    color: var(--text-soft);
+    border: 1px solid var(--hairline);
+    border-radius: 999px;
+    padding: 5px 12px;
+    font-family: var(--sans);
+    font-size: 0.75rem;
+    letter-spacing: 0.01em;
+    cursor: pointer;
+    transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+  }
+  .chip:hover, .ctl-select:hover {
+    border-color: var(--hairline-strong);
+    color: var(--text);
+  }
+  .chip.active {
+    background: var(--gold-dim);
+    border-color: color-mix(in srgb, var(--gold) 45%, transparent);
+    color: var(--gold);
+  }
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--mono);
+    font-size: 0.69rem;
+    letter-spacing: 0.05em;
+    color: var(--ok);
+    background: var(--ok-dim);
+    border: 1px solid color-mix(in srgb, var(--ok) 28%, transparent);
+    border-radius: 999px;
+    padding: 4px 10px;
+  }
+  .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--ok);
+    box-shadow: 0 0 8px var(--ok);
+  }
+
+  /* Centered editorial dialogue column */
+  main {
+    flex: 1;
+    width: 100%;
+    max-width: 720px;
+    margin: 0 auto;
+    padding: 44px 28px 28px;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  #feed {
+    flex: 1;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 34px;
+    padding-bottom: 36px;
+    scrollbar-width: none;
+  }
+  #feed::-webkit-scrollbar { display: none; }
+
+  .empty-state {
+    margin: auto 0;
+    text-align: center;
+    padding: 40px 16px;
+  }
+  .empty-sigil {
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+    color: var(--gold);
+    margin-bottom: 14px;
+  }
+  .empty-title {
+    font-size: 1.75rem;
+    font-weight: 400;
+    line-height: 1.3;
+    letter-spacing: -0.01em;
+    color: var(--text);
+    margin: 0 0 12px;
+  }
+  .empty-sub {
+    font-family: var(--sans);
+    font-size: 0.86rem;
+    color: var(--muted);
+    max-width: 460px;
+    margin: 0 auto;
+    line-height: 1.6;
+  }
+
+  /* User entry — quiet, architectural right-indented marginalia */
+  .turn-user {
+    align-self: flex-end;
+    max-width: 82%;
+    text-align: right;
+  }
+  .turn-user .turn-label {
+    font-family: var(--mono);
+    font-size: 0.68rem;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin-bottom: 6px;
+  }
+  .turn-user .turn-body {
+    display: inline-block;
+    text-align: left;
+    background: var(--surface-2);
+    border: 1px solid var(--hairline);
+    border-radius: 14px;
+    padding: 12px 17px;
+    font-family: var(--sans);
+    font-size: 0.94rem;
+    line-height: 1.55;
+    color: var(--text);
+  }
+
+  /* Mind entry — fine-press printed philosophical dialogue */
+  .turn-mind {
+    padding-left: 20px;
+    border-left: 1.5px solid color-mix(in srgb, var(--gold) 52%, transparent);
+  }
+  .turn-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 12px;
+  }
+  .speaker {
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--gold);
+  }
+  .gate {
+    font-family: var(--mono);
+    font-size: 0.66rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    padding: 2px 8px;
+    border-radius: 999px;
+  }
+  .gate.ok { color: var(--ok); background: var(--ok-dim); }
+  .gate.warn { color: var(--warn); background: var(--warn-dim); }
+
+  .mind-prose {
+    font-family: var(--serif);
+    font-size: 1.22rem;
+    line-height: 1.72;
+    letter-spacing: -0.004em;
+    color: var(--text);
+    white-space: pre-wrap;
+  }
+
+  /* Subtle collapsible witness footnotes */
+  details.witnesses {
+    margin-top: 14px;
+    font-family: var(--sans);
+    font-size: 0.78rem;
+    color: var(--muted);
+  }
+  details.witnesses summary {
+    cursor: pointer;
+    list-style: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--mono);
+    font-size: 0.68rem;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted);
+    user-select: none;
+  }
+  details.witnesses summary::-webkit-details-marker { display: none; }
+  details.witnesses summary:hover { color: var(--text-soft); }
+  .wit-list {
+    margin-top: 10px;
+    padding: 10px 14px;
+    background: var(--surface);
+    border: 1px solid var(--hairline);
+    border-radius: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .wit-item {
+    line-height: 1.5;
+    color: var(--text-soft);
+  }
+  .wit-src {
+    font-family: var(--mono);
+    font-size: 0.67rem;
+    color: var(--muted);
+    display: block;
+    margin-bottom: 2px;
+  }
+
+  /* Calm floating composer */
+  .composer-wrap {
+    padding-top: 10px;
+    border-top: 1px solid var(--hairline);
+  }
+  .composer {
+    display: flex;
+    align-items: flex-end;
+    gap: 10px;
+    background: var(--surface);
+    border: 1px solid var(--hairline-strong);
+    border-radius: 14px;
+    padding: 10px 12px 10px 16px;
+    transition: border-color 150ms ease;
+  }
+  .composer:focus-within {
+    border-color: color-mix(in srgb, var(--gold) 65%, transparent);
+  }
+  textarea {
+    flex: 1;
+    background: transparent;
+    border: none;
+    outline: none;
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 0.96rem;
+    line-height: 1.5;
+    resize: none;
+    min-height: 26px;
+    max-height: 180px;
+    padding: 4px 0;
+  }
+  textarea::placeholder { color: var(--muted); }
+  #send {
+    flex-shrink: 0;
+    background: var(--text);
+    color: var(--bg);
+    border: none;
+    border-radius: 9px;
+    padding: 7px 14px;
+    font-family: var(--sans);
+    font-size: 0.8rem;
+    font-weight: 500;
+    letter-spacing: 0.01em;
+    cursor: pointer;
+    transition: opacity 140ms ease, transform 100ms ease;
+  }
+  #send:hover { opacity: 0.88; }
+  #send:active { transform: scale(0.98); }
+  #send:disabled { opacity: 0.38; cursor: wait; }
+
+  .footnote {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-top: 10px;
+    font-family: var(--mono);
+    font-size: 0.67rem;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+  }
+
+  .thinking {
+    font-family: var(--mono);
+    font-size: 0.74rem;
+    color: var(--muted);
+    letter-spacing: 0.08em;
+    padding-left: 20px;
+    border-left: 1.5px solid var(--hairline);
+  }
 </style>
 </head>
 <body>
-<aside>
-  <div>
-    <h1>CHRONOMANCER</h1>
-    <div class="sub">100% OFFLINE · LOOPBACK ONLY</div>
+<header>
+  <div class="brand">
+    <span class="wordmark">Chronomancer</span>
+    <span class="cartridge-pill" id="cartridgeMeta">loading local cartridge…</span>
   </div>
-  <div>
-    <label for="mode">Table Mode</label>
-    <select id="mode">
-      <option value="solo">Solo Mind (Pinned 1-on-1)</option>
-      <option value="roundtable">Sequential Roundtable Council (Top 2)</option>
+  <div class="controls">
+    <select id="mode" class="ctl-select" title="Table Mode">
+      <option value="solo">Solo Mind</option>
+      <option value="roundtable">Roundtable</option>
     </select>
+    <select id="mind" class="ctl-select" title="Active .mind Cartridge"></select>
+    <button type="button" class="chip" id="barPlugta">Bar Plugta</button>
+    <button type="button" class="chip" id="clearness">Clearness</button>
+    <button type="button" class="chip" id="themeToggle" title="Toggle Ink / Paper">Paper</button>
+    <span class="status-pill" title="Strictly loopback 127.0.0.1 · Zero cloud egress"><span class="dot"></span>OFFLINE</span>
   </div>
-  <div id="mindWrap">
-    <label for="mind">Mind Cartridge (.mind)</label>
-    <select id="mind"></select>
-  </div>
-  <div class="toggles">
-    <label><input type="checkbox" id="barPlugta" /> Bar Plugta (Challenge Premise)</label>
-    <label><input type="checkbox" id="clearness" /> Quaker Clearness (Questions Only)</label>
-  </div>
-  <div class="sub" id="status">Loading local cartridges...</div>
-</aside>
+</header>
+
 <main>
-  <div id="feed"></div>
-  <div class="composer">
-    <textarea id="prompt" placeholder="Bring a raw thought, voice note, or question to the table..."></textarea>
-    <button id="send">Speak to the Table (Offline)</button>
+  <div id="feed">
+    <div class="empty-state" id="emptyState">
+      <div class="empty-sigil" id="emptySigil">SOVEREIGN LOCAL CARTRIDGE</div>
+      <h1 class="empty-title">Bring a thought to the table.</h1>
+      <p class="empty-sub">Running locally in unified memory. Zero cloud inference, verbatim witness provenance, authored alignment.</p>
+    </div>
+  </div>
+
+  <div class="composer-wrap">
+    <div class="composer">
+      <textarea id="prompt" rows="1" placeholder="Speak or write directly…"></textarea>
+      <button id="send" type="button">Send</button>
+    </div>
+    <div class="footnote">
+      <span id="footLeft">127.0.0.1 · 0B external network</span>
+      <span>Return to send · Shift+Return for new line</span>
+    </div>
   </div>
 </main>
+
 <script>
 const $ = id => document.getElementById(id);
+let MINDS = [];
+let barPlugtaOn = false;
+let clearnessOn = false;
+
+function escapeHtml(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+function updateMetaBar() {
+  const cur = MINDS.find(m => m.mind_id === $('mind').value) || MINDS[0];
+  if (!cur) {
+    $('cartridgeMeta').textContent = 'no .mind cartridges found';
+    return;
+  }
+  const wits = Number(cur.witnesses || 0).toLocaleString();
+  $('cartridgeMeta').innerHTML = `<strong>${escapeHtml(cur.file_name || cur.mind_id + '.mind')}</strong> · ${cur.size_mb ?? '?'} MB · ${wits} witnesses`;
+  $('emptySigil').textContent = `${cur.file_name || cur.mind_id} · ${cur.trust_domain} · ${wits} WITNESSES`;
+}
+
 async function boot() {
   const res = await fetch('/api/minds');
   const data = await res.json();
+  MINDS = data.minds || [];
   const sel = $('mind');
   sel.innerHTML = '';
-  for (const m of data.minds) {
+  for (const m of MINDS) {
     const opt = document.createElement('option');
     opt.value = m.mind_id;
-    opt.textContent = `${m.display_name} (${m.trust_domain}, ${m.witnesses}w)`;
+    opt.textContent = m.display_name;
     sel.appendChild(opt);
   }
-  $('status').textContent = `${data.minds.length} local .mind cartridge(s) · LLM: ${data.llm_url}`;
+  if (MINDS.length <= 1) $('mode').style.display = 'none';
+  $('footLeft').textContent = `127.0.0.1 · ${data.model || 'local 4-bit'} · zero cloud egress`;
+  updateMetaBar();
 }
+
+$('mind').addEventListener('change', updateMetaBar);
 $('mode').addEventListener('change', () => {
-  $('mindWrap').style.display = $('mode').value === 'solo' ? 'block' : 'none';
+  $('mind').style.display = $('mode').value === 'solo' ? 'inline-block' : 'none';
 });
-function addCard(title, badgeText, badgeClass, body, witnesses) {
-  const div = document.createElement('div');
-  div.className = 'card';
-  const witHtml = (witnesses && witnesses.length)
-    ? `<div class="wits"><strong>Verified Witnesses:</strong><br/>` + witnesses.map(w => `• <em>${w.work} (${w.section})</em>: "${w.text.slice(0,180)}..."`).join('<br/>') + `</div>`
-    : '';
-  div.innerHTML = `<div class="meta"><strong>${title}</strong><span class="badge ${badgeClass}">${badgeText}</span></div><div>${body.replace(/\\n/g,'<br/>')}</div>${witHtml}`;
-  $('feed').appendChild(div);
+$('barPlugta').addEventListener('click', () => {
+  barPlugtaOn = !barPlugtaOn;
+  $('barPlugta').classList.toggle('active', barPlugtaOn);
+});
+$('clearness').addEventListener('click', () => {
+  clearnessOn = !clearnessOn;
+  $('clearness').classList.toggle('active', clearnessOn);
+});
+$('themeToggle').addEventListener('click', () => {
+  const root = document.documentElement;
+  const next = root.getAttribute('data-theme') === 'paper' ? 'ink' : 'paper';
+  root.setAttribute('data-theme', next);
+  $('themeToggle').textContent = next === 'paper' ? 'Ink' : 'Paper';
+});
+
+const ta = $('prompt');
+ta.addEventListener('input', () => {
+  ta.style.height = 'auto';
+  ta.style.height = Math.min(180, ta.scrollHeight) + 'px';
+});
+ta.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    submitPrompt();
+  }
+});
+$('send').addEventListener('click', submitPrompt);
+
+function clearEmpty() {
+  const es = $('emptyState');
+  if (es) es.remove();
+}
+
+function addUserTurn(text) {
+  clearEmpty();
+  const el = document.createElement('div');
+  el.className = 'turn-user';
+  el.innerHTML = `<div class="turn-label">You</div><div class="turn-body">${escapeHtml(text).replace(/\\n/g,'<br/>')}</div>`;
+  $('feed').appendChild(el);
   $('feed').scrollTop = $('feed').scrollHeight;
 }
-$('send').addEventListener('click', async () => {
-  const prompt = $('prompt').value.trim();
-  if (!prompt) return;
-  addCard('You', 'VOICE NOTE', 'ok', prompt, []);
+
+function addMindTurn(speaker, gateObj, body, witnesses) {
+  clearEmpty();
+  const el = document.createElement('article');
+  el.className = 'turn-mind';
+  const ok = !gateObj || gateObj.cockpit_state === 'DARK_NOMINAL';
+  const gateText = ok ? 'VERIFIED · NOMINAL' : `SCHOLION · ${gateObj.unverified_count} UNVERIFIED`;
+  let witHtml = '';
+  if (witnesses && witnesses.length) {
+    const items = witnesses.map(w => {
+      const cleanSrc = escapeHtml((w.work || '').replace(/_/g, ' '));
+      const clip = escapeHtml((w.text || '').slice(0, 220));
+      return `<div class="wit-item"><span class="wit-src">${cleanSrc}</span>"${clip}${w.text.length > 220 ? '…' : ''}"</div>`;
+    }).join('');
+    witHtml = `<details class="witnesses"><summary>▸ ${witnesses.length} Witness${witnesses.length === 1 ? '' : 'es'} Grounded</summary><div class="wit-list">${items}</div></details>`;
+  }
+  el.innerHTML = `
+    <div class="turn-head">
+      <span class="speaker">${escapeHtml(speaker)}</span>
+      <span class="gate ${ok ? 'ok' : 'warn'}">${gateText}</span>
+    </div>
+    <div class="mind-prose">${escapeHtml(body)}</div>
+    ${witHtml}
+  `;
+  $('feed').appendChild(el);
+  $('feed').scrollTop = $('feed').scrollHeight;
+}
+
+async function submitPrompt() {
+  const prompt = ta.value.trim();
+  if (!prompt || $('send').disabled) return;
+  addUserTurn(prompt);
+  ta.value = '';
+  ta.style.height = 'auto';
   $('send').disabled = true;
+
+  const waitEl = document.createElement('div');
+  waitEl.className = 'thinking';
+  waitEl.textContent = 'listening locally…';
+  $('feed').appendChild(waitEl);
+  $('feed').scrollTop = $('feed').scrollHeight;
+
   try {
     const res = await fetch('/api/ask', {
       method: 'POST',
@@ -280,24 +736,26 @@ $('send').addEventListener('click', async () => {
         mode: $('mode').value,
         mind_id: $('mind').value,
         prompt,
-        bar_plugta: $('barPlugta').checked,
-        clearness: $('clearness').checked,
+        bar_plugta: barPlugtaOn,
+        clearness: clearnessOn,
       })
     });
     const data = await res.json();
+    waitEl.remove();
     if (!res.ok) throw new Error(data.error || 'Request failed');
     for (const turn of data.turns) {
-      const ok = turn.witness_gate.cockpit_state === 'DARK_NOMINAL';
-      const label = `${turn.witness_gate.cockpit_state} (${turn.witness_gate.verified_count} verified, ${turn.witness_gate.unverified_count} scholia)`;
-      addCard(turn.speaker, label, ok ? 'ok' : 'warn', turn.reply, turn.witnesses);
+      const label = turn.mind_id === 'me' ? 'me.private.mind' : turn.speaker;
+      addMindTurn(label, turn.witness_gate, turn.reply, turn.witnesses);
     }
-    $('prompt').value = '';
   } catch (err) {
-    addCard('Studio Error', 'OFFLINE CHECK', 'warn', String(err), []);
+    waitEl.remove();
+    addMindTurn('Studio', { cockpit_state: 'AMBER', unverified_count: 1 }, String(err), []);
   } finally {
     $('send').disabled = false;
+    ta.focus();
   }
-});
+}
+
 boot();
 </script>
 </body>
