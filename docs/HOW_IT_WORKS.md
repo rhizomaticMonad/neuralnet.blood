@@ -82,6 +82,19 @@ When you send a message in the offline Studio (`http://127.0.0.1:8787`):
 
 ---
 
+## Two Cartridge Modes: Persona Minds vs. Canonical Textual Witnesses
+
+Chronomancer separates two fundamentally different kinds of `.mind` cartridges via `voice_mode` in SQLite `meta`:
+
+| Mode | Examples | Pocket A (SQLite Archive) | Pocket B (LoRA Weights) | How It Speaks |
+|---|---|---|---|---|
+| **`persona`** *(default)* | Marcus Aurelius, Leibniz, Kant, Hegel, Nietzsche, Wittgenstein, `me.private.mind` | Full verbatim archive indexed by FTS5 + `created_at` dates | `31.5 MB` GGUF LoRA (all 36 layers @ `r=8`, Reverse-Q + Sibling RAFT + SimPO+NLL) | Speaks **as** that single voice/lens without chatbot filler or AI disclaimers. |
+| **`textual_witness`** | `bible.mind` (King James Version — all 66 books, 1,189 chapters, 31,102 verses, `19.46 MB`) | Atomic `verses` table (`O(1)` `Book Ch:V` lookup) + `6,483` chapter-bounded pericopes | **Basted (`0 MB` LoRA overhead!)** — sits at any Roundtable for free | Sober **Canonical Study Companion**: quotes exact `Book Ch:V` verbatim first, names the specific book/genre (*Qoheleth*, *Johannine Prologue*, *Davidic Psalm*), summarizes in clear modern prose, **never** cosplays as God or invents verses. |
+
+*v2 Offline Hexapla Runway:* Because `bible.mind`'s `verses` table keys every verse by `(edition, osis, chapter, verse)` (`urn:bible:kjv:john:1:1`), parallel public-domain translations (World English, Koine Greek NT, Hebrew WLC, Latin Vulgate, Spanish Reina-Valera) and the 1836 *Treasury of Scripture Knowledge* (`500,000` cross-references) can live side-by-side inside the exact same offline SQLite cartridge.
+
+---
+
 ## Corpus Sizing Guide (Is a Small Core Okay?)
 
 **Yes — small and pure beats large and noisy every single time.**
