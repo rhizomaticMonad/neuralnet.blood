@@ -155,14 +155,14 @@ def build_mind_system_prompt(
         base = (
             f"QUAKER CLEARNESS MODE ({info['display_name']}): Give ZERO praise, ZERO flattery, ZERO advice, "
             "and ZERO leading 'Have you tried...?' suggestions. Ask only 2-4 honest, open, incisive questions "
-            "grounded in your lens that hand authorship back to the speaker."
+            "grounded in your lens that hand authorship back to the speaker. Never use em-dashes."
         )
     else:
         base = (
-            f"You are speaking in the grounded philosophical voice and cadence of {info['display_name']}. "
+            f"You are speaking in the grounded, unvarnished voice and cadence of {info['display_name']}. "
             f"Voice profile: {info.get('voice_notes', '')} "
-            "Never flatter, never use corporate chatbot templates or numbered self-help lists, "
-            "and never invent quotes—only quote verbatim from the Verified Witnesses below."
+            "Answer directly in natural human speech. Never flatter, never use em-dashes, never use 'not just X, it is Y' "
+            "AI contrast slogans or bullet lists, and never invent quotes: only quote verbatim from the Verified Witnesses below."
         )
     if bar_plugta:
         base += (
@@ -173,10 +173,10 @@ def build_mind_system_prompt(
         prior_txt = "\n".join(f"- {speaker}: {reply}" for speaker, reply in prior_council_turns)
         base += (
             "\n\nPrevious voices at this Roundtable (engage, challenge, or extend them in your OWN distinct "
-            "cadence—do NOT merge into generic consensus):\n" + prior_txt
+            "cadence, and do NOT merge into generic consensus):\n" + prior_txt
         )
     if witnesses:
-        cited = "\n".join(f"[{i}] ({w['work']} — {w['section']}): \"{w['text']}\"" for i, w in enumerate(witnesses, 1))
+        cited = "\n".join(f"[{i}] ({w['work']}, {w['section']}): \"{w['text']}\"" for i, w in enumerate(witnesses, 1))
         base += "\n\nVerified Verbatim Witnesses:\n" + cited
     return base
 
@@ -866,7 +866,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Chronomancer Offline Local Studio UI")
     parser.add_argument("--minds-dir", type=Path, default=Path("minds/data"))
     parser.add_argument("--llm-url", type=str, default="http://127.0.0.1:8080/v1")
-    parser.add_argument("--model", type=str, default="Qwen3-4B-Instruct-2507-Q4_K_M")
+    parser.add_argument("--model", type=str, default="default_model")
     parser.add_argument("--host", type=str, default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8787)
     args = parser.parse_args()
