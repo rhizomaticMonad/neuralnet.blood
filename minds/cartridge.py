@@ -1475,7 +1475,9 @@ def verify_reply_citations(
       - Exact substring match in normalized witness -> `VERIFIED_WITNESS` (with canonical URN!)
       - Otherwise -> downgraded to `SCHOLION_UNVERIFIED` + lights the Dark Cockpit amber lamp!
     """
-    raw_quotes = re.findall(r'["“]([^"”]{18,320})["”]', reply_text)
+    # Match ALL paired quotes from length 1 first (never skip short quotes like "Word" in the regex,
+    # or the regex pairs the closing quote of "Word" with the opening quote of the next quote!)
+    raw_quotes = re.findall(r'["“]([^"”]{1,320})["”]', reply_text)
     norm_witnesses = [
         (w, _norm_quote(str(w.get("full_text") or w.get("text") or ""))) for w in witnesses
     ]
