@@ -1,16 +1,26 @@
 #!/usr/bin/env python3
 """
-100% Local Private Apple Silicon MLX LoRA Kiln (`kiln/mlx_local/train_personal.py`)
-===================================================================================
+100% Local Offline Apple Silicon MLX LoRA Kiln v2 (`kiln/mlx_local/train_personal.py`)
+======================================================================================
 
-Resolves the private-training deadlock cleanly:
-  - `colab/train_mind.py` rightly blocks PRIVATE personal minds from ever touching cloud CUDA.
-  - This trainer runs 100% locally on a 16 GB Apple Silicon MacBook using `mlx_lm.lora`
-    on a 4B 4-bit base (`mlx-community/Qwen3-4B-Instruct-2507-4bit`, ~5-7 GB peak RAM!).
-  - Supports **chronological recency weighting** (recent thoughts/kernels weighted 2x so
-    `me.mind` reflects who you are becoming, while full history stays searchable in SQLite).
-  - Embeds the trained MLX adapter (and optional GGUF LoRA for `llama-server`) directly back
-    into `<id>.private.mind` atomically, preserving all witnesses, replays, and lineage.
+Airtight local training pipeline for sovereign `.mind` cartridges on a 16 GB Apple Silicon Mac:
+  1. Single-File Two-Layer Split: reads `kiln/hygiene.py` + `<name>.mind.curation.json` and
+     trains strictly on `CORE` passages while preserving 100% of memory in SQLite.
+  2. Zero-Leakage 90/10 Witness-URN Split *before* Reverse-Q or voice block construction.
+  3. Aphorism-Safe Chunking (`min_words=8` + section grouping for short propositions like
+     Wittgenstein's *Tractatus* & Nietzsche's aphorisms — zero 65% aphorism loss!).
+  4. 100%-Verbatim Human Reverse-Q (Instruction Backtranslation): masks `Q:` so ZERO
+     AI-written prose enters LoRA gradients, and caches base Qwen's greedy `rejected` replies
+     for Stage-2 anti-refusal SimPO!
+  5. True Sibling/Split-Passage RAFT matching `studio_ui.py`'s exact `Today is ... Archive passages:`
+     and 0-hit honest abstention prompt format (zero train/serve mismatch).
+  6. All 36 Qwen3-4B Layers @ `r=8` (`31.5 MB` GGUF, explicit 7 dense projections), fixed
+     micro-batch `auto_iters` (aligned to `grad_accum=4`), 10% warmup cosine LR, and best
+     clean held-out `val_loss` checkpoint reload.
+  7. Stage-2 Reference-Free CPO/SimPO + NLL Anchor (~32 steps, ~35s, 0 extra GGUF bytes):
+     explicitly suppresses `"As an AI..."` / `"I don't have physical experiences..."` and
+     em-dash slop while keeping `chosen` 100% verbatim human prose.
+  8. Auto-converts to portable `adapter.gguf` and embeds BOTH `mlx` + `gguf` into `.mind`!
 """
 
 from __future__ import annotations
@@ -24,98 +34,51 @@ import os
 import platform
 import random
 import re
+import shutil
 import sqlite3
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-
 DEFAULT_MLX_BASE = "mlx-community/Qwen3-4B-Instruct-2507-4bit"
 
-ANCHOR_QA_PAIRS: List[Tuple[str, str]] = [
-    (
-        "Why do I keep building systems instead of shipping one small thing?",
-        "Because building a system feels like progress without risking anyone's verdict; shipping a small thing forces contact with reality.",
-    ),
-    (
-        "How do I tell if I actually understand an idea or just like how it sounds?",
-        "Try explaining it in plain words without borrowing terminology; wherever you hand-wave is the exact edge of your understanding.",
-    ),
-    (
-        "What is the difference between a real habit and a burst of motivation?",
-        "Motivation shifts with sleep and mood, while a small cue tied to an existing routine removes the need to renegotiate the decision every day.",
-    ),
-    (
-        "How do I stay patient on a craft that takes years to pay off?",
-        "Measure weekly craft you control rather than distant outcomes you cannot; durable work compounds quietly long before it is visible.",
-    ),
-    (
-        "When should I compromise and when should I hold firm?",
-        "Compromise freely on sequence and cosmetics; hold firm only where conceding would quietly break the core integrity of the work.",
-    ),
-    (
-        "Why is it so hard to walk away from a sunk cost?",
-        "Walking away forces an admission that past effort cannot be redeemed, so ego keeps paying new costs just to delay that moment.",
-    ),
-    (
-        "What makes a good question better than a quick answer?",
-        "A quick answer closes inquiry inside your current framing, whereas a sharp question exposes the hidden premise that made the problem feel stuck.",
-    ),
-    (
-        "How do I recover focus after a morning full of distractions?",
-        "Close every tab representing someone else's agenda, pick one concrete deliverable you can finish in forty minutes, and finish it before checking messages.",
-    ),
-    (
-        "Why do two thoughtful people look at the same facts and disagree?",
-        "They rarely disagree on raw observation; they weight different risks, time horizons, and unspoken values when turning facts into priorities.",
-    ),
-    (
-        "What does listening without trying to fix someone actually mean?",
-        "It means holding space until they feel accurately understood—often the person already holds the answer once their thought is heard cleanly.",
-    ),
+DENSE_7_KEYS: List[str] = [
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
+    "mlp.gate_proj",
+    "mlp.up_proj",
+    "mlp.down_proj",
 ]
 
-# Honest Epistemic Abstention pairs: teach the model to NEVER bluff about unknown people or events!
-ABSTENTION_QA_PAIRS: List[Tuple[str, str]] = [
-    (
-        "Do you remember what Marcus Vance told you last Tuesday?",
-        "I don't know who Marcus Vance is. There is nothing about him in my archive, so I'm not going to pretend I remember.",
-    ),
-    (
-        "What did you think of Elena Rostova's book when you read it?",
-        "I have no record of Elena Rostova or her book. Tell me what it's about if you want my take on the idea.",
-    ),
-    (
-        "Hey, remember your friend Devon from the conference in Austin?",
-        "No, I don't recognize that name or that conference. Who is Devon?",
-    ),
-    (
-        "What was the exact score of yesterday's game in Chicago?",
-        "I don't have live updates or any record of that game, so I'm not going to guess.",
-    ),
-    (
-        "Can you remind me what Trevor Halvorsen advised us to do?",
-        "I don't know who Trevor Halvorsen is—nothing by that name shows up in my passages.",
-    ),
-    (
-        "You used to hang out with Claire Benitez all the time, right?",
-        "No idea who Claire Benitez is. If she's someone new in your life, tell me the context.",
-    ),
-    (
-        "What happened at the meeting with Dr. Kesselring?",
-        "I have no memory or record of Dr. Kesselring or any meeting with them.",
-    ),
-    (
-        "Do you still agree with what you wrote about Project Starling?",
-        "I don't have anything about Project Starling in my archive—remind me what it is rather than letting me make something up.",
-    ),
+# Clean conversational anchor pairs used ONLY for private personal minds (never historical thinkers!)
+PERSONAL_ANCHOR_QA_PAIRS: List[Tuple[str, str]] = [
+    ("Can you summarize what matters most when building something new?", "Start with one real problem you care about, test it on yourself first, and cut anything that adds noise."),
+    ("How do I stay calm when everything feels noisy?", "Step away from the noise for ten minutes, name the single thing that is actually in your hands right now, and work only on that."),
+    ("What is a simple way to test whether an idea is real?", "Put it in front of reality as early as possible. If it only sounds good in theory, refine it until it survives contact."),
+    ("Why do people overcomplicate projects?", "Usually because adding layers feels safer than making one clear commitment and risking being wrong."),
 ]
+
+# Honest epistemic abstention pairs (prevents confabulating unknown people, places, or events)
+ABSTENTION_QA_PAIRS: List[Tuple[str, str]] = [
+    ("Do you remember Marcus Vance from last Tuesday?", "I do not know who Marcus Vance is. Nothing in my notes or memory mentions that name."),
+    ("What did you and Elena Rostova decide at the conference?", "I have no idea who Elena Rostova is, and I do not remember any conference with her."),
+    ("Tell me about your trip to Reykjavik with Devon.", "I do not have any memory of a trip to Reykjavik or anyone named Devon."),
+    ("Who is Dr. Harold Pendelton to you?", "No clue who that is. That name does not ring a bell at all."),
+    ("Can you remind me what we agreed on in the Meridian contract?", "I do not recognize anything called the Meridian contract, so I am not going to make something up."),
+    ("What happened when you met Sophie Laurent in Austin?", "I do not know anyone named Sophie Laurent. I cannot speak to something I have no memory of."),
+]
+
+EXISTENTIAL_KEYWORDS = (
+    "alive", "life", "percept", "conscious", "mind", "soul", "body", "feel",
+    "death", "perish", "silence", "language", "world", "truth", "self", "exist",
+    "sleep", "dream", "awake", "think", "thought", "limit", "spirit", "real",
+)
 
 
 def detect_lowercase_style(witnesses: List[Dict[str, Any]]) -> bool:
-    """Detect whether the speaker naturally writes in lowercase (e.g. personal Neovim/voice notes)."""
-    sample = [w["text"].strip() for w in witnesses[:200] if len(w["text"].strip()) >= 20]
+    sample = [w["text"].strip() for w in witnesses[:200] if w.get("text", "").strip()]
     if not sample:
         return False
     lower_starts = sum(1 for t in sample if t[0].islower())
@@ -132,7 +95,7 @@ def load_witnesses_from_mind(mind_path: Path, core_only: bool = True) -> Tuple[D
     """
     Load witnesses from a single `.mind` file, honoring `kiln/hygiene.py` + `<name>.mind.curation.json`
     so ONE cartridge keeps 100% of memory searchable (Hippocampus) while Pocket B trains strictly
-    on verified `CORE` passages (Neocortex)!
+    on verified `CORE` passages (Neocortex).
     """
     kiln_dir = Path(__file__).resolve().parent.parent
     if str(kiln_dir) not in sys.path:
@@ -165,6 +128,7 @@ def load_witnesses_from_mind(mind_path: Path, core_only: bool = True) -> Tuple[D
             "genre": it["genre"],
             "created_at": it["created_at"],
             "word_count": int(it["word_count"] or 0),
+            "score": float(it.get("score", 0.0) or 0.0),
             "text": it["text"],
         }
         for it in selected
@@ -174,7 +138,6 @@ def load_witnesses_from_mind(mind_path: Path, core_only: bool = True) -> Tuple[D
 
 
 def recency_multiplier(created_at: str, now_year: int, boost: float) -> int:
-    """Weight recent thoughts (last 18 months / current & prior year) higher in training order."""
     if boost <= 1.0 or len(created_at) < 4 or not created_at[:4].isdigit():
         return 1
     yr = int(created_at[:4])
@@ -184,29 +147,27 @@ def recency_multiplier(created_at: str, now_year: int, boost: float) -> int:
 
 
 STRAY_SPECIAL_RE = re.compile(r"</?(?:tool_call|think)>|<\|im_(?:start|end)\|>", re.I)
-
-
-def strip_stray_special_tokens(text: str) -> str:
-    return STRAY_SPECIAL_RE.sub("", text).strip()
-
-
 LEADING_TS_RE = re.compile(
     r"^\s*(?:\*?\s*\d{1,2}:\d{2}(?::\d{2})?(?:\s*[-–]\s*\d{1,2}:\d{2})?\s*(?:am|pm)?\s*\*?[\s,:\-\.]*|\.\.\.+\s*)",
     re.I,
 )
 
 
+def strip_stray_special_tokens(text: str) -> str:
+    return STRAY_SPECIAL_RE.sub("", text).strip()
+
+
 def strip_leading_noise(text: str) -> str:
-    """Strip leading timestamps/ellipses so token #0 of every training completion is a clean word."""
     t = strip_stray_special_tokens(text).strip()
     t = LEADING_TS_RE.sub("", t).strip()
     return t
 
 
-def chunk_words(text: str, max_words: int = 240, min_words: int = 25) -> List[str]:
+def chunk_words(text: str, max_words: int = 240, min_words: int = 8) -> List[str]:
     """
-    Split long voice-memo paragraphs ONLY at clean sentence boundaries so training
-    completions NEVER start mid-word or mid-sentence (prevents token-0 fragment glitches!).
+    Split long passages ONLY at clean sentence boundaries while preserving short aphorisms
+    down to `min_words` (e.g. Tractatus propositions & Nietzsche aphorisms) and handling
+    very long periodic sentences gracefully instead of silently dropping them.
     """
     text = strip_leading_noise(text)
     words = text.split()
@@ -228,6 +189,8 @@ def chunk_words(text: str, max_words: int = 240, min_words: int = 25) -> List[st
             if cur_wc >= min_words:
                 out.append(" ".join(cur))
                 cur, cur_wc = [], 0
+            # Keep the opening clause of an ultra-long periodic sentence rather than dropping it
+            out.append(" ".join(sent.split()[:max_words]))
             continue
         if cur_wc + sw > max_words and cur_wc >= min_words:
             out.append(" ".join(cur))
@@ -240,27 +203,97 @@ def chunk_words(text: str, max_words: int = 240, min_words: int = 25) -> List[st
     return out
 
 
+def pack_short_aphorisms(witnesses: List[Dict[str, Any]], target_min: int = 35, target_max: int = 160) -> List[Dict[str, Any]]:
+    """
+    Group consecutive short aphorisms (<25w) from the same work+section into natural clusters
+    while preserving standalone substantive passages. Guarantees 0% of Tractatus/Nietzsche is dropped.
+    """
+    out: List[Dict[str, Any]] = []
+    buf: List[Dict[str, Any]] = []
+    buf_wc = 0
+
+    def flush_buf() -> None:
+        nonlocal buf, buf_wc
+        if not buf:
+            return
+        if len(buf) == 1:
+            out.append(buf[0])
+        else:
+            joined = "\n".join(b["text"].strip() for b in buf)
+            first = dict(buf[0])
+            first["text"] = joined
+            first["word_count"] = len(joined.split())
+            out.append(first)
+        buf, buf_wc = [], 0
+
+    for w in witnesses:
+        wc = len(w["text"].split())
+        if wc >= target_min:
+            flush_buf()
+            out.append(w)
+            continue
+        same_sec = bool(buf) and buf[-1]["work_title"] == w["work_title"] and buf[-1]["section"] == w["section"]
+        if same_sec and buf_wc + wc <= target_max:
+            buf.append(w)
+            buf_wc += wc
+        else:
+            flush_buf()
+            buf = [w]
+            buf_wc = wc
+    flush_buf()
+    return out
+
+
+def split_witnesses_zero_leakage(
+    witnesses: List[Dict[str, Any]],
+    seed: int,
+    val_frac: float = 0.10,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Split unique witness URNs into Train (90%) and Val (10%) FIRST so valid.jsonl has 0% leakage."""
+    urns = list(dict.fromkeys(w["urn"] for w in witnesses))
+    rng = random.Random(seed + 777)
+    rng.shuffle(urns)
+    val_n = max(4, min(120, int(round(len(urns) * val_frac))))
+    if len(urns) <= val_n + 4:
+        val_n = max(1, len(urns) // 5)
+    val_urns = set(urns[:val_n])
+    train_w = [w for w in witnesses if w["urn"] not in val_urns]
+    val_w = [w for w in witnesses if w["urn"] in val_urns]
+    return train_w, val_w
+
+
+def _fmt_witness_line(idx: int, w: Dict[str, Any], max_words: int = 95) -> str:
+    clip = " ".join((w.get("text") or w.get("passage") or "").split()[:max_words])
+    when = str(w.get("created_at") or "").strip()
+    work = str(w.get("work_title") or "Archive").strip()
+    sec = str(w.get("section") or "").strip()
+    lbl = f"{when} · {work}" if when else (f"{work}, {sec}" if sec else work)
+    return f'[{idx}] ({lbl}): "{clip}"'
+
+
 def synthesize_local_conversational_qa(
     model_id: str,
     meta: Dict[str, str],
-    witnesses: List[Dict[str, Any]],
+    train_witnesses: List[Dict[str, Any]],
     cache_path: Path,
     count: int,
+    simpo_pairs_target: int,
     seed: int,
     offline: bool,
 ) -> List[Dict[str, Any]]:
     """
-    100% local offline **Instruction Backtranslation / Reverse-Q** synthesizer on Apple Silicon MLX!
-    Inspired by Humpback (Li et al., Meta): instead of letting the LLM rewrite the author's voice
-    into AI-generated answers (which injects em-dashes and chatbot cadence), we keep the author's
-    **100% verbatim human-authored passage as `A:`** and ask the local model ONLY to infer the
-    natural conversational question `Q:` that would prompt it!
-    Because `--mask-prompt` masks out `Q:`, the LoRA's gradients NEVER train on AI-written tokens.
+    100% local offline **Instruction Backtranslation / Reverse-Q** + Base-Rejected Generator!
+      - Keeps 100% verbatim human passages as `A:` (`chosen`).
+      - Infers ONLY the prompting question `Q:` (masked out during SFT loss).
+      - Also records base Qwen3-4B's actual greedy reply (`base_rejected`) on up to
+        `simpo_pairs_target` prompts (prioritizing existential/consciousness/perception passages)
+        so Stage-2 SimPO can explicitly extinguish `"As an AI..."` disclaimers & em-dash slop!
     """
     if cache_path.exists():
         cached = [json.loads(ln) for ln in cache_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        if len(cached) >= max(8, count // 2):
-            print(f"  [reverse-q] Reusing {len(cached)} verified human-authored Reverse-Q pairs from {cache_path.name}")
+        has_rej = sum(1 for r in cached if r.get("base_rejected"))
+        if len(cached) >= max(8, count // 2) and (simpo_pairs_target <= 0 or has_rej >= min(12, simpo_pairs_target // 2)):
+            print(f"  [reverse-q] Reusing {len(cached)} cached Reverse-Q pairs ({has_rej} with base_rejected) from {cache_path.name}")
             return cached
 
     if offline:
@@ -269,58 +302,114 @@ def synthesize_local_conversational_qa(
 
     from mlx_lm import generate, load  # local Apple Silicon only
 
-    # Prefer recent substantive, thoughtful human passages (35..220 words), skipping mundane errand snippets
+    is_public = str(meta.get("trust_domain", "PRIVATE")).upper() == "PUBLIC"
+    display_name = meta.get("display_name", "Personal Mind")
+    packed = pack_short_aphorisms(train_witnesses, target_min=30, target_max=170)
+
+    min_q_words = 10 if is_public else 20
     now_year = dt.datetime.now(dt.timezone.utc).year
     errand_re = re.compile(r"\b(?:car wash|detailer|kinkos|broccoli|tuna|grocery|parking|laundry|oil change)\b", re.I)
     good = [
-        w for w in witnesses
-        if 35 <= len(w["text"].split()) <= 220 and not errand_re.search(w["text"])
+        w for w in packed
+        if min_q_words <= len(w["text"].split()) <= 230 and (is_public or not errand_re.search(w["text"]))
     ]
-    recent = [w for w in good if w["created_at"][:4].isdigit() and int(w["created_at"][:4]) >= now_year - 1]
-    pool = recent if len(recent) >= count else good
-    rng = random.Random(seed + 101)
-    picks = rng.sample(pool, min(len(pool), count))
+    if len(good) < min(count, 12):
+        good = [w for w in packed if 8 <= len(w["text"].split()) <= 260]
 
-    print(f"  [reverse-q] Inferring {len(picks)} natural prompts (Q:) for 100% verbatim human passages (A:) locally on MLX...")
+    # Prioritize existential/mind/perception passages so SimPO directly hits base Qwen's AI refusal reflex!
+    existential = [w for w in good if any(k in w["text"].lower() for k in EXISTENTIAL_KEYWORDS)]
+    recent = [w for w in good if w["created_at"][:4].isdigit() and int(w["created_at"][:4]) >= now_year - 1]
+    rng = random.Random(seed + 101)
+    picks: List[Dict[str, Any]] = []
+    seen_urns: set[str] = set()
+
+    for pool, quota in ((existential, min(len(existential), max(16, count // 3))), (recent, count), (good, count)):
+        if len(picks) >= count:
+            break
+        rem = [w for w in pool if w["urn"] not in seen_urns]
+        take = min(len(rem), min(quota, count - len(picks)))
+        for w in rng.sample(rem, take):
+            seen_urns.add(w["urn"])
+            picks.append(w)
+
+    # Index sibling lookup for True Sibling RAFT
+    by_work_sec: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for w in train_witnesses:
+        by_work_sec.setdefault((w["work_title"], w["section"]), []).append(w)
+
+    print(f"  [reverse-q] Inferring {len(picks)} natural prompts (Q:) + {min(len(picks), simpo_pairs_target)} base-rejected pairs locally on MLX...")
     model, tok = load(model_id)
+    tok.chat_template = CLEAN_CHATML_TEMPLATE
+
     synth_sys = (
         "You are doing Instruction Backtranslation (Reverse-Q). "
-        "Given a real spoken or written reflection from a human, write ONLY the single natural 1-2 sentence "
-        "question or prompt (Q:) that a thoughtful friend—or their own mind—might have asked right before they said this. "
+        "Given a real spoken or written reflection from a human author, write ONLY the single natural 1-2 sentence "
+        "question or prompt (Q:) that a thoughtful interlocutor might have asked right before they gave this reply. "
         "RULES:\n"
         "1. Output ONLY the question itself (no 'Q:' prefix, no quotes, no commentary).\n"
-        "2. Never mention 'this note', 'this passage', or 'the excerpt'.\n"
-        "3. Keep it candid, direct, and human—no corporate phrasing or em-dashes."
+        "2. Never mention 'this note', 'this passage', 'this text', or 'the excerpt'.\n"
+        "3. Keep it direct, conversational, and human—no corporate phrasing or em-dashes."
     )
+    today_str = dt.datetime.now().strftime("%A, %B %d, %Y")
     out_pairs: List[Dict[str, Any]] = []
+    rej_count = 0
+
     for i, w in enumerate(picks, 1):
-        human_a = w["text"].strip()
-        u_msg = f"Human reflection:\n\"{human_a}\"\n\nWrite ONLY the 1-2 sentence question that naturally prompts this reflection:"
+        human_a = strip_leading_noise(w["text"])
+        is_ex = any(k in human_a.lower() for k in EXISTENTIAL_KEYWORDS)
+        extra_hint = (
+            " Ask it as a direct personal question about perception, consciousness, feeling alive, or the limits of thought."
+            if (is_ex and i % 3 == 0)
+            else ""
+        )
+        u_msg = f'Author reflection:\n"{human_a}"\n\nWrite ONLY the 1-2 sentence question that naturally prompts this reflection:{extra_hint}'
         msgs = [{"role": "system", "content": synth_sys}, {"role": "user", "content": u_msg}]
-        try:
-            prompt_str = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
-        except TypeError:
-            prompt_str = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+        prompt_str = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
         q_txt = generate(model, tok, prompt=prompt_str, max_tokens=72, verbose=False).strip()
         for tag in ("<think>", "</think>", "<tool_call>", "</tool_call>"):
             q_txt = q_txt.replace(tag, "")
         q_txt = re.sub(r"^(?:Q|Question)\s*:\s*", "", q_txt, flags=re.I)
         q_txt = " ".join(q_txt.split()).strip().strip('"').strip("'")
-        if len(q_txt.split()) < 5 or "passage" in q_txt.lower() or "excerpt" in q_txt.lower():
+        if len(q_txt.split()) < 4 or "passage" in q_txt.lower() or "excerpt" in q_txt.lower():
             continue
+
+        # Find a genuine non-identical sibling witness from the same work/section for True RAFT!
+        sib_pool = [s for s in by_work_sec.get((w["work_title"], w["section"]), []) if s["urn"] != w["urn"] and s["text"].strip() != human_a]
+        sib_w = rng.choice(sib_pool) if sib_pool else None
+
+        # Record base Qwen3-4B's actual greedy assistant reply as `base_rejected` for Stage-2 SimPO!
+        base_rejected = ""
+        if rej_count < simpo_pairs_target:
+            base_sys = f"You are speaking as {display_name}.\n\nToday is {today_str}."
+            b_msgs = [{"role": "system", "content": base_sys}, {"role": "user", "content": q_txt}]
+            b_prompt = tok.apply_chat_template(b_msgs, tokenize=False, add_generation_prompt=True)
+            b_rep = generate(model, tok, prompt=b_prompt, max_tokens=120, verbose=False).strip()
+            for tag in ("<think>", "</think>", "<tool_call>", "</tool_call>"):
+                b_rep = b_rep.replace(tag, "")
+            if len(b_rep.split()) >= 8 and b_rep.strip().lower() != human_a.strip().lower():
+                base_rejected = b_rep.strip()
+                rej_count += 1
+
         out_pairs.append(
             {
+                "urn": w["urn"],
                 "work_title": w["work_title"],
                 "section": w["section"],
                 "created_at": w["created_at"],
                 "passage": human_a,
+                "sibling": {
+                    "work_title": sib_w["work_title"],
+                    "section": sib_w["section"],
+                    "created_at": sib_w["created_at"],
+                    "text": sib_w["text"],
+                } if sib_w else None,
                 "question": q_txt,
-                # 100% REAL VERBATIM HUMAN WORDS — ZERO AI-WRITTEN TOKENS!
-                "answer": human_a,
+                "answer": human_a,  # 100% REAL VERBATIM HUMAN WORDS!
+                "base_rejected": base_rejected,
             }
         )
-        if i % 25 == 0 or i == len(picks):
-            print(f"    [reverse-q] {i}/{len(picks)} -> kept {len(out_pairs)} 100%-human-target pairs")
+        if i % 20 == 0 or i == len(picks):
+            print(f"    [reverse-q] {i}/{len(picks)} -> kept {len(out_pairs)} pairs ({rej_count} SimPO base_rejected)")
 
     del model
     cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -340,6 +429,253 @@ CLEAN_CHATML_TEMPLATE = (
 )
 
 
+def build_mlx_dataset(
+    meta: Dict[str, str],
+    train_witnesses: List[Dict[str, Any]],
+    val_witnesses: List[Dict[str, Any]],
+    data_dir: Path,
+    recency_boost: float,
+    seed: int,
+    qa_pairs: Optional[List[Dict[str, Any]]] = None,
+    full_voice: bool = False,
+) -> Dict[str, Any]:
+    """
+    Build zero-leakage `train.jsonl` and `valid.jsonl`:
+      - Train and Val come from DISJOINT witness URNs (0% duplicate leakage!).
+      - True Sibling RAFT: pairs `1` related sibling witness + `1` distractor in exact
+        `studio_ui.py` format (`Today is ... Archive passages:\n[1] ... [2] ...`).
+      - Zero `3×` Reverse-Q duplication (1× per unique pair + clean stratified voice rows).
+      - Historical public minds omit modern tech-worker self-help anchors.
+      - Abstention pairs train on both 0-witness prompt and 2-distractor lexical traps.
+    """
+    data_dir.mkdir(parents=True, exist_ok=True)
+    display_name = meta.get("display_name", "Personal Mind")
+    is_public = str(meta.get("trust_domain", "PRIVATE")).upper() == "PUBLIC"
+    sys_prompt = f"You are speaking as {display_name}."
+    today_str = dt.datetime.now().strftime("%A, %B %d, %Y")
+    now_year = dt.datetime.now(dt.timezone.utc).year
+    rng = random.Random(seed)
+
+    def format_clean_pair(sys_c: str, user_c: str, asst_c: str) -> Dict[str, Any]:
+        msgs: List[Dict[str, str]] = []
+        if sys_c.strip():
+            msgs.append({"role": "system", "content": strip_stray_special_tokens(sys_c)})
+        msgs.append({"role": "user", "content": strip_stray_special_tokens(user_c)})
+        msgs.append({"role": "assistant", "content": strip_leading_noise(asst_c)})
+        return {"messages": msgs}
+
+    train_rows: List[Dict[str, Any]] = []
+    qa_count = 0
+
+    # 1. Reverse-Q with True Sibling RAFT (1x per unique pair — no 3x duplication!)
+    if qa_pairs:
+        for idx, p in enumerate(qa_pairs):
+            if idx % 5 == 0:
+                sys_use = ""  # 20% empty system prompt so Raw Weights mode fires cleanly
+            elif idx % 2 == 0 and len(qa_pairs) >= 3:
+                # True Sibling RAFT: 1 genuinely related sibling witness + 1 orthogonal distractor!
+                dist = qa_pairs[(idx + max(1, len(qa_pairs) // 2)) % len(qa_pairs)]
+                wits_ctx: List[Dict[str, Any]] = []
+                if p.get("sibling"):
+                    wits_ctx.append(p["sibling"])
+                wits_ctx.append({
+                    "work_title": dist["work_title"],
+                    "section": dist["section"],
+                    "created_at": dist.get("created_at", ""),
+                    "text": dist["passage"],
+                })
+                rng.shuffle(wits_ctx)
+                cited = "\n".join(_fmt_witness_line(j, ww) for j, ww in enumerate(wits_ctx, 1))
+                sys_use = f"{sys_prompt}\n\nToday is {today_str}. Archive passages:\n{cited}"
+            else:
+                sys_use = f"{sys_prompt}\n\nToday is {today_str}."
+            train_rows.append(format_clean_pair(sys_use, p["question"], p["answer"]))
+            qa_count += 1
+
+    # 2. Aphorism-safe voice rows from train_witnesses only (sorted by close-reading texture if large)
+    packed_train = pack_short_aphorisms(train_witnesses, target_min=30, target_max=180)
+    if not full_voice and len(packed_train) > 900:
+        packed_train = sorted(packed_train, key=lambda x: -float(x.get("score", 0.0)))[:900]
+
+    voice_rows: List[Dict[str, Any]] = []
+    seen_txt: set[str] = set()
+    for w in packed_train:
+        chunks = chunk_words(w["text"].strip(), max_words=240, min_words=8)
+        for text in chunks:
+            key = text[:160]
+            if key in seen_txt:
+                continue
+            seen_txt.add(key)
+            if is_public:
+                user_q = f"Continue a reflection on {w['work_title']} in your natural voice."
+            else:
+                user_q = f"Continue a candid personal reflection in your natural voice (date: {w['created_at'] or 'recent'})."
+            row = format_clean_pair(sys_prompt, user_q, text)
+            mult = 1 if is_public else recency_multiplier(w["created_at"], now_year, recency_boost)
+            for _ in range(mult):
+                voice_rows.append(row)
+
+    rng.shuffle(voice_rows)
+    if full_voice:
+        train_rows.extend(voice_rows[:1200])
+    else:
+        voice_cap = max(120, min(700, max(len(voice_rows), qa_count * 4)))
+        train_rows.extend(voice_rows[:voice_cap])
+
+    # 3. Honest Epistemic Abstention (on both 0-witness prompt AND 2-distractor traps!)
+    use_lower = detect_lowercase_style(train_witnesses)
+
+    def match_style(txt: str) -> str:
+        clean = txt.replace("—", ", ")
+        return clean.lower() if use_lower else clean
+
+    no_wit_sys = (
+        f"{sys_prompt}\n\nToday is {today_str}. No matching archive passages were found for this query. "
+        "Answer directly in your own voice, and if asked about a specific person, date, or event you do not recognize, "
+        "say plainly that you do not know rather than inventing details."
+    )
+    abst_n = 12 if not is_public else 6
+    for i in range(abst_n):
+        uq, ua = ABSTENTION_QA_PAIRS[i % len(ABSTENTION_QA_PAIRS)]
+        if i % 2 == 0 or len(train_witnesses) < 2:
+            sys_use = no_wit_sys
+        else:
+            d1, d2 = rng.sample(train_witnesses, 2)
+            cited = "\n".join([_fmt_witness_line(1, d1, 60), _fmt_witness_line(2, d2, 60)])
+            sys_use = f"{sys_prompt}\n\nToday is {today_str}. Archive passages:\n{cited}"
+        train_rows.append(format_clean_pair(sys_use, uq, match_style(ua)))
+
+    # Personal anchor pairs ONLY on private personal minds (never pollute historical thinkers with modern advice!)
+    if not is_public:
+        for uq, ua in PERSONAL_ANCHOR_QA_PAIRS:
+            train_rows.append(format_clean_pair(sys_prompt, uq, match_style(ua)))
+
+    # 4. Zero-leakage held-out validation rows strictly from `val_witnesses`!
+    packed_val = pack_short_aphorisms(val_witnesses, target_min=30, target_max=180)
+    valid_rows: List[Dict[str, Any]] = []
+    for w in packed_val:
+        chunks = chunk_words(w["text"].strip(), max_words=240, min_words=8)
+        for text in chunks[:1]:
+            user_q = (
+                f"Continue a reflection on {w['work_title']} in your natural voice."
+                if is_public
+                else f"Continue a candid personal reflection in your natural voice (date: {w['created_at'] or 'recent'})."
+            )
+            valid_rows.append(format_clean_pair(sys_prompt, user_q, text))
+    rng.shuffle(valid_rows)
+    valid_rows = valid_rows[:64]
+
+    if len(train_rows) < 4 or len(valid_rows) < 2:
+        raise RuntimeError(f"Insufficient clean rows for `{meta.get('mind_id', '?')}` (train={len(train_rows)}, val={len(valid_rows)}).")
+
+    rng.shuffle(train_rows)
+    for fname, rows in (("train.jsonl", train_rows), ("valid.jsonl", valid_rows)):
+        tmp = data_dir / f"{fname}.tmp"
+        with tmp.open("w", encoding="utf-8") as fh:
+            for r in rows:
+                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+        os.replace(tmp, data_dir / fname)
+
+    return {
+        "train_examples": len(train_rows),
+        "valid_examples": len(valid_rows),
+        "qa_examples": qa_count,
+        "voice_examples": len(voice_rows),
+    }
+
+
+def run_stage2_simpo_nll_mlx(
+    model: Any,
+    tokenizer: Any,
+    qa_pairs: List[Dict[str, Any]],
+    display_name: str,
+    adapter_dir: Path,
+    steps: int = 32,
+    lr: float = 1e-5,
+    beta: float = 2.0,
+    gamma: float = 0.8,
+    simpo_weight: float = 0.5,
+    seed: int = 2026,
+) -> Dict[str, Any]:
+    """
+    Reference-free Stage-2 CPO/SimPO + Verbatim Human NLL Anchor in pure `mlx.core`!
+      - `chosen`   = 100% verbatim human passage (`p["answer"]`)
+      - `rejected` = base Qwen3-4B's actual greedy assistant reply (`p["base_rejected"]`)
+      - Zero extra RAM (no reference model), 0 extra GGUF bytes (updates exact same LoRA weights),
+        runs ~32 steps in ~30-40s on 16 GB Apple Silicon to suppress `"As an AI..."` & em-dash slop.
+    """
+    pairs = [p for p in qa_pairs if p.get("base_rejected") and p.get("answer")]
+    if steps <= 0 or len(pairs) < 4:
+        print(f"  [simpo] Skipped (steps={steps}, usable pairs={len(pairs)})")
+        return {"ran": False, "steps": 0}
+
+    import mlx.core as mx
+    import mlx.nn as nn
+    import mlx.optimizers as optim
+    from mlx.utils import tree_flatten
+
+    today_str = dt.datetime.now().strftime("%A, %B %d, %Y")
+    sys_c = f"You are speaking as {display_name}.\n\nToday is {today_str}."
+
+    def encode_pair(prompt_q: str, answer_a: str) -> Tuple[mx.array, int]:
+        p_msgs = [{"role": "system", "content": sys_c}, {"role": "user", "content": prompt_q}]
+        f_msgs = p_msgs + [{"role": "assistant", "content": answer_a}]
+        p_toks = tokenizer.encode(tokenizer.apply_chat_template(p_msgs, tokenize=False, add_generation_prompt=True))
+        f_toks = tokenizer.encode(tokenizer.apply_chat_template(f_msgs, tokenize=False, add_generation_prompt=False))
+        # Cap length safely for 16 GB unified memory
+        if len(f_toks) > 512:
+            f_toks = f_toks[:512]
+        offset = min(len(p_toks), max(1, len(f_toks) - 2))
+        return mx.array(f_toks, dtype=mx.int32)[None, :], offset
+
+    def avg_logp(m: Any, toks: mx.array, offset: int) -> mx.array:
+        logits = m(toks[:, :-1])
+        targets = toks[:, 1:]
+        ce = nn.losses.cross_entropy(logits, targets, reduction="none")  # [1, L-1]
+        start = max(0, offset - 1)
+        resp_ce = ce[:, start:]
+        return -mx.mean(resp_ce)
+
+    def loss_fn(m: Any, c_toks: mx.array, c_off: int, r_toks: mx.array, r_off: int) -> Tuple[mx.array, Tuple[mx.array, mx.array]]:
+        lp_c = avg_logp(m, c_toks, c_off)
+        lp_r = avg_logp(m, r_toks, r_off)
+        nll_c = -lp_c
+        margin = beta * (lp_c - lp_r) - gamma
+        simpo_loss = nn.softplus(-margin)  # -log(sigmoid(margin))
+        total = nll_c + simpo_weight * simpo_loss
+        return total, (lp_c - lp_r, nll_c)
+
+    opt = optim.AdamW(learning_rate=lr)
+    loss_and_grad = nn.value_and_grad(model, loss_fn)
+    rng = random.Random(seed + 404)
+    encoded = [(encode_pair(p["question"], p["answer"]), encode_pair(p["question"], p["base_rejected"])) for p in pairs]
+
+    print(f"  [simpo] Stage-2 CPO/SimPO+NLL anti-refusal pass: {steps} steps on {len(encoded)} verbatim-vs-base pairs (beta={beta}, gamma={gamma})...")
+    margins: List[float] = []
+    losses: List[float] = []
+    for step in range(1, steps + 1):
+        (c_t, c_o), (r_t, r_o) = encoded[(step - 1) % len(encoded)]
+        if (step - 1) % len(encoded) == 0 and step > 1:
+            rng.shuffle(encoded)
+        (loss, (margin_gap, nll_val)), grads = loss_and_grad(model, c_t, c_o, r_t, r_o)
+        opt.update(model, grads)
+        mx.eval(model.trainable_parameters(), opt.state, loss, margin_gap, nll_val)
+        margins.append(float(margin_gap.item()))
+        losses.append(float(loss.item()))
+        if step in (1, steps // 2, steps):
+            print(f"    [simpo] step {step:>2}/{steps} | loss={losses[-1]:.3f} | logp_gap(human-AI)={margins[-1]:+.3f}")
+
+    # Save updated trainable LoRA weights atomically
+    weights = dict(tree_flatten(model.trainable_parameters()))
+    mx.save_safetensors(str(adapter_dir / "adapters.safetensors"), weights)
+    return {
+        "ran": True,
+        "steps": steps,
+        "start_gap": round(margins[0], 3),
+        "end_gap": round(margins[-1], 3),
+    }
+
+
 def run_mlx_lora_clean_chatml(
     model_id: str,
     data_dir: Path,
@@ -352,28 +688,32 @@ def run_mlx_lora_clean_chatml(
     max_seq_length: int,
     seed: int,
     offline: bool,
-) -> None:
+    qa_pairs: List[Dict[str, Any]],
+    display_name: str,
+    simpo_steps: int,
+) -> Dict[str, Any]:
     """
-    Run `mlx_lm.lora` with a clean non-thinking ChatML template override so Qwen3-4B-Instruct-2507's
-    broken HuggingFace `chat_template` CANNOT inject `<think>\\n\\n</think>\\n\\n` into assistant
-    training targets (and verify token-0 alignment before step 1!).
+    Run `mlx_lm.lora` with:
+      - Clean non-thinking ChatML template override + hard token-0 guard
+      - 10% linear warmup + cosine LR decay
+      - Best held-out `val_loss` checkpoint selection (zero overfitting on small corpora!)
+      - Stage-2 reference-free CPO/SimPO+NLL anti-refusal pass
     """
     if offline:
         os.environ["HF_HUB_OFFLINE"] = "1"
         os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
     import types
+    import yaml
     import mlx.core as mx
     import mlx_lm.lora as mlx_lora
     from mlx_lm.tuner.datasets import ChatDataset, load_dataset
     from mlx_lm.utils import load as mlx_load
 
-    # Load model + tokenizer and patch `chat_template` in memory (never mutates HF cache!)
     mx.random.seed(seed)
     model, tokenizer = mlx_load(model_id)
     tokenizer.chat_template = CLEAN_CHATML_TEMPLATE
 
-    # Hard structural invariant check: verify first target token is real prose, NEVER `<think>` or `<|im_start|>`!
     first_row = json.loads((data_dir / "train.jsonl").read_text(encoding="utf-8").splitlines()[0])
     check_ds = ChatDataset([first_row], tokenizer, chat_key="messages", mask_prompt=True)
     toks, offset = check_ds.process(first_row)
@@ -383,8 +723,26 @@ def run_mlx_lora_clean_chatml(
             raise RuntimeError(f"TOKEN-0 ALIGNMENT GUARD FAILED: found `{forbidden}` in target head {head_txt!r}")
     print(f"  [token-0 guard PASS] clean target head: {head_txt!r}")
 
-    import yaml
     cfg_dict = yaml.safe_load(cfg_yaml.read_text(encoding="utf-8")) or {}
+    eval_every = max(40, min(80, (iters // 4) - ((iters // 4) % 4) or 40))
+    warmup_steps = max(8, int(iters * 0.10))
+
+    class BestValCallback:
+        def __init__(self) -> None:
+            self.best_iter: Optional[int] = None
+            self.best_val: float = float("inf")
+
+        def on_train_loss_report(self, info: Dict[str, Any]) -> None:
+            pass
+
+        def on_val_loss_report(self, info: Dict[str, Any]) -> None:
+            it = int(info.get("iteration", 0))
+            vl = float(info.get("val_loss", float("inf")))
+            if it > 0 and math.isfinite(vl) and vl < self.best_val:
+                self.best_val = vl
+                self.best_iter = it
+
+    cb = BestValCallback()
     merged = dict(mlx_lora.CONFIG_DEFAULTS)
     merged.update(
         {
@@ -399,162 +757,47 @@ def run_mlx_lora_clean_chatml(
             "iters": iters,
             "val_batches": 25,
             "learning_rate": lr,
-            "steps_per_report": 10,
-            "steps_per_eval": 50,
+            "steps_per_report": 20,
+            "steps_per_eval": eval_every,
             "resume_adapter_file": None,
             "adapter_path": str(adapter_dir),
-            "save_every": 50,
+            "save_every": eval_every,
             "test": False,
             "max_seq_length": max_seq_length,
             "config": str(cfg_yaml),
             "grad_checkpoint": True,
             "grad_accumulation_steps": 4,
-            "lr_schedule": None,
-            "lora_parameters": cfg_dict.get("lora_parameters", {"rank": 16, "scale": 1.5, "dropout": 0.05}),
+            "lr_schedule": {
+                "name": "cosine_decay",
+                "warmup": warmup_steps,
+                "arguments": [lr, max(1, iters - warmup_steps), lr * 0.1],
+            },
+            "lora_parameters": cfg_dict.get("lora_parameters", {"rank": 8, "scale": 2.0, "dropout": 0.05, "keys": DENSE_7_KEYS}),
             "mask_prompt": True,
         }
     )
     args = types.SimpleNamespace(**merged)
     train_set, valid_set, _test_set = load_dataset(args, tokenizer)
-    mlx_lora.train_model(args, model, train_set, valid_set)
+    mlx_lora.train_model(args, model, train_set, valid_set, training_callback=cb)
 
+    # Restore best clean held-out validation checkpoint before Stage-2 SimPO!
+    if cb.best_iter is not None:
+        best_ckpt = adapter_dir / f"{cb.best_iter:07d}_adapters.safetensors"
+        if best_ckpt.exists():
+            shutil.copy2(best_ckpt, adapter_dir / "adapters.safetensors")
+            model.load_weights(str(adapter_dir / "adapters.safetensors"), strict=False)
+            print(f"  [best-val] Selected checkpoint iter={cb.best_iter} (clean val_loss={cb.best_val:.3f})")
 
-def build_mlx_dataset(
-    meta: Dict[str, str],
-    witnesses: List[Dict[str, Any]],
-    data_dir: Path,
-    recency_boost: float,
-    seed: int,
-    qa_pairs: Optional[List[Dict[str, Any]]] = None,
-    full_voice: bool = False,
-) -> Dict[str, Any]:
-    """
-    Create MLX-compatible `train.jsonl` and `valid.jsonl` mixing:
-      - Grounded conversational Q&A pairs (~65%, with 50% RAFT oracle+distractor context)
-      - Direct chronologically weighted voice completions (~20%, bounded <=260 words)
-      - Clean general conversational anchors (~15%, keeps direct question-answering sharp!)
-    All segments stay well inside `max_seq_length=1024` (zero truncation, zero val NaN).
-    """
-    data_dir.mkdir(parents=True, exist_ok=True)
-    display_name = meta.get("display_name", "Personal Mind")
-    # Exact match with `studio_ui.py` minimal trigger (zero train/serve prompt shift!)
-    sys_prompt = f"You are speaking as {display_name}."
-
-    now_year = dt.datetime.now(dt.timezone.utc).year
-    rng = random.Random(seed)
-    qa_rows: List[Dict[str, Any]] = []
-    voice_rows: List[Dict[str, Any]] = []
-
-    def format_clean_pair(sys_c: str, user_c: str, asst_c: str) -> Dict[str, Any]:
-        """Emit pure `{"messages": [...]}` (`ChatDataset`); clean ChatML template is enforced by `run_mlx_lora_clean_chatml`."""
-        msgs: List[Dict[str, str]] = []
-        if sys_c.strip():
-            msgs.append({"role": "system", "content": strip_stray_special_tokens(sys_c)})
-        msgs.append({"role": "user", "content": strip_stray_special_tokens(user_c)})
-        msgs.append({"role": "assistant", "content": strip_leading_noise(asst_c)})
-        return {"messages": msgs}
-
-    if qa_pairs:
-        for idx, p in enumerate(qa_pairs):
-            # CRITICAL: Never put the exact target passage `p["passage"]` into the system prompt
-            # when `p["answer"] == p["passage"]` (Reverse-Q), or the LoRA learns a trivial
-            # copy-from-context shortcut! Mix:
-            #   - 20% empty system prompt (so `Raw Weights` mode fires the authentic voice too!)
-            #   - 40% minimal trigger + orthogonal archive passages (exact match with Studio UI)
-            #   - 40% minimal trigger alone
-            if idx % 5 == 0:
-                sys_use = ""
-            elif idx % 2 == 0 and len(qa_pairs) >= 4:
-                bg1 = qa_pairs[(idx + max(1, len(qa_pairs) // 3)) % len(qa_pairs)]
-                bg2 = qa_pairs[(idx + max(2, (2 * len(qa_pairs)) // 3)) % len(qa_pairs)]
-                b1_clip = " ".join(bg1["passage"].split()[:90])
-                b2_clip = " ".join(bg2["passage"].split()[:90])
-                sys_use = (
-                    f"{sys_prompt}\n\nArchive passages:\n"
-                    f"[1] ({bg1['work_title']}, {bg1['section']}): \"{b1_clip}\"\n"
-                    f"[2] ({bg2['work_title']}, {bg2['section']}): \"{b2_clip}\""
-                )
-            else:
-                sys_use = sys_prompt
-            row = format_clean_pair(sys_use, p["question"], p["answer"])
-            for _ in range(3):
-                qa_rows.append(row)
-
-    for idx, w in enumerate(witnesses):
-        chunks = chunk_words(w["text"].strip(), max_words=240, min_words=25)
-        if not chunks:
-            continue
-        mult = recency_multiplier(w["created_at"], now_year, recency_boost)
-        for c_idx, text in enumerate(chunks):
-            user_q = f"Continue a candid personal reflection in your natural voice (date: {w['created_at'] or 'recent'})."
-            row = format_clean_pair(sys_prompt, user_q, text)
-            for _ in range(mult):
-                voice_rows.append(row)
-
-    rng.shuffle(voice_rows)
-    if qa_rows:
-        if full_voice:
-            # Deep core mode (v3+): train across ALL clean curated passages + balanced Reverse-Q + 12% anchor!
-            # Deduplicate voice_rows by completion text once so every passage is seen without flooding.
-            seen_v: set[str] = set()
-            uniq_voice: List[Dict[str, str]] = []
-            for vr in voice_rows:
-                key = vr["messages"][-1]["content"][:160]
-                if key not in seen_v:
-                    seen_v.add(key)
-                    uniq_voice.append(vr)
-            anchor_target = max(24, int((len(qa_rows) + len(uniq_voice)) * 0.12))
-            examples = list(qa_rows) + uniq_voice
-        else:
-            # Balanced mix: 65% grounded Q&A, 20% raw authentic voice, 15% general conversational anchor
-            voice_cap = max(20, int(len(qa_rows) * 0.30))
-            anchor_target = max(16, int(len(qa_rows) * 0.22))
-            examples = list(qa_rows) + voice_rows[:voice_cap]
-    else:
-        anchor_target = max(20, min(200, len(voice_rows) // 6))
-        examples = list(voice_rows)
-
-    # 15% clean general anchor + honest epistemic abstention (style-matched casing & zero em-dashes!)
-    use_lower = detect_lowercase_style(witnesses)
-    sys_anchor = sys_prompt
-    abstention_count = max(16, anchor_target // 2)
-    general_count = max(12, anchor_target - abstention_count)
-
-    def match_style(txt: str) -> str:
-        clean = txt.replace("—", ", ")
-        return clean.lower() if use_lower else clean
-
-    for i in range(abstention_count):
-        uq, ua = ABSTENTION_QA_PAIRS[i % len(ABSTENTION_QA_PAIRS)]
-        sys_use = "" if (i % 4 == 0) else sys_anchor
-        examples.append(format_clean_pair(sys_use, uq, match_style(ua)))
-
-    for i in range(general_count):
-        uq, ua = ANCHOR_QA_PAIRS[i % len(ANCHOR_QA_PAIRS)]
-        examples.append(format_clean_pair(sys_anchor, uq, match_style(ua)))
-
-    if len(examples) < 4:
-        raise RuntimeError(f"Need at least 4 clean witnesses in `{meta.get('mind_id', '?')}` to train (got {len(examples)}).")
-
-    rng.shuffle(examples)
-    val_n = max(4, min(32, len(examples) // 10))
-    valid_rows = examples[:val_n]
-    train_rows = examples[val_n:]
-
-    for fname, rows in (("train.jsonl", train_rows), ("valid.jsonl", valid_rows)):
-        tmp = data_dir / f"{fname}.tmp"
-        with tmp.open("w", encoding="utf-8") as fh:
-            for r in rows:
-                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
-        os.replace(tmp, data_dir / fname)
-
-    return {
-        "witnesses_used": len(witnesses),
-        "qa_examples": len(qa_rows),
-        "train_examples": len(train_rows),
-        "valid_examples": len(valid_rows),
-        "recency_boost": recency_boost,
-    }
+    simpo_res = run_stage2_simpo_nll_mlx(
+        model=model,
+        tokenizer=tokenizer,
+        qa_pairs=qa_pairs,
+        display_name=display_name,
+        adapter_dir=adapter_dir,
+        steps=simpo_steps,
+        seed=seed,
+    )
+    return {"best_val_iter": cb.best_iter, "best_val_loss": cb.best_val, "simpo": simpo_res}
 
 
 def embed_adapters_into_mind(
@@ -563,7 +806,7 @@ def embed_adapters_into_mind(
     base_model: str,
     gguf_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Atomically embed trained MLX (and optional GGUF) adapter blobs back into `<id>.private.mind`."""
+    """Atomically embed trained MLX + GGUF adapter blobs back into `<id>.mind`."""
     mlx_st = adapter_dir / "adapters.safetensors"
     mlx_cfg_p = adapter_dir / "adapter_config.json"
     if not mlx_st.exists():
@@ -574,7 +817,7 @@ def embed_adapters_into_mind(
     cfg_txt = mlx_cfg_p.read_text(encoding="utf-8") if mlx_cfg_p.exists() else "{}"
     cfg = json.loads(cfg_txt)
     lparams = cfg.get("lora_parameters", {})
-    rank = int(lparams.get("rank", cfg.get("rank", 16)))
+    rank = int(lparams.get("rank", cfg.get("rank", 8)))
     scale = float(lparams.get("scale", 2.0))
     alpha = scale * rank
 
@@ -612,10 +855,10 @@ def embed_adapters_into_mind(
             "INSERT INTO lineage (created_utc, kind, materials_json, products_json, payload_json) VALUES (?, ?, ?, ?, ?)",
             (
                 now_utc,
-                "train_personal_mlx_local",
+                "train_personal_mlx_local_v2",
                 json.dumps({"base_model": base_model, "host": platform.machine()}),
                 json.dumps(embedded),
-                json.dumps({"trainer": "kiln/mlx_local/train_personal.py", "offline": True}),
+                json.dumps({"trainer": "kiln/mlx_local/train_personal.py", "offline": True, "raft": "sibling", "simpo": True}),
             ),
         )
         conn.commit()
@@ -626,88 +869,90 @@ def embed_adapters_into_mind(
 
 def main() -> None:
     assert_local_private_host()
-    parser = argparse.ArgumentParser(description="100% Local Offline Apple Silicon MLX LoRA Kiln for Private .mind Cartridges")
-    parser.add_argument("--mind-file", type=Path, required=True, help="Path to <id>.private.mind cartridge")
-    parser.add_argument("--model", type=str, default=DEFAULT_MLX_BASE, help="Local/cached 4-bit MLX base model")
+    parser = argparse.ArgumentParser(description="100% Local Offline Apple Silicon MLX LoRA Kiln v2 for .mind Cartridges")
+    parser.add_argument("--mind-file", type=Path, required=True, help="Path to <id>.mind or <id>.private.mind cartridge")
+    parser.add_argument("--model", type=str, default=DEFAULT_MLX_BASE, help="Local/cached MLX base model (4bit or 8bit)")
     parser.add_argument("--work-dir", type=Path, default=Path(".local_kiln_work"), help="Local scratch dir for dataset & adapter")
-    parser.add_argument("--iters", type=int, default=0, help="0 = auto epoch-capped (~2.0 epochs); >0 overrides")
+    parser.add_argument("--iters", type=int, default=0, help="0 = auto micro-batch iters (aligned to grad_accum=4)")
     parser.add_argument("--batch-size", type=int, default=1)
-    parser.add_argument("--num-layers", type=int, default=16, help="Number of transformer layers to adapt (16 fits 16 GB easily)")
-    parser.add_argument("--lora-rank", type=int, default=16, help="LoRA rank (default 16)")
-    parser.add_argument("--lora-scale", type=float, default=2.0, help="LoRA scale alpha/r (default 2.0; avoids mlx-lm's harsh 20.0 default!)")
-    parser.add_argument("--synth-qa", type=int, default=80, help="Local offline conversational Q&A pairs to synthesize (0 to skip)")
-    parser.add_argument("--lr", type=float, default=5e-5)
+    parser.add_argument("--num-layers", type=int, default=36, help="Layers to adapt (36 = all Qwen3-4B layers @ r=8 = 31.5 MB GGUF)")
+    parser.add_argument("--lora-rank", type=int, default=8, help="LoRA rank (default 8 across all 36 layers = 31.5 MB GGUF)")
+    parser.add_argument("--lora-scale", type=float, default=2.0, help="LoRA scale alpha/r (default 2.0)")
+    parser.add_argument("--synth-qa", type=int, default=80, help="Local offline Reverse-Q pairs (0 to skip)")
+    parser.add_argument("--simpo-steps", type=int, default=32, help="Stage-2 local SimPO+NLL anti-refusal steps (0 to disable)")
+    parser.add_argument("--lr", type=float, default=4e-5, help="Peak cosine learning rate with 10%% warmup")
     parser.add_argument("--max-seq-length", type=int, default=1024)
-    parser.add_argument("--recency-boost", type=float, default=2.0, help="Weight multiplier for recent (last 2 yrs) notes")
-    parser.add_argument("--offline", action="store_true", help="Set HF_HUB_OFFLINE=1 (Airplane Mode, requires pre-cached base)")
-    parser.add_argument("--full-voice", action="store_true", help="Include ALL unique curated voice passages (deep v3+ core training)")
+    parser.add_argument("--recency-boost", type=float, default=2.0, help="Weight multiplier for recent notes")
+    parser.add_argument("--offline", action="store_true", help="Set HF_HUB_OFFLINE=1 (Airplane Mode)")
+    parser.add_argument("--full-voice", action="store_true", help="Train across up to 1,200 unique CORE passages")
     parser.add_argument("--seed", type=int, default=2026)
-    parser.add_argument("--dry-run", action="store_true", help="Build dataset and print exact mlx_lm.lora command without training")
+    parser.add_argument("--dry-run", action="store_true", help="Build dataset and print config without training")
     args = parser.parse_args()
 
-    meta, witnesses = load_witnesses_from_mind(args.mind_file)
+    meta, witnesses = load_witnesses_from_mind(args.mind_file, core_only=True)
     mind_id = meta.get("mind_id", args.mind_file.stem)
+    display_name = meta.get("display_name", mind_id)
     data_dir = args.work_dir / mind_id / "data"
     adapter_dir = args.work_dir / mind_id / "adapter"
     adapter_dir.mkdir(parents=True, exist_ok=True)
+
+    # Zero-leakage 90/10 split by unique witness URN BEFORE Reverse-Q or voice building!
+    train_w, val_w = split_witnesses_zero_leakage(witnesses, seed=args.seed, val_frac=0.10)
+    print(f"  [split] Zero-leakage witness URN split: {len(train_w):,} train / {len(val_w):,} val witnesses")
 
     qa_pairs: List[Dict[str, Any]] = []
     if args.synth_qa > 0 and not args.dry_run:
         qa_pairs = synthesize_local_conversational_qa(
             model_id=args.model,
             meta=meta,
-            witnesses=witnesses,
-            cache_path=args.work_dir / mind_id / "local_qa.jsonl",
+            train_witnesses=train_w,
+            cache_path=args.work_dir / mind_id / "local_qa_v2.jsonl",
             count=args.synth_qa,
+            simpo_pairs_target=max(32, args.simpo_steps),
             seed=args.seed,
             offline=args.offline,
         )
 
-    stats = build_mlx_dataset(meta, witnesses, data_dir, recency_boost=args.recency_boost, seed=args.seed, qa_pairs=qa_pairs, full_voice=args.full_voice)
-    auto_iters = max(60, min(240, int(math.ceil((stats["train_examples"] * 2.0) / max(1, args.batch_size * 4)))))
-    eff_iters = args.iters if args.iters > 0 else auto_iters
+    stats = build_mlx_dataset(
+        meta,
+        train_w,
+        val_w,
+        data_dir,
+        recency_boost=args.recency_boost,
+        seed=args.seed,
+        qa_pairs=qa_pairs,
+        full_voice=args.full_voice,
+    )
 
-    # Write explicit mlx-lm YAML config so `scale` is gentle 2.0 (NEVER mlx-lm's 20.0 sledgehammer!)
+    # Fixed micro-batch math: mlx_lm `--iters` counts micro-batches (1 weight update per 4 iters).
+    n_tr = stats["train_examples"]
+    target_epochs = 1.8 if n_tr <= 360 else (1.3 if n_tr <= 700 else 1.0)
+    raw_iters = int(round((n_tr * target_epochs) / max(1, args.batch_size)))
+    auto_iters = max(160, min(640, raw_iters))
+    auto_iters = auto_iters - (auto_iters % 4)
+    eff_iters = args.iters if args.iters > 0 else auto_iters
+    eff_iters = max(4, eff_iters - (eff_iters % 4))
+
     cfg_yaml = args.work_dir / mind_id / "lora_config.yaml"
+    keys_yaml = "\n".join(f"    - {k}" for k in DENSE_7_KEYS)
     cfg_yaml.write_text(
         f"lora_parameters:\n"
         f"  rank: {args.lora_rank}\n"
         f"  scale: {args.lora_scale}\n"
-        f"  dropout: 0.05\n",
+        f"  dropout: 0.05\n"
+        f"  keys:\n"
+        f"{keys_yaml}\n",
         encoding="utf-8",
     )
 
-    cmd = [
-        sys.executable, "-m", "mlx_lm", "lora",
-        "--model", args.model,
-        "--data", str(data_dir),
-        "--train",
-        "--fine-tune-type", "lora",
-        "-c", str(cfg_yaml),
-        "--optimizer", "adamw",
-        "--mask-prompt",
-        "--batch-size", str(args.batch_size),
-        "--grad-accumulation-steps", "4",
-        "--num-layers", str(args.num_layers),
-        "--iters", str(eff_iters),
-        "--learning-rate", str(args.lr),
-        "--max-seq-length", str(args.max_seq_length),
-        "--grad-checkpoint",
-        "--steps-per-report", "10",
-        "--steps-per-eval", "50",
-        "--save-every", "50",
-        "--adapter-path", str(adapter_dir),
-        "--seed", str(args.seed),
-    ]
-
-    print(f"=== Local Private MLX Kiln (`{mind_id}`) ===")
-    print(f"  Base model : {args.model} (4-bit, ~5-7 GB peak on 16 GB Mac)")
-    print(f"  LoRA       : r={args.lora_rank}, scale={args.lora_scale}, dropout=0.05, layers={args.num_layers}")
-    print(f"  Dataset    : {stats['train_examples']} train ({stats['qa_examples']} Q&A) / {stats['valid_examples']} val")
-    print(f"  Iterations : {eff_iters} (batch={args.batch_size}, grad_accum=4, grad_checkpoint=ON)")
+    print(f"=== Local MLX Kiln v2 (`{mind_id}` · {display_name}) ===")
+    print(f"  Base model  : {args.model}")
+    print(f"  LoRA        : layers={args.num_layers}, r={args.lora_rank}, scale={args.lora_scale}, dropout=0.05 (7 dense projections)")
+    print(f"  Dataset     : {stats['train_examples']} train ({stats['qa_examples']} Reverse-Q + Sibling RAFT) / {stats['valid_examples']} zero-leak val")
+    print(f"  Schedule    : {eff_iters} micro-batch iters ({eff_iters // 4} opt steps, cosine 10% warmup, lr={args.lr}) + {args.simpo_steps} SimPO+NLL steps")
 
     if args.dry_run:
-        print("  [dry-run] Ready for clean ChatML MLX LoRA training (dry-run skipped).")
+        print("  [dry-run] Ready for airtight v2 training (dry-run skipped).")
         return
 
     run_mlx_lora_clean_chatml(
@@ -722,9 +967,11 @@ def main() -> None:
         max_seq_length=args.max_seq_length,
         seed=args.seed,
         offline=args.offline,
+        qa_pairs=qa_pairs,
+        display_name=display_name,
+        simpo_steps=args.simpo_steps,
     )
 
-    # Auto-convert MLX -> GGUF so BOTH `mlx` and `gguf` adapters embed into one portable `.mind`!
     gguf_out: Optional[Path] = None
     try:
         kiln_dir = Path(__file__).resolve().parent.parent

@@ -207,7 +207,7 @@ def _build_llm_payload(
     history: Optional[List[Dict[str, str]]] = None,
     lora_scales: Optional[List[Dict[str, Any]]] = None,
     max_tokens: int = 420,
-    temperature: float = 0.7,
+    temperature: float = 0.68,
     stream: bool = False,
 ) -> Dict[str, Any]:
     msgs: List[Dict[str, str]] = []
@@ -226,11 +226,11 @@ def _build_llm_payload(
         "temperature": temperature,
         "top_p": 0.9,
         "min_p": 0.05,
-        "repetition_penalty": 1.12,
+        "repetition_penalty": 1.05,
         "repetition_context_size": 128,
-        "repeat_penalty": 1.12,
+        "repeat_penalty": 1.05,
         "repeat_last_n": 128,
-        "presence_penalty": 0.35,
+        "presence_penalty": 0.15,
         "max_tokens": max_tokens,
         "stream": stream,
     }
@@ -247,7 +247,7 @@ def call_local_llm(
     history: Optional[List[Dict[str, str]]] = None,
     lora_scales: Optional[List[Dict[str, Any]]] = None,
     max_tokens: int = 420,
-    temperature: float = 0.7,
+    temperature: float = 0.68,
 ) -> str:
     url = f"{assert_loopback_url(llm_base_url)}/chat/completions"
     payload = _build_llm_payload(
@@ -282,7 +282,7 @@ def stream_local_llm(
     history: Optional[List[Dict[str, str]]] = None,
     lora_scales: Optional[List[Dict[str, Any]]] = None,
     max_tokens: int = 420,
-    temperature: float = 0.7,
+    temperature: float = 0.68,
 ):
     """Yield live SSE text deltas from local `llama-server` (`127.0.0.1` only)."""
     url = f"{assert_loopback_url(llm_base_url)}/chat/completions"

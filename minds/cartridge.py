@@ -1106,6 +1106,10 @@ def retrieve_witnesses(
             continue
         passage_terms = set(tokenize_terms(text))
         hits = len(query_set & passage_terms)
+        # SQLite FTS5 (`is_mind`) uses Porter stemming ("starting" <-> "start"), so never
+        # discard an FTS5-matched row purely because unstemmed tokens differ!
+        if is_mind and hits == 0:
+            hits = 1
         if hits < min_term_hits:
             continue
         # SQLite bm25 is negative (more negative = stronger match)

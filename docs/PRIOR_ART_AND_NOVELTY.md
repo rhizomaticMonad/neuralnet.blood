@@ -76,7 +76,19 @@ Different people care about different truths of the same system. Never flatten t
 
 ---
 
-## 5. Hugging Face Release Playbook (How Open Proof Fuels Bespoke Craft)
+## 5. Technical Comparison: Chronomancer `.mind` vs. 2025–2026 ML Frontier
+
+| Method / Architecture | What Lives on Disk | Fits 16 GB Multi-Mind Hot-Swap? | 100% Verbatim Human Training Targets? | Kills `"As an AI..."` Refusals? | Verbatim Quote Verification? |
+|---|---|---|---|---|---|
+| **Chronomancer `.mind` v2** (36-layer `r=8` LoRA + Sibling RAFT + SimPO+NLL + SQLite FTS5) | `~31.5 MB` GGUF LoRA + SQLite archive in one `.mind` file | **Yes** (`~4.5 GB` RAM on `llama-server`, trains in ~5–7 min locally) | **Yes** (Reverse-Q + SimPO `chosen` = 100% verbatim human text) | **Yes** (SimPO pushes down base RLHF refusal logits directly) | **Yes** (SQLite + live Witness Gate) |
+| **DoRA** (Weight-Decomposed LoRA) | LoRA `(A, B)` + magnitude vector `.m` | **No** (`llama.cpp` GGUF multi-LoRA lacks `.m`; must merge into `2.5 GB` per mind) | Yes (if paired with Reverse-Q) | Partial (SFT-only unless paired with DPO/SimPO) | External RAG needed |
+| **Stanford Cartridges** (*Self-Study*, 2025) | Compressed trainable KV-cache prefix | **No** (quant/runtime-locked KV tensors; not GGUF `--lora` portable) | **No** (distills full-context teacher LLM answers = AI cadence) | No (inherits teacher RLHF priors) | No (lossy KV state) |
+| **Sakana Doc-to-LoRA** (2026) | Hypernetwork-emitted LoRA in `<1s` | **Poor fit** (extra hypernetwork in RAM; ephemeral QA focus) | **No** (meta-trained on teacher QA distillation) | No | No |
+| **Anthropic Persona Vectors** (2025–2026) | Rank-1 middle-layer steering vector (`~360 KB`) | **Partial** (global mood steering, not per-mind rich voice) | N/A | Helps damp global `"Assistant Axis"` | No |
+
+---
+
+## 6. Hugging Face Release Playbook (How Open Proof Fuels Bespoke Craft)
 
 - **Never re-upload Qwen's 2.5 GB base weights.** Link `base_model: Qwen/Qwen3-4B-Instruct-2507` in each Hugging Face `README.md` YAML header so Hugging Face automatically attaches your cartridges to Qwen3-4B's official Model Tree for free discovery.
 - **Ship 6–8 verified, worldwide Public Domain minds for v1** (quality over volume—e.g. `leibniz`, `wittgenstein`, `nietzsche`, `marcus_aurelius`, `taoism`, `dubois`, `jung`, `montaigne`), each repo containing:

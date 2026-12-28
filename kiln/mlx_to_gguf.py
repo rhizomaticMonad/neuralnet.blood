@@ -95,6 +95,11 @@ def convert_mlx_to_gguf(
 
     with safe_open(str(st_path), framework="numpy") as f:
         for key in sorted(f.keys()):
+            if key.endswith(".m") or "embed_tokens" in key or "lm_head" in key:
+                raise ValueError(
+                    f"Unsupported tensor `{key}` for portable llama.cpp GGUF LoRA "
+                    "(DoRA magnitude vectors and embed_tokens/lm_head cannot hot-swap as GGUF LoRA)."
+                )
             gguf_name = map_mlx_key_to_gguf(key)
             if gguf_name is None:
                 continue

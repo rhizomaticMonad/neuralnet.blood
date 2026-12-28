@@ -115,7 +115,7 @@ def query_studio(studio_url: str, mind_id: str, prompt: str, bar_plugta: bool = 
     dt_s = time.perf_counter() - t0
     turn = (body.get("turns") or [{}])[0]
     reply = str(turn.get("reply", "")).strip()
-    audit = turn.get("citation_audit") or turn.get("audit") or {}
+    audit = turn.get("witness_gate") or turn.get("citation_audit") or turn.get("audit") or {}
     return {
         "reply": reply,
         "words": len(reply.split()),
