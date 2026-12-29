@@ -22,6 +22,7 @@ pub enum Genre {
     Poetry
     Sacred
     VoiceNote
+    Kernel
 }
 
 pub enum MindError {
@@ -289,6 +290,7 @@ pub fn genre_str(g: Genre) -> str {
         .Poetry => "poetry"
         .Sacred => "sacred"
         .VoiceNote => "voice_note"
+        .Kernel => "kernel"
     }
 }
 
@@ -308,6 +310,7 @@ priv fn parse_genre_bytes(b: [u8]) -> Genre {
     if ascii_eq_ci(b, "poetry") { return .Poetry }
     if ascii_eq_ci(b, "sacred") { return .Sacred }
     if ascii_eq_ci(b, "voice_note") { return .VoiceNote }
+    if ascii_eq_ci(b, "kernel") { return .Kernel }
     .Essay
 }
 
@@ -317,7 +320,7 @@ pub fn parse_genre(s: str) -> Genre {
 
 pub fn infer_work_genre(work_title: str, explicit_genre: str, preserve_linebreaks: bool) -> Genre {
     if explicit_genre == "essay" || explicit_genre == "fiction" || explicit_genre == "poetry"
-        || explicit_genre == "sacred" || explicit_genre == "voice_note"
+        || explicit_genre == "sacred" || explicit_genre == "voice_note" || explicit_genre == "kernel"
     {
         return parse_genre(explicit_genre)
     }
@@ -1105,7 +1108,7 @@ priv fn parse_witness_line(
     let sec: str = json_str_field(cur, "section", defaults.section)?
     let pidx: u64 = json_u64_field(cur, "para_idx", default_para)?
     let expl_g: str = json_str_field(cur, "genre", "")?
-    let g: Genre = if defaults.force_voice_note { .VoiceNote } else { infer_work_genre(work, expl_g, defaults.preserve_lb) }
+    let g: Genre = if defaults.force_voice_note && expl_g.is_empty() { .VoiceNote } else { infer_work_genre(work, expl_g, defaults.preserve_lb) }
     let urn_raw: str = json_str_field(cur, "urn", "")?
     let urn: str = if urn_raw.is_empty() { make_witness_urn(mind_id, work, pidx) } else { move urn_raw }
     let created_at: str = json_str_field(cur, "created_at", "")?
@@ -1380,12 +1383,13 @@ priv fn retrieve_witnesses_db(
         let g_mult: f64 = match g {
             .Essay => 1.0
             .VoiceNote => 1.0
+            .Kernel => 1.0
             .Sacred => 0.95
             .Poetry => 0.95
             .Fiction => 0.45
         }
         let rec_mult: f64 = 1.0
-        if g is .VoiceNote {
+        if g is .VoiceNote || g is .Kernel {
             let cur_yr: u64 = now_utc_year()
             if cell_year(rs, r, 5) is .Some(yr) {
                 let age: f64 = if yr < cur_yr { (cur_yr - yr).to_f64() } else { 0.0 }

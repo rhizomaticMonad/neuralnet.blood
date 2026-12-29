@@ -89,8 +89,8 @@ priv const SPEC_DOC_MARKERS: [str; 10] = [
     "schema_version", "agent loop", "provenance:", "jsonl", "sqlite"
 ]
 
-priv const CHATBOT_ECHO_MARKERS: [str; 18] = [
-    "as an ai", "language model", "not aware of any context",
+priv const CHATBOT_ECHO_MARKERS: [str; 19] = [
+    "as an ai", "as a large language model", "i am a large language model", "not aware of any context",
     "i don't have access to", "i cannot browse", "my other services",
     "my knowledge cutoff", "how can i help", "how can i assist",
     "how else i may help", "anything specific you'd like help with",
@@ -1046,8 +1046,10 @@ pub fn audit_close_reading_passage(input: PassageInput) -> PassageAudit {
         }
     }
 
-    // 5. Genre-aware length guard (protects Monadology & Tao aphorisms on public/sacred/poetry works)
-    let is_aphoristic: bool = is_public || lo_genre == "poetry" || lo_genre == "sacred"
+    // 5. Genre-aware length guard (protects Monadology & Tao aphorisms on public/sacred/poetry works,
+    //    and protects hand-distilled personal bullet Kernels >= 5 words while archiving 1-4 word jottings)
+    let is_kernel: bool = lo_genre == "kernel"
+    let is_aphoristic: bool = is_public || lo_genre == "poetry" || lo_genre == "sacred" || is_kernel
     if !is_aphoristic && n_words < 15 {
         return PassageAudit {
             disposition: .Quarantined
@@ -1059,7 +1061,18 @@ pub fn audit_close_reading_passage(input: PassageInput) -> PassageAudit {
             unique_word_ratio: 0.0
         }
     }
-    if is_aphoristic && n_words < 8 {
+    if is_kernel && n_words < 5 {
+        return PassageAudit {
+            disposition: .Archive
+            reason: .FragmentTooShort
+            trigger: "<5_words"
+            score: 0.0
+            word_count: n_words
+            tension_hits: 0
+            unique_word_ratio: 0.0
+        }
+    }
+    if is_aphoristic && !is_kernel && n_words < 8 {
         return PassageAudit {
             disposition: .Archive
             reason: .FragmentTooShort
@@ -1149,7 +1162,7 @@ pub fn extract_core_blood(
     }
     let loaded: Result<(u64, Vec<CoreCandidate>), bsqlite.Error> = try {
         let rs: bsqlite.RowSet = db.query(
-            "SELECT urn, work_title, section, created_at, word_count, text FROM witnesses WHERE genre != 'fiction' ORDER BY id ASC"
+            "SELECT urn, work_title, section, created_at, word_count, text, genre FROM witnesses WHERE genre != 'fiction' ORDER BY id ASC"
         )?
         let total: u64 = rs.len()
         let hits: Vec<CoreCandidate> = []
@@ -1157,7 +1170,16 @@ pub fn extract_core_blood(
             let txt: str = cell_str(rs, r, 5).trim()
             if txt.is_empty() { continue }
             let created: str = cell_str(rs, r, 3)
-            let sc: f64 = score_close_reading_passage(txt, created, now_yr)
+            let w_genre: str = cell_str(rs, r, 6)
+            let audit: PassageAudit = audit_close_reading_passage(PassageInput {
+                text: txt.clone()
+                genre: if w_genre.is_empty() { "voice_note" } else { move w_genre }
+                work_title: cell_str(rs, r, 1)
+                created_at: created.clone()
+                now_year: now_yr
+                trust_domain: .Private
+            })
+            let sc: f64 = if audit.disposition == .Core { audit.score } else { -1.0 }
             if sc > 0.0 {
                 let wc_raw: i64 = cell_i64(rs, r, 4)
                 let wc: u64 = if wc_raw > 0 { wc_raw.to_u64() } else { count_words(txt) }

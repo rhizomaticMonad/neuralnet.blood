@@ -493,8 +493,8 @@
     <nav class="mast-nav" aria-label="Primary">
       <a href="#proof">Proof</a>
       <a href="#architecture">Architecture</a>
-      <a href="#mastering">Mastering</a>
-      <a href="#atelier">Atelier</a>
+      <a href="#mastering">Curation</a>
+      <a href="#collaborate">Open Source</a>
       <a href="https://github.com/rhizomaticMonad/neuralnet.blood" id="repoNavLink" target="_blank" rel="noopener">GitHub ↗</a>
       <button type="button" class="theme-btn" id="themeBtn">Paper</button>
     </nav>
@@ -506,14 +506,14 @@
   <section>
     <div class="wrap-prose">
       <div class="kicker">One Local Model · Many Sovereign Minds</div>
-      <h1>Your life’s thinking belongs in one permanent file on your own machine—not rented back from a cloud stranger.</h1>
+      <h1>Make your thoughts talk back to you—in one permanent offline file on your own machine.</h1>
       <p class="lead">
-        Cloud memory apps get acquired, shut down, or average your voice into flattering filler and fabricated quotes.
-        Chronomancer flips the structure: <strong>one free 2.5 GB open model</strong> running offline on a standard 16 GB laptop, hot-swapping <strong>28–60 MB <code>.mind</code> SQLite cartridges</strong>—historical minds for philosophical friction, and your own close-read essays, journals, and voice memos for sovereign counsel.
+        Frontier AI mashes the whole internet into one forgetful cloud stranger that flatters your prompts and rents your memory back to you.
+        Chronomancer is an open-source alternative: <strong>one free 2.5 GB open model</strong> running offline on a standard 16 GB laptop, hot-swapping <strong>30–80 MB <code>.mind</code> SQLite cartridges</strong>—historical thinkers for philosophical friction, your own voice memos and notes for personal alignment, and shared Kernels cultivated together with friends.
       </p>
       <div class="actions">
-        <a class="btn-primary" href="#atelier">Reserve a Founding Atelier Spot ($500 deposit) →</a>
-        <a class="text-link" href="#open-source">Run the open-source engine &amp; free library →</a>
+        <a class="btn-primary" href="#collaborate">Clone the open-source engine ($0 forever) →</a>
+        <a class="text-link" href="#proof">Read an unedited offline 4B reply →</a>
       </div>
     </div>
   </section>
@@ -694,88 +694,59 @@
     </div>
   </section>
 
-  <!-- 6. TWO PATHS: OPEN FOUNDRY VS FOUNDING ATELIER -->
-  <section id="atelier">
+  <!-- 6. OPEN SOURCE & COLLABORATIVE CULTIVATION -->
+  <section id="collaborate">
     <div class="wrap-wide">
-      <div class="kicker">Open Protocol · Bespoke Craft</div>
-      <h2>Build it yourself for free—or master yours in the Founding Atelier.</h2>
+      <div class="kicker">100% Open Protocol · Collaborative Effort</div>
+      <h2>Cultivate your own mind offline—and sharpen truth together with friends.</h2>
       <p style="max-width:720px;">
-        The entire engine, file format, pure-Blood close-reading auditor, offline Studio, and historical Founding Library are open source. If you want hands-on curation, pruning, and a mastered artifact built alongside you, Founding Atelier spots are open directly.
+        When it comes to large language models, the most important alignment is your own—and thinking doesn’t have to stay solitary. The entire engine, <code>.mind</code> SQLite specification, pure-Blood zero-network ingestor, offline Studio + Engine X-Ray, and 47-recipe Public Domain Founding Library are open source under Apache 2.0.
       </p>
 
       <div class="grid-2">
-        <!-- LEFT: OPEN SOURCE -->
+        <!-- LEFT: RUN & FORGE LOCALLY -->
         <div class="box" id="open-source">
           <h3>Open Foundry · $0 Forever</h3>
-          <p><strong>Clone the engine. Inspect every line. Run offline today.</strong></p>
-          <p>Includes the open <code>.mind</code> SQLite specification, pure-Blood Apple Voice Memo &amp; Obsidian ingestor, offline Studio UI + Observable Trace Inspector, and recipes for the public Founding Library (Leibniz, Marcus Aurelius, Taoism, Zohar, and more).</p>
-          <pre class="code-snip"># 1. Clone the open-source foundry
+          <p><strong>Clone the engine. Turn Wi-Fi off. Forge your own <code>.mind</code>.</strong></p>
+          <p>Ingest Apple Voice Memos (millisecond <code>tsrp</code> atoms) or Obsidian Markdown locally in pure Blood, curate your <strong>Core</strong> in the Trace Inspector, and bake a <code>31.5 MB</code> <strong>Voice</strong> adapter in ~6 minutes on Apple Silicon—or scale to <code>14B</code>/<code>32B</code> in one command on a 36–64 GB Mac.</p>
+          <pre class="code-snip"># 1. Clone &amp; verify the pure-Blood engine
 git clone https://github.com/rhizomaticMonad/neuralnet.blood
-cd neuralnet.blood
+cd neuralnet.blood &amp;&amp; blood check &amp;&amp; blood test
 
-# 2. Run offline on any 16 GB laptop (llama-server + Studio)
-python3 kiln/studio_ui.py \
-  --minds-dir ./minds/data \
-  --llm-url http://127.0.0.1:8080/v1 --port 8787</pre>
+# 2. Boot offline multi-LoRA llama-server + Studio UI
+./chronomancer up</pre>
           <div class="cta-row">
-            <a class="btn-secondary" href="https://github.com/rhizomaticMonad/neuralnet.blood" id="repoBtn" target="_blank" rel="noopener">Inspect Repository on GitHub ↗</a>
+            <a class="btn-primary" href="https://github.com/rhizomaticMonad/neuralnet.blood" id="repoBtn" target="_blank" rel="noopener">Explore Repository on GitHub ↗</a>
           </div>
         </div>
 
-        <!-- RIGHT: FOUNDING ATELIER -->
+        <!-- RIGHT: COLLABORATIVE DIGESTION -->
         <div class="box box-gold">
-          <h3>Founding Atelier · 3 Spots Open</h3>
-          <p>Hands-on archival pruning, alignment curation, and bespoke offline cartridge mastering—zero cloud hosting, zero recurring SaaS rent.</p>
+          <h3>Collaborative Digestion · Shared Table</h3>
+          <p><strong>Past = solo interpretation. Future = mutual exchange of truth.</strong></p>
 
           <div class="price-tier">
             <div class="price-head">
-              <span class="price-name">Founding Spot Deposit (48-Hr v0.1 + Alignment Call)</span>
-              <span class="price-num">$500 credited</span>
+              <span class="price-name">1. Mutual Curation Ledgers (<code>.curation.json</code>)</span>
+              <span class="price-num">Zero Cloud</span>
             </div>
-            <p>Working offline <code>v0.1</code> cartridge from your public essays or bounded sample + a 45-minute live Pruning &amp; Trace Inspector session. Keep <code>v0.1</code> and owe nothing more if it doesn’t unmistakably sound like you.</p>
+            <p>Every <code>.mind</code> file stays read-only and SHA-256 sealed while highlights live in a tiny JSON margin ledger—so a trusted friend or study circle can help spot the kernels of truth inside a fresh walk or public edition with full git-style history.</p>
           </div>
 
           <div class="price-tier">
             <div class="price-head">
-              <span class="price-name">Founding Sovereign Mastering</span>
-              <span class="price-num">$2,500–$3,500</span>
+              <span class="price-name">2. Multi-Mind Sequential Roundtable</span>
+              <span class="price-num">Zero Cross-Bleed</span>
             </div>
-            <p>Full two-layer archive mastering (standard $5,000; your $500 deposit is 100% credited), signed Mastering &amp; Provenance Sheet, offline laptop install, and daily capture framework. Optional engraved encrypted USB-C delivery.</p>
+            <p>Seat your own cartridge across from Leibniz, Marcus Aurelius, Wittgenstein, canonical KJV Scripture, or a friend’s voluntary <code>.mind</code>—each speaking with 100% isolated weights and verified SQLite sources.</p>
           </div>
 
           <div class="price-tier">
             <div class="price-head">
-              <span class="price-name">Quarterly Alignment &amp; Re-Mastering Review</span>
-              <span class="price-num">$750 / qtr</span>
+              <span class="price-name">3. Open Disciplinary Cartridges</span>
+              <span class="price-num">Apache 2.0</span>
             </div>
-            <p>Optional 60-minute drift review: fold 90 days of new thinking into <code>v(N+1)</code> and re-bake onto newer local open models as they release.</p>
-          </div>
-
-          <div class="composer-box">
-            <div class="pill-label">1. Your primary archive</div>
-            <div class="pills" id="archivePills">
-              <button type="button" class="pill active" data-val="Essays / Books / Substack">Essays / Books</button>
-              <button type="button" class="pill" data-val="Obsidian / Markdown Vault">Obsidian / Notes</button>
-              <button type="button" class="pill" data-val="Voice Memos / Transcripts">Voice Memos</button>
-              <button type="button" class="pill" data-val="Founder / Partner Lineage Council">Founder Lineage</button>
-            </div>
-
-            <div class="pill-label">2. Estimated volume</div>
-            <div class="pills" id="volumePills">
-              <button type="button" class="pill" data-val="15k–50k words">15k–50k words</button>
-              <button type="button" class="pill active" data-val="50k–250k words (sweet spot)">50k–250k words</button>
-              <button type="button" class="pill" data-val="250k–2M+ words (two-layer split)">250k–2M+ words</button>
-            </div>
-
-            <div class="brief-preview" id="briefPreview"></div>
-
-            <div class="cta-row">
-              <a class="btn-primary" id="mailtoBtn" href="#">Reserve Founding Spot via Email →</a>
-              <button type="button" class="btn-secondary" id="copyBriefBtn">Copy Brief &amp; Address</button>
-              <a class="btn-secondary" id="calBtn" href="#" target="_blank" rel="noopener" style="display:none;">Book 45-Min Call ↗</a>
-              <a class="btn-secondary" id="depositBtn" href="#" target="_blank" rel="noopener" style="display:none;">Hold Spot ($500) ↗</a>
-            </div>
-            <div class="direct-addr" id="directAddr"></div>
+            <p>Contribute new public-domain recipes across philosophy, sociology, anthropology, poetry, science, and craft—or re-bake existing <code>.mind</code> cartridges onto stronger open base models as they release.</p>
           </div>
         </div>
       </div>
@@ -786,7 +757,7 @@ python3 kiln/studio_ui.py \
 <footer>
   <div class="wrap-wide colophon">
     <div>
-      chronomancer.me (Atelier) · chronomancer.dev (Open Protocol) · chronomancer.world (Shared Kernel Plane)
+      Open-Source <code>.mind</code> Protocol (Apache 2.0) · Blood Lang Zero-<code>.Net</code> Data Diode · 100% Local Offline Studio
     </div>
     <div>
       Zero cookies · Zero analytics · Zero external network requests
@@ -795,18 +766,9 @@ python3 kiln/studio_ui.py \
 </footer>
 
 <script>
-// ==================== EDITABLE ATELIER CONFIG ====================
-const CONFIG = {
-  FOUNDER_EMAIL: 'hello@chronomancer.me',
-  GITHUB_URL: 'https://github.com/rhizomaticMonad/neuralnet.blood',
-  CAL_BOOKING_URL: '',    // Paste Cal.com link to light up the direct booking button
-  STRIPE_DEPOSIT_URL: '', // Paste Stripe $500 deposit link to light up the direct hold button
-};
-// ================================================================
-
+const GITHUB_URL = 'https://github.com/rhizomaticMonad/neuralnet.blood';
 const $ = id => document.getElementById(id);
 
-// Theme persistence (Ink default / Paper fine-press cream)
 function applyTheme(theme) {
   document.documentElement.setAttribute('data-theme', theme);
   $('themeBtn').textContent = theme === 'paper' ? 'Ink' : 'Paper';
@@ -821,70 +783,8 @@ $('themeBtn').addEventListener('click', () => {
   applyTheme(cur === 'paper' ? 'ink' : 'paper');
 });
 
-// Wire optional config URLs cleanly
-$('repoNavLink').href = CONFIG.GITHUB_URL;
-$('repoBtn').href = CONFIG.GITHUB_URL;
-$('directAddr').textContent = `Direct: ${CONFIG.FOUNDER_EMAIL}`;
-if (CONFIG.CAL_BOOKING_URL) {
-  $('calBtn').href = CONFIG.CAL_BOOKING_URL;
-  $('calBtn').style.display = 'inline-flex';
-}
-if (CONFIG.STRIPE_DEPOSIT_URL) {
-  $('depositBtn').href = CONFIG.STRIPE_DEPOSIT_URL;
-  $('depositBtn').style.display = 'inline-flex';
-}
-
-// Commission Brief Composer
-let selectedArchive = 'Essays / Books / Substack';
-let selectedVolume = '50k–250k words (sweet spot)';
-
-function buildBrief() {
-  const subject = `Founding Atelier Spot — ${selectedArchive}`;
-  const body = [
-    'Hi Jordan,',
-    '',
-    'I would like to hold one of the Founding Atelier Spots ($500 credited deposit).',
-    `Archive type: ${selectedArchive}`,
-    `Estimated volume: ${selectedVolume}`,
-    'Primary laptop / RAM: (e.g. 16 GB or 36 GB MacBook)',
-    'Goal for my .mind cartridge: ',
-  ].join('\n');
-  $('briefPreview').textContent = `To: ${CONFIG.FOUNDER_EMAIL}\nSubject: ${subject}\n\n${body}`;
-  $('mailtoBtn').href = `mailto:${encodeURIComponent(CONFIG.FOUNDER_EMAIL)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
-  return `To: ${CONFIG.FOUNDER_EMAIL}\nSubject: ${subject}\n\n${body}`;
-}
-
-function bindPills(containerId, setter) {
-  const box = $(containerId);
-  box.addEventListener('click', e => {
-    const btn = e.target.closest('button.pill');
-    if (!btn) return;
-    box.querySelectorAll('.pill').forEach(p => p.classList.remove('active'));
-    btn.classList.add('active');
-    setter(btn.dataset.val);
-    buildBrief();
-  });
-}
-bindPills('archivePills', v => { selectedArchive = v; });
-bindPills('volumePills', v => { selectedVolume = v; });
-buildBrief();
-
-$('copyBriefBtn').addEventListener('click', async () => {
-  const text = buildBrief();
-  try {
-    await navigator.clipboard.writeText(text);
-    $('copyBriefBtn').textContent = 'Copied ✓';
-  } catch (_) {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    document.body.appendChild(ta);
-    ta.select();
-    document.execCommand('copy');
-    ta.remove();
-    $('copyBriefBtn').textContent = 'Copied ✓';
-  }
-  setTimeout(() => { $('copyBriefBtn').textContent = 'Copy Brief & Address'; }, 2200);
-});
+$('repoNavLink').href = GITHUB_URL;
+$('repoBtn').href = GITHUB_URL;
 </script>
 </body>
 </html>

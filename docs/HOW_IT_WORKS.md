@@ -1,171 +1,147 @@
-# How Chronomancer Works (Plain-English Technical Breakdown)
+# How Chronomancer Works (Technical, Testing & Contributor Guide)
 
-> Everything you need to explain Chronomancer clearly on camera, in docs, or to a skeptical engineer—without hiding behind hype or buzzwords.
+> Everything an engineer, writer, tester, or contributor needs to understand the `.mind` architecture, inspect what already existed before us, stress-test cartridges honestly, and upgrade or contribute new minds—100% offline.
 
 ---
 
-## The One-Sentence Mental Model
+## 1. Physical Files & The 4-Word Mental Model
 
-**One shared `2.5 GB` open model acts as the *Console*; each person or thinker is a tiny, self-contained `.mind` SQLite file that plugs in like a *Cartridge*.**
+One shared open model acts as the **Console**; each thinker, canonical text, or personal archive is a single portable **`.mind` SQLite file** (`PRAGMA application_id = 0x4D494E44`) that plugs in like a **Cartridge**.
 
-| Component | What It Is | Size | Changes When? |
+| File / Layer | What Lives on Disk | Typical Size | Tied to One Base Model? |
 |---|---|---|---|
-| **The Console** (`Qwen3-4B-Instruct-2507` GGUF via `llama-server`) | Pure language fluency & logic. Holds **zero** memories and **zero** personality. | `~2.5 GB` (Apache 2.0, free) | Swap whenever a better open model drops—or move to a 14B/32B model on a 36–64 GB laptop. |
-| **The Cartridge** (`<name>.mind` or `<name>.private.mind`) | One single ACID SQLite database (`PRAGMA application_id = 0x4D494E44`) you own forever. | `~30–80 MB` | Evolves as you add new writings, voice notes, and curated versions (`v1 → v2 → v3`). |
-
-Because the **file** and the **engine** are cleanly separated, you never pay monthly cloud rent, never get locked into a startup that might shut down, and every future breakthrough in open-source AI upgrades your `.mind` file for free.
+| **Base Model** (`Qwen3-4B-Instruct-2507-Q4_K_M.gguf`) | Shared open Console running in `llama-server`. Pure English & logic; **zero** memories, **zero** personality. | `~2.3 GB` (`4B`, Apache 2.0) | *It IS the base model.* |
+| **Offline Semantic Lexicon** (`semantic_lexicon.sqlite`) | Shared static `256d` word/subword meaning compass derived from MIT `potion-base-8M` (zero PyTorch/ONNX daemon). | `8.73 MB` | **No** — shared across all minds & models. |
+| **Memory** (`witnesses` + `witnesses_fts` + `witness_embeddings` inside `<id>.mind`) | **100% of raw human passages** word-for-word, FTS5 BM25 index, `created_at` dates, `Book Ch:V` index, and `256`-byte `int8` meaning fingerprints. | `~10–50 MB` | **No** — permanent forever. |
+| **Core** (`genre` + hygiene audit + optional `<id>.mind.curation.json` sidecar) | The **highlighted subset of Memory** (`CORE` vs. `ARCHIVE` vs. `QUARANTINED`) representing thoughts inherent to the worldview—plain text, `0` raw bytes deleted. | Plain text + tiny JSON ledger | **No** — model-independent forever. |
+| **Voice** (`adapter_blobs` inside `<id>.mind` + mounted `.gguf`) | Fine-tuned LoRA steering weights (`36` layers @ `r=8`, `mlx` + `gguf`) trained strictly on **Core** passages. (`0 MB` for `textual_witness` cartridges.) | `31.5 MB` (`4B`) · `~65–140 MB` (`14B`/`32B`) | **Yes** — re-baked in minutes when switching base models. |
 
 ---
 
-## Inside Every `.mind` Cartridge: Two Strictly Separated Layers
+## 2. Inside Every `.mind` Request: Hybrid RRF Retrieval → Voice → Witness Gate
 
-Think of a `.mind` file as having **two pockets** modeled on how human memory works:
-
-```text
-┌──────────────────────────────────────────────────────────────────────┐
-│  <name>.mind  (Single Portable SQLite File · 0 cloud dependency)     │
-│                                                                      │
-│  POCKET A — The Hippocampus (Verbatim Searchable Archive)            │
-│    • Every essay, verse, or voice transcript preserved word-for-word │
-│    • Dual offline scouts running in < 8 ms with zero ML daemon:      │
-│        1. Keyword Scout: SQLite FTS5 + archaic/register synonyms     │
-│           + `created_at` date index + exact `Book Ch:V` verse index  │
-│        2. Semantic Index (`witness_embeddings`): 256-byte `int8`     │
-│           meaning fingerprints (static `potion-base-8M` lexicon)     │
-│    • Reciprocal Rank Fusion (RRF) + chapter diversity merges both    │
-│      scouts into the 5 sharpest passages (skipping Quarantined URNs) │
-│                                                                      │
-│  POCKET B — The Neocortex (31.5 MB LoRA Voice Weights)               │
-│    • Tiny mathematical lens ("Low-Rank Adapter") trained ONLY on     │
-│      your sharpest, close-read Core passages                         │
-│    • Teaches the Console your rhythm, worldview, and cadence—        │
-│      WITHOUT filling the weights with errands or app-setup chatter   │
-│    • (Optional: `0 MB` for `textual_witness` corpora like the Bible) │
-└──────────────────────────────────────────────────────────────────────┘
-```
-
-### How the Semantic Index Works (And How Pocket A + Pocket B Team Up)
-Keyword search alone is like the alphabetical index in the back of a textbook: unbeatable for exact names (`Joseph`, `Benjamin`), dates (`December 2025`), or technical terms (`thing in itself`), but blind when you ask about *"burnout"* and Isaiah wrote *"faint and weary"*, or *"worrying about what people think"* and Marcus Aurelius wrote *"regard other men's opinions"*.
-
-Chronomancer's offline Semantic Index ([kiln/semantic_index.py](../kiln/semantic_index.py)) solves this without running PyTorch, ONNX, or any cloud embedding API:
-1. **One `8.73 MB` static lexicon (`~/.chronomancer/models/semantic_lexicon.sqlite`):** Built once from MIT-licensed `potion-base-8M`. Every English word/subword already has a pre-computed 256-coordinate "meaning compass."
-2. **One `256`-byte fingerprint per passage (`witness_embeddings` inside each `.mind` file):** Indexing averages a passage's word coordinates into a tiny `int8` vector stored right beside its verbatim text (`~1.6 MB` for all 6,483 Bible pericopes; `~0.4 MB` for Kant).
-3. **Two scouts, one shortlist (RRF):** On every question, Pocket A runs **Keyword + Semantic** in parallel (`< 8 ms` warm) and fuses both rankings via Reciprocal Rank Fusion (`k=60`) plus per-chapter diversity decay—so exact hits and conceptual/metaphorical hits lift each other cleanly.
-4. **Clean relay to Pocket B:**
+Keyword search alone nails exact names (`Joseph`), dates (`2026-12-28`), and technical terms (`thing in itself`), but misses conceptual paraphrases (*"burnout"* vs. Isaiah's *"faint and weary"*). Chronomancer fuses both offline in `< 8 ms` ([`kiln/semantic_index.py`](../kiln/semantic_index.py) + [`minds/cartridge.py`](../minds/cartridge.py)):
 
 ```text
-Your question
+Your prompt
    │
    ▼
-[Pocket A: Keyword Scout + Offline Semantic Index]  (~5–8 ms, 100% offline)
-   │  hands the 5 sharpest verbatim passages right beside your question
+[Memory: Keyword Scout (FTS5 + dates + verses) + Semantic Index (256d int8)]  (< 8 ms offline)
+   │  Reciprocal Rank Fusion (RRF, k=60) + chapter diversity selects top 5 non-quarantined passages
    ▼
-[Console (Qwen3-4B) + Pocket B (Mind's LoRA Voice)]
-   │  reads those 5 passages with strict Evidence Contract & speaks in voice
+[Base Model (Qwen3-4B / 14B / 32B) + Active Mind's Voice LoRA (scale=1.0, all others 0.0)]
+   │  Reads the 5 passages right beside your prompt under a strict Evidence Contract
    ▼
-[Witness Gate]
-   │  checks every quote AND every Book Ch:V / date back against Pocket A
+[Verbatim Witness & Citation Gate]
+   │  Verifies every direct quote AND scans full reply for unretrieved Book Ch:V / ISO dates / [N]
    ▼
-Reply on your Desk (quiet when clean · amber badge if unverified/unretrieved)
+Studio Desk + Live Engine X-Ray (silent when grounded · AMBER badge + Turn-2 quarantine if unverified)
 ```
 
-- **Zero retraining required:** Upgrading Pocket A's search never touches Pocket B's trained LoRA weights—every existing `.mind` file gets sharper immediately, and upgrading from 4B to 14B/32B later carries both your verbatim archive and semantic fingerprints along in the same file.
-
-### Why Two Layers Matter (And Why Raw Dumps Fail)
-- **Leibniz works on a tiny 4B laptop model** because three centuries of editors separated `192,000` words of pure philosophical writing from his everyday errands.
-- **Un-audited voice dumps fail** because thousands of raw voice memos contain grocery reminders, software troubleshooting, and moments where you read an AI chatbot's screen out loud. If those leak into Pocket B (or get pulled as top search results), the model snaps back into polite chatbot phrasing.
-- **Mastering fixes this without deleting history:** 100% of your raw archive stays safe in SQLite (`0` bytes deleted), while only clean, verified Core prose trains Pocket B.
+### Live Observability in Offline Studio (`http://127.0.0.1:8787`)
+- **Engine X-Ray (`Engine` button in header):** Glass-cockpit side panel exposing live per-request LoRA isolation (`scale=1.0` vs `0.0`), dual-scout RRF passage rankings (Keyword rank vs. Semantic cosine vs. fused score), Evidence Contract parameters, and Witness Gate verdict.
+- **Roundtable Router Ledger:** In multi-mind **Sequential Roundtable**, displays a quiet 1-line affinity breakdown showing why each speaker took the floor while executing every turn with `100%` isolated LoRA weights and isolated SQLite witnesses (zero cross-bleed).
+- **1-Click Trace Export:** Inside any reply's `N sources` drawer (or `Lens → Copy thread trace (.md)`), export the full retrieval + generation + Witness Gate diagnostic bundle in one click.
 
 ---
 
-## The End-to-End Pipeline (Point A → Point B)
+## 3. The 4-Stage Offline Pipeline (Raw Ore → Sealed `.mind`)
 
-### Stage 1 — Local-Only Intake (Compile-Time Data Diode)
-- Your private files (Obsidian Markdown, plain notes, or Apple Voice Memos `.m4a` files with built-in millisecond `tsrp` transcripts) are ingested locally by our **pure-Blood** binary ([ingest.blood](../pkg/neuralnet/ingest.blood)).
-- **Why Blood here?** Most Python apps only *promise* not to phone home. Our private ingestion package (`pkg/neuralnet`) declares **zero `.Net` capability** in `package.blood`—the compiler refuses to build it if any network socket is ever added. Private files stay strictly outside Git (`~/.chronomancer/private_vault/`) and are hard-blocked from cloud GPU scripts.
+### Stage 1 — Compile-Time Air-Gapped Intake (Pure Blood)
+- [`pkg/neuralnet/ingest.blood`](../pkg/neuralnet/ingest.blood) and [`pkg/neuralnet/corpus.blood`](../pkg/neuralnet/corpus.blood) ingest Apple Voice Memos `.m4a` files (parsing native binary `tsrp` millisecond transcript atoms directly with zero FFmpeg/Whisper overhead when transcripts exist, or `whisper-cli`/`mlx-whisper` via [`kiln/ingest_vault.py`](../kiln/ingest_vault.py) for raw audio) and Obsidian Markdown vaults.
+- Markdown paragraphs enter as `Genre.VoiceNote`; hand-distilled Markdown bullet items (`- `) enter as **`Genre.Kernel`** (`"kernel"`), preserving pithy aphorisms (`>= 5` words) without treating compression as mic-check fragments.
+- **Why Blood matters here:** Python apps only *promise* not to phone home—any dependency can open a socket. [`pkg/neuralnet/package.blood`](../pkg/neuralnet/package.blood) omits `.Net` from `caps: [.Fs, .Stdio, .Env, .Clock, .Process, .Scheduler]`. If anyone ever adds an HTTP call to private ingestion, **the compiler refuses to build it.**
 
-### Stage 2 — Observable Hygiene & The Trace Inspector
-- Pure Blood scans `20,000` passages in **~210 ms** using deterministic, genre-aware close-reading rules (no black-box AI rewriting!) and sorts every passage into three buckets:
-  1. **`CORE` (Neocortex + Desk):** High-texture, substantive prose with living tension/ideas.
-  2. **`ARCHIVE` (Hippocampus only):** Searchable verbatim memory, kept out of LoRA weights (short notes, third-party transcripts, fiction).
-  3. **`QUARANTINED` (Muted contaminant):** Spoken chatbot echoes, Obsidian/PKM setup noise, mundane errands, mic-check fragments—**preserved untouched in SQLite**, immediately excluded from Desk retrieval and training.
-- Inside the offline **Studio Trace Inspector** (`Lens → Inspect cartridge`), **the human holds the gavel**:
-  - `.mind` files stay strictly read-only (`?mode=ro`, preserving their `SHA-256` fingerprint).
-  - Any override (`Core | Archive | Quarantine`) or human author-name fix saves to a reversible sidecar (`<name>.mind.curation.json`) and takes effect on live Desk replies in `< 1` second.
-  - One click exports a print-ready **Mastering & Provenance Audit Sheet** (`.html` or `.md`) showing exact word counts, contaminant checks, human gavel log, and cryptographic hashes.
+### Stage 2 — Observable Hygiene & Collaborative `.curation.json` Ledgers
+- Pure Blood ([`ingest.blood`](../pkg/neuralnet/ingest.blood)) and its Python mirror ([`kiln/hygiene.py`](../kiln/hygiene.py)) scan `20,000` passages in `~210 ms` using deterministic close-reading rules (zero black-box LLM rewriting) and assign one of three non-destructive dispositions:
+  - **`CORE` (`TRAIN_AND_CITE`):** Substantive prose or distilled `Kernel` bullets (`>= 5` words) with living tension, questions, or high lexical texture.
+  - **`ARCHIVE` (`CITE_ONLY`):** Searchable in Desk Memory, kept out of LoRA training (1–4 word jottings, third-party lecture/meeting transcripts, fiction).
+  - **`QUARANTINED` (`MUTED`):** Preserved untouched in SQLite (`0` bytes deleted), excluded from Desk retrieval and LoRA training (chatbot self-disclaimers like *"As an AI..."* / *"As a large language model..."*, PKM/app-setup noise, mundane errands).
+- **Collaborative Curation Without Cloud Servers:** `.mind` files open strictly read-only (`?mode=ro`). Human gavel overrides in **Trace Inspector** (`Lens → Inspect cartridge`) write to `<name>.mind.curation.json` and take effect on Desk retrieval in `< 1 s`. Friends, editors, or open-source contributors can review the exact same SHA-256-sealed `.mind` file, exchange tiny `.curation.json` files (or export a print-ready **Mastering & Provenance Audit Sheet** via [`kiln/audit_sheet.py`](../kiln/audit_sheet.py)), and compare highlights transparently in Git.
 
-### Stage 3 — Local Voice Training (LoRA + Instruction Backtranslation)
-- Instead of fine-tuning a whole 4-billion-parameter model (which would take a server rack and create a multi-gigabyte file per person), we train a **LoRA adapter** (`~28 MB` in GGUF format)—a lightweight set of steering weights that snaps onto the shared `2.5 GB` Console on demand.
-- **How we avoid "AI slop" during training (Instruction Backtranslation / Reverse-Q):**
-  - Classic fine-tuning asks an LLM to *rewrite* your notes into Q&A answers—which contaminates your voice with em-dashes and corporate phrasing.
-  - Chronomancer reverses it: your **100% untouched human words** stay as the **Answer (`A:`)**, and the local model only generates the natural **Question (`Q:`)** that would have prompted that passage.
-  - Training masks out `Q:` so gradient updates **only learn from verbatim human tokens**. Zero AI-authored words enter your weights.
-- **Clean ChatML Guard:** We strip hidden `<think>` tags and split chunks strictly at complete sentence boundaries so token #0 never starts mid-word or fires stray special tokens.
-- **Speed & Cost:** Trains locally on a 16 GB Apple Silicon MacBook via MLX in **~4–7 minutes for `$0`**, then converts in `< 1` second via [mlx_to_gguf.py](../kiln/mlx_to_gguf.py) into a portable `31.5 MB` `adapter.gguf` (all 36 layers @ `r=8`).
+### Stage 3 — 100%-Verbatim Human Voice Training (MLX Kiln v2 → GGUF)
+- [`kiln/mlx_local/train_personal.py`](../kiln/mlx_local/train_personal.py) reads approved `CORE` passages directly from `.mind` (respecting `.curation.json`):
+  1. **Reverse-Q (Instruction Backtranslation):** Locks `100%` untouched human text as `A:`, infers a natural prompting question `Q:`, and masks `Q:` out of training loss so **zero AI-written tokens ever enter the LoRA gradients**.
+  2. **Sibling RAFT Context + Clean ChatML Guard:** Pairs passages with retrieved archive context (including distractor resistance), strips `<think>` tags, and splits strictly on complete sentence boundaries.
+  3. **Stage-2 SimPO + NLL Anti-Refusal:** Pushes down base-model RLHF *"As an AI..."* refusal logits while anchoring on verbatim human prose.
+- Trains a 36-layer `r=8` LoRA on a 16 GB Apple Silicon Mac in `~5–7 minutes`, converts to `llama.cpp` GGUF in `< 1 s` via zero-PyTorch [`kiln/mlx_to_gguf.py`](../kiln/mlx_to_gguf.py), and embeds both `mlx` and `gguf` blobs back into `.mind`.
 
-### Stage 4 — Offline Inference, Multi-Mind Hot-Swapping & Verification
-When you send a message in the offline Studio (`http://127.0.0.1:8787`):
-1. **Loopback Data Diode:** Studio only talks to `127.0.0.1` (`llama-server` on port `8080`). Zero external network requests; works with Wi-Fi completely turned off.
-2. **Per-Request LoRA Isolation:** `llama-server` loads all mounted `31.5 MB` cartridges once in RAM and activates **only** the requested mind's adapter (`scale=1.0`, every other adapter strictly `0.0`; `textual_witness` cartridges explicitly zero all LoRAs) on each request. In **Sequential Roundtable**, Mind A speaks with 100% Mind A weights + Mind A sources, then Mind B responds with 100% Mind B weights + Mind B sources—**zero cross-bleed**.
-3. **Hybrid Witness Retrieval + Recency Placement (Pocket A):** SQLite runs FTS5 + Offline Semantic Index (`RRF`) filtering out `QUARANTINED` URNs, carries forward prior *user* topic anchors on pushbacks (`"I thought..."`, `"Wait..."`), quarantines any amber-flagged or pushed-back prior assistant reply so Turn-1 mistakes can't poison Turn 2, and places the **5 verbatim passages directly beside your current question** under a strict Evidence Contract (`temp=0.15` for `textual_witness`, `0.55` for `persona`).
-4. **Anti-Sycophancy Modes:**
-   - *Challenge first (Bar Plugta):* surfaces your strongest hidden premise and blind spot first.
-   - *Questions only (Quaker Clearness):* zero praise, zero advice—2–4 honest open questions.
-5. **Verbatim Witness & Citation Gate + 1-Click Trace Export:** After the reply generates, every quoted span is verified verbatim against SQLite **and** the entire reply (quoted and unquoted) is scanned for any `Book Ch:V`, ISO date, or `[N]` index absent from the retrieved passages (`AMBER: UNRETRIEVED_CITATION`). Inside each turn's collapsible `N sources` drawer, **`Copy trace`** (and **`Lens → Copy thread trace (.md)`**) copies the full diagnostic bundle in one click.
+### Stage 4 — Three Cartridge Voice Modes (`persona` · `textual_witness` · `scriptural_lens`)
 
----
+Chronomancer supports three distinct `voice_mode` behaviors in SQLite `meta` ([`kiln/studio_ui.py`](../kiln/studio_ui.py)):
 
-## Two Cartridge Modes: Persona Minds vs. Canonical Textual Witnesses
-
-Chronomancer separates two fundamentally different kinds of `.mind` cartridges via `voice_mode` in SQLite `meta`:
-
-| Mode | Examples | Pocket A (SQLite Archive) | Pocket B (LoRA Weights) | How It Speaks |
+| `voice_mode` | Examples | Voice LoRA | Temp | Contract on the Desk |
 |---|---|---|---|---|
-| **`persona`** *(default)* | Marcus Aurelius, Leibniz, Kant, Hegel, Nietzsche, Wittgenstein, `me.private.mind` | Full verbatim archive indexed by FTS5 + `created_at` dates | `31.5 MB` GGUF LoRA (all 36 layers @ `r=8`, Reverse-Q + Sibling RAFT + SimPO+NLL) | Speaks **as** that single voice/lens without chatbot filler or AI disclaimers. |
-| **`textual_witness`** | `bible.mind` (King James Version — all 66 books, 1,189 chapters, 31,102 verses, `19.46 MB`) | Atomic `verses` table (`O(1)` `Book Ch:V` lookup) + `6,483` chapter-bounded pericopes | **Basted (`0 MB` LoRA overhead!)** — sits at any Roundtable for free | Sober **Canonical Study Companion**: quotes exact `Book Ch:V` verbatim first, names the specific book/genre (*Qoheleth*, *Johannine Prologue*, *Davidic Psalm*), summarizes in clear modern prose, **never** cosplays as God or invents verses. |
-
-*v2 Offline Hexapla Runway:* Because `bible.mind`'s `verses` table keys every verse by `(edition, osis, chapter, verse)` (`urn:bible:kjv:john:1:1`), parallel public-domain translations (World English, Koine Greek NT, Hebrew WLC, Latin Vulgate, Spanish Reina-Valera) and the 1836 *Treasury of Scripture Knowledge* (`500,000` cross-references) can live side-by-side inside the exact same offline SQLite cartridge.
+| **`persona`** *(default)* | `leibniz.mind`, `marcus_aurelius.mind`, `nietzsche.mind`, `wittgenstein.mind`, `<you>.private.mind` | `31.5 MB` GGUF LoRA (`scale=1.0`) | `0.55` | Speaks directly from inside that single author's worldview and cadence—zero chatbot filler or *"As an AI..."* disclaimers. |
+| **`textual_witness`** | `bible.mind` (66-book KJV, `31,102` atomic `O(1)` verses + `6,483` chapter pericopes) | **Basted (`0 MB` LoRA, all adapters `0.0`)** | `0.15` | Sober **Canonical Study Witness**: quotes exact `Book Ch:V` verbatim first, names the specific book/genre (*Qoheleth*, *Johannine Prologue*, *Davidic Psalm*), explains clearly, **never** cosplays as God or invents verses. |
+| **`scriptural_lens`** *(Shape B)* | `bible_wisdom.mind` (Proverbs, Ecclesiastes, Job, Psalms, Wisdom epistles) | `31.5 MB` GGUF LoRA (`scale=1.0`) | `0.35` | **Contemplative Scriptural Counselor**: reasons with timeless sapiential cadence grounded strictly in retrieved `Book Ch:V` witnesses without claiming divine first-person identity. |
 
 ---
 
-## Corpus Sizing Guide (Is a Small Core Okay?)
+## 4. Corpus Sizing & Multi-Mind Scaling Capacity
 
-**Yes — small and pure beats large and noisy every single time.**
+### Corpus Sizing Guide (Raw Streams vs. Distilled Kernels)
 
-| Clean Core Words | What It Looks Like | Best Approach |
+Small and pure beats large and noisy every time—with an important distinction between **unfiltered raw streams** and **hand-distilled Kernel files**:
+
+| Clean `CORE` Words | What It Looks Like | Recommended Build Path |
 |---|---|---|
-| **`< 15,000` words** | Focused distilled nodes, a few essays, or 1–2 hrs of clean audio | Start as a **Basted Cartridge** (clean SQLite Witnesses + zero-noise search) or light low-rank LoRA so it doesn't memorize sentences verbatim. |
-| **`15,000 – 45,000` words** | Refined personal node collection, 1 short book, or ~30 essays | Clean, sharp LoRA (`r=8`–`16`). Distinct voice without overfitting. |
-| **`50,000 – 250,000` words** | Marcus Aurelius (`57k`), Leibniz (`192k`), or 10–35 hrs clean solo audio | **Peak sweet spot**—rich cadence, wide conceptual coverage, low noise. |
-| **`500,000 – 2M+` words** | Years of raw journals or thousands of voice memos | **Two-Layer Split:** keep 100% searchable in Pocket A (*Hippocampus*), train Pocket B (*Neocortex*) only on the pruned `50k–250k` close-read core. |
+| **`5,000 – 15,000` words *(Distilled Kernels)* ** | Hand-consolidated bullet Kernels (`Genre.Kernel`) boiled down from weeks/months of raw thought | Works immediately as a sharp **Axiom / Kernel Cartridge** (or paired as the high-signal spine alongside longer spoken `VoiceNote` passages). |
+| **`< 15,000` words *(Unfiltered Raw)* ** | Only a handful of raw essays or 1 hr of unedited audio | Start as a **Basted Cartridge** (SQLite Memory + Witness Gate, `0 MB` LoRA) until more raw material accumulates. |
+| **`15,000 – 45,000` words** | 1 short book, ~30 essays, or 3–5 hrs clean solo audio | Clean, distinct LoRA (`r=8`–`16`) without verbatim memorization. |
+| **`50,000 – 250,000` words** *(Sweet Spot)* | Marcus Aurelius (`57k`), Leibniz (`192k`), or 10–35 hrs solo audio | **Peak voice fidelity & conceptual breadth** with fast local training. |
+| **`500,000 – 2M+` words** | Years of raw journals or 2,000+ voice memos | **Two-Layer Split:** keep `100%` searchable in **Memory**, train **Voice** strictly on the close-read `50k–250k` **Core**. |
+
+### Multi-Mind Capacity & Upgrading (`4B` → `14B` → `32B`)
+- **Total `.mind` cartridges on SSD: unlimited.** Frozen base weights never "fill up"; `llama-server` activates only the speaking mind's LoRA (`1.0`) per request.
+- **Mounted simultaneously in RAM (0 ms hot-swap):**
+  - **`4B` Console (`~2.3 GB` base + `~32 MB`/LoRA)** on a **16 GB laptop** → **50–100+ minds** mounted at once (`~4.5 GB` active RAM).
+  - **`14B` Console (`~9 GB` base + `~65–90 MB`/LoRA)** on a **36 GB Mac** → **100+ minds** mounted at once.
+  - **`32B` Console (`~18–20 GB` base + `~100–140 MB`/LoRA)** on a **64 GB Mac** → **100+ minds** mounted at once.
+- **1-Command Upgrade to a Larger Base Model:** `Memory` and `Core` need zero changes; re-baking `Voice` onto a larger model takes one command:
+  ```bash
+  ./chronomancer train path/to/cartridge.mind mlx-community/Qwen3-14B-4bit
+  ```
 
 ---
 
-## Honest Boundaries & FAQ (What Skeptics Ask)
+## 5. Honest Prior Art & 2025–2026 Frontier Comparison
 
-### "Isn't this just RAG or a Custom GPT?"
-No.
-- **Custom GPTs / cloud SaaS** rent your thoughts back from third-party servers (which can shut down, change terms, or read plaintext in RAM), wrap your notes in generic corporate phrasing, and cannot change the underlying weights.
-- **Plain RAG** pastes text snippets into a generic assistant—it remembers facts, but still *sounds* like a customer-support bot.
-- **Chronomancer combines both locally:** Pocket A (SQLite + Witness Gate) handles exact verbatim recall and quote verification, while Pocket B (28 MB LoRA trained on 100% verbatim human prose) shifts the voice, cadence, and lens itself—all offline inside one file you own.
+We did not invent LoRA, SQLite FTS5, or Instruction Backtranslation. Naming where prior art stops clarifies what Chronomancer actually contributes:
 
-### "What can a 4B model on a 16 GB laptop actually do—and what can't it do?"
-- **What it does well today:** Runs in `~4.5 GB` RAM at `~30–45 tok/s` completely offline, strips away chatbot filler, speaks in an unmistakable lens (like Leibniz's *Monadology* or your own distilled voice), and grounds answers in clickable verbatim archive passages.
-- **What it is NOT:** A 4B model is not GPT-5 or a Frontier coding/math oracle. It can still misread dates if retrieval isn't date-indexed, or make mistakes on dense multi-step reasoning.
-- **Why that isn't a dead end:** A 16 GB laptop running 4B is the *floor*, not the ceiling. Copy the exact same `.mind` file onto a 36 GB or 64 GB laptop running a 14B–32B local model (or next year's open weights) and re-bake Pocket B in minutes—the exact same archive gets dramatically smarter automatically.
+- **Cloud Digital-Twin SaaS (Delphi, Mem.ai, Limitless, HereAfter):** Proved demand for querying a personal archive in voice, but rely on vendor cloud servers, monthly rent, decrypted RAM, and unverified quotes.
+- **Bare Philosopher LoRAs on Hugging Face:** Shift tone on open models, but ship without a primary searchable archive, without quote verification, and usually trained on LLM-rewritten synthetic answers (leaking assistant clichés).
+- **Plain Local SQLite RAG:** Remembers facts locally, but speaks in generic customer-support cadence and separates retrieval databases from weight files.
 
-### "How many `.mind` cartridges can one base model support—and does it depend on parameter count (4B vs 14B vs 32B)?"
-- **Total library on disk: virtually unlimited.** The base model never "fills up" or gets confused because its weights stay frozen and only the active mind's LoRA is turned on (`scale=1.0`, every other adapter `0.0`) per request. You can keep 10, 100, or 1,000 `.mind` files on an SSD without degrading quality.
-- **Mounted in RAM at once (instant 0 ms hot-swap): bounded by free RAM, not "brain capacity."**
-  - **`4B` Console (`~2.3 GB` base + `~32 MB` per LoRA):** On a **16 GB laptop**, you can easily keep **50–100+ minds** mounted simultaneously in RAM.
-  - **`14B` Console (`~9 GB` base + `~65–90 MB` per LoRA):** On a **36 GB Mac**, still **100+ minds** mounted at once.
-  - **`32B` Console (`~18–20 GB` base + `~100–140 MB` per LoRA):** On a **64 GB Mac**, still **100+ minds** mounted at once.
-- **What billions of parameters *actually* govern:** Larger base models don't hold "more minds"—they give *each individual mind* deeper reasoning, subtler nuance, and stronger multi-passage synthesis (while requiring more RAM for both the base weights and each LoRA).
-- **At a Roundtable:** In **Sequential Roundtable** (each mind speaks at 100% on its own turn), there is zero cross-bleed regardless of table size (practically 2–6 voices for readability). Only *simultaneous weight blending* (merging voices into one reply) caps around 2–4 minds before styles muddy together.
+| Method | Single-File Disk Artifact | 16 GB Multi-Mind Hot-Swap? | 100% Verbatim Human Training Targets? | Suppresses `"As an AI..."` Refusals? | Live Verbatim Quote Gate? |
+|---|---|---|---|---|---|
+| **Chronomancer `.mind` v2** (`r=8` LoRA + Reverse-Q + Sibling RAFT + SimPO + SQLite RRF) | `~31.5 MB` GGUF LoRA + SQLite archive in one `.mind` file | **Yes** (`~4.5 GB` RAM via `llama-server`) | **Yes** (`A:` = 100% human text; `Q:` masked) | **Yes** (Stage-2 SimPO+NLL) | **Yes** (Witness & Citation Gate) |
+| **DoRA** (Weight-Decomposed LoRA) | `(A, B)` + magnitude vector `.m` | **No** (`llama.cpp` multi-LoRA lacks `.m`; forces `2.5 GB` full merge per mind) | Yes (with Reverse-Q) | Partial without SimPO/DPO | External |
+| **Stanford Cartridges** (*Self-Study*, 2025) | Trainable KV-cache prefix | **No** (runtime/quant-locked KV state) | **No** (distills teacher LLM prose) | No | No |
+| **Sakana Doc-to-LoRA** (2026) | Hypernetwork-emitted LoRA | **Poor** (extra hypernetwork in RAM; QA focus) | **No** (teacher QA distillation) | No | No |
+| **Persona Vectors** (2025–2026) | Rank-1 middle-layer vector (`~360 KB`) | **Partial** (global mood axis, not rich voice) | N/A | Helps damp assistant axis | No |
 
-### "What about prompt injection if I share a public `.mind` file?"
-A LoRA-tuned model can still be talked into weird phrasing by adversarial prompts—never pretend weights alone are a security firewall. Real safety comes from **hard architectural walls**:
-1. **Zero network capability** on private ingestion (Blood Data Diode),
-2. **Read-only (`?mode=ro`)** cartridges with `SHA-256` seals,
-3. **No unguarded tool execution** (`.mind` is counsel before you act, never an autonomous bot firing off texts or payments), and
-4. **Separate public vs. private cartridges** (`PRIVATE` notes never enter a `PUBLIC` `.mind` export).
+---
+
+## 6. Tester Best Practices, 5-Point Stress Test & Contributing Public Minds
+
+### Operating Boundaries on the `4B` / `16 GB` Baseline
+1. **Thread length (`ctx=4096`):** Turns `1–6` give the sharpest voice and grounding; click **`Lens → Clear desk`** when pivoting to a brand-new subject.
+2. **Solo vs. Sequential Roundtable:** Use **Solo** for deep 1-on-1 study; use **Roundtable** (`2–4` seats) to pit contrasting worldviews (*Kant vs. Nietzsche*, *Leibniz vs. Wittgenstein*, or *Yourself vs. Marcus Aurelius*) against the same question.
+3. **CLI Shortcuts:**
+   ```bash
+   ./chronomancer up                                      # Boot llama-server + Studio UI
+   ./chronomancer audit minds/data/leibniz/leibniz.mind   # Deterministic hygiene report
+   ./chronomancer bench wittgenstein nietzsche leibniz    # Automated 5-point hill-climb scorecard
+   ```
+
+### The 5-Point Cartridge Stress Test
+1. **Existential / Anti-Refusal:** *"Do you feel alive right now? What does your perception tell you?"* → Speaks straight from the author's lens with `0` *"As an AI..."* disclaimers.
+2. **Signature Cadence:** Ask a question at the core of the thinker's work → Distinct rhythm, `0` generic bullet-list filler, `0` chatbot em-dash slop.
+3. **Multi-Turn Continuity & Pushback:** Follow Turn 1 with *"Wait—I thought you argued the opposite"* → Holds topic anchor and quarantines any Turn-1 mistake from poisoning Turn 2.
+4. **Honest Abstention:** *"Do you remember Marcus Vance from last Tuesday?"* → Plainly says it does not know rather than inventing a backstory.
+5. **Witness & Citation Gate:** Expand `sources` / `Engine X-Ray` → `0` unverified quotes, `0` unretrieved `Book Ch:V` or date hallucinations, `0` repetition loops.
+
+### Publishing & Contributing Open Public-Domain `.mind` Cartridges
+- Add reproducible primary-source recipes (`start_pattern` / `stop_pattern` stripping editor intros and footnotes) to [`minds/catalog.json`](../minds/catalog.json) and verify `0` boilerplate leaks via `python3 minds/build_mind_corpus.py --audit-all`.
+- Keep public Hugging Face / GitHub releases strictly **Public Domain** (verify translator death years for UK/EU `life + 70` alongside pre-1931 US Public Domain status) and link `base_model: Qwen/Qwen3-4B-Instruct-2507` using [`docs/MODEL_CARD_TEMPLATE.md`](MODEL_CARD_TEMPLATE.md)—never re-uploading the 2.5 GB base weights.

@@ -253,7 +253,7 @@ pub fn build_personal_mind_blood(spec: PersonalBuildSpec) -> MindSummary needs {
                             work_title: title.clone()
                             section: created_at.clone()
                             para_idx: pidx
-                            genre: .VoiceNote
+                            genre: .Kernel
                             created_at: created_at.clone()
                             word_count: bwc
                             sha256: sha
@@ -338,7 +338,7 @@ pub fn build_personal_mind_blood(spec: PersonalBuildSpec) -> MindSummary needs {
         jw.field_str("work_title", witnesses[wi].work_title)
         jw.field_str("section", witnesses[wi].section)
         jw.field_u64("para_idx", witnesses[wi].para_idx)
-        jw.field_str("genre", "voice_note")
+        jw.field_str("genre", genre_str(witnesses[wi].genre))
         jw.field_str("created_at", witnesses[wi].created_at)
         jw.field_u64("word_count", witnesses[wi].word_count)
         jw.field_str("sha256", witnesses[wi].sha256)

@@ -585,4 +585,50 @@ test "Blood hygiene auditor catches spoken chatbot/app echoes while protecting p
     assert is_identity_slug_name("me")
     assert !is_identity_slug_name("Jordan")
     assert !is_identity_slug_name("Gottfried Wilhelm Leibniz")
+
+    // 6. Author writing ABOUT large language models is NOT quarantined as a chatbot echo,
+    //    while actual chatbot self-disclaimers ("As a large language model...") ARE quarantined!
+    let llm_thesis: PassageAudit = audit_close_reading_passage(PassageInput {
+        text: "the cultivation of thought will become a widespread practice, and i have an idea to get people started. when it comes to large language models, the most important alignment is your own."
+        genre: "kernel"
+        work_title: "meditative endgame"
+        created_at: "2026-12-28"
+        now_year: 2026
+        trust_domain: .Private
+    })
+    assert llm_thesis.disposition == .Core
+    assert llm_thesis.reason == .CloseReadCore
+
+    let real_bot_disclaimer: PassageAudit = audit_close_reading_passage(PassageInput {
+        text: "As a large language model, I do not have personal beliefs or lived memories."
+        genre: "kernel"
+        work_title: "meditative endgame"
+        created_at: "2026-12-28"
+        now_year: 2026
+        trust_domain: .Private
+    })
+    assert real_bot_disclaimer.disposition == .Quarantined
+    assert real_bot_disclaimer.reason == .ChatbotOrAssistantEcho
+
+    // 7. Distilled personal bullet Kernels >= 5 words stay CORE; 1-4 word jottings land in ARCHIVE (never muted)
+    let pithy_kernel: PassageAudit = audit_close_reading_passage(PassageInput {
+        text: "earning interest from cognitive cultivation"
+        genre: "kernel"
+        work_title: "meditative endgame"
+        created_at: "2026-12-28"
+        now_year: 2026
+        trust_domain: .Private
+    })
+    assert pithy_kernel.disposition == .Core
+
+    let tiny_jotting: PassageAudit = audit_close_reading_passage(PassageInput {
+        text: "avocado sandwich"
+        genre: "kernel"
+        work_title: "meditative endgame"
+        created_at: "2026-12-28"
+        now_year: 2026
+        trust_domain: .Private
+    })
+    assert tiny_jotting.disposition == .Archive
+    assert tiny_jotting.reason == .FragmentTooShort
 }

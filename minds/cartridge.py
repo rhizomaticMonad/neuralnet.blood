@@ -287,7 +287,7 @@ class PrivacyDiodeError(PermissionError):
 
 
 def infer_work_genre(work_title: str, explicit_genre: Optional[str] = None, preserve_linebreaks: bool = False) -> str:
-    if explicit_genre and explicit_genre in ("essay", "fiction", "poetry", "sacred", "voice_note"):
+    if explicit_genre and explicit_genre in ("essay", "fiction", "poetry", "sacred", "voice_note", "kernel"):
         return explicit_genre
     low = work_title.lower()
     if any(h in low for h in FICTION_TITLE_HINTS):
@@ -1579,12 +1579,12 @@ def retrieve_witnesses(
         if overlap_ratio < min_score_ratio and bm25_mag < 2.2:
             continue
 
-        # Genre weighting: non-fiction essays/voice_notes lead; sacred/poetry neutral; fiction penalized
-        genre_mult = 1.0 if genre in ("essay", "voice_note") else (0.95 if genre in ("sacred", "poetry") else 0.45)
+        # Genre weighting: non-fiction essays/voice_notes/kernels lead; sacred/poetry neutral; fiction penalized
+        genre_mult = 1.0 if genre in ("essay", "voice_note", "kernel") else (0.95 if genre in ("sacred", "poetry") else 0.45)
 
-        # Smooth temporal recency boost for personal voice notes (2026 > 2021)
+        # Smooth temporal recency boost for personal voice notes & distilled kernels (2026 > 2021)
         recency_mult = 1.0
-        if genre == "voice_note" and len(created_at) >= 4 and created_at[:4].isdigit():
+        if genre in ("voice_note", "kernel") and len(created_at) >= 4 and created_at[:4].isdigit():
             age_years = max(0, now_year - int(created_at[:4]))
             recency_mult = 1.0 + 0.25 / (1.0 + 0.5 * age_years)
 

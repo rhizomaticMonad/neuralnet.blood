@@ -47,7 +47,7 @@ SPEC_DOC_MARKERS: Tuple[str, ...] = (
 )
 
 CHATBOT_ECHO_MARKERS: Tuple[str, ...] = (
-    "as an ai", "language model", "not aware of any context",
+    "as an ai", "as a large language model", "i am a large language model", "not aware of any context",
     "i don't have access to", "i cannot browse", "my other services",
     "my knowledge cutoff", "how can i help", "how can i assist",
     "how else i may help", "anything specific you'd like help with",
@@ -222,7 +222,8 @@ def audit_passage(
                     "unique_word_ratio": 0.0,
                 }
 
-    is_aphoristic = is_public or lo_genre in {"poetry", "sacred"}
+    is_kernel = lo_genre == "kernel"
+    is_aphoristic = is_public or lo_genre in {"poetry", "sacred"} or is_kernel
     if not is_aphoristic and n_words < 15:
         return {
             "disposition": "QUARANTINED",
@@ -234,7 +235,18 @@ def audit_passage(
             "tension_hits": 0,
             "unique_word_ratio": 0.0,
         }
-    if is_aphoristic and n_words < 8:
+    if is_kernel and n_words < 5:
+        return {
+            "disposition": "ARCHIVE",
+            "reason": "FRAGMENT_TOO_SHORT",
+            "reason_label": REASON_LABELS["FRAGMENT_TOO_SHORT"],
+            "trigger": "<5 words",
+            "score": 0.0,
+            "word_count": n_words,
+            "tension_hits": 0,
+            "unique_word_ratio": 0.0,
+        }
+    if is_aphoristic and not is_kernel and n_words < 8:
         return {
             "disposition": "ARCHIVE",
             "reason": "FRAGMENT_TOO_SHORT",
