@@ -154,6 +154,15 @@ No.
 - **What it is NOT:** A 4B model is not GPT-5 or a Frontier coding/math oracle. It can still misread dates if retrieval isn't date-indexed, or make mistakes on dense multi-step reasoning.
 - **Why that isn't a dead end:** A 16 GB laptop running 4B is the *floor*, not the ceiling. Copy the exact same `.mind` file onto a 36 GB or 64 GB laptop running a 14B–32B local model (or next year's open weights) and re-bake Pocket B in minutes—the exact same archive gets dramatically smarter automatically.
 
+### "How many `.mind` cartridges can one base model support—and does it depend on parameter count (4B vs 14B vs 32B)?"
+- **Total library on disk: virtually unlimited.** The base model never "fills up" or gets confused because its weights stay frozen and only the active mind's LoRA is turned on (`scale=1.0`, every other adapter `0.0`) per request. You can keep 10, 100, or 1,000 `.mind` files on an SSD without degrading quality.
+- **Mounted in RAM at once (instant 0 ms hot-swap): bounded by free RAM, not "brain capacity."**
+  - **`4B` Console (`~2.3 GB` base + `~32 MB` per LoRA):** On a **16 GB laptop**, you can easily keep **50–100+ minds** mounted simultaneously in RAM.
+  - **`14B` Console (`~9 GB` base + `~65–90 MB` per LoRA):** On a **36 GB Mac**, still **100+ minds** mounted at once.
+  - **`32B` Console (`~18–20 GB` base + `~100–140 MB` per LoRA):** On a **64 GB Mac**, still **100+ minds** mounted at once.
+- **What billions of parameters *actually* govern:** Larger base models don't hold "more minds"—they give *each individual mind* deeper reasoning, subtler nuance, and stronger multi-passage synthesis (while requiring more RAM for both the base weights and each LoRA).
+- **At a Roundtable:** In **Sequential Roundtable** (each mind speaks at 100% on its own turn), there is zero cross-bleed regardless of table size (practically 2–6 voices for readability). Only *simultaneous weight blending* (merging voices into one reply) caps around 2–4 minds before styles muddy together.
+
 ### "What about prompt injection if I share a public `.mind` file?"
 A LoRA-tuned model can still be talked into weird phrasing by adversarial prompts—never pretend weights alone are a security firewall. Real safety comes from **hard architectural walls**:
 1. **Zero network capability** on private ingestion (Blood Data Diode),

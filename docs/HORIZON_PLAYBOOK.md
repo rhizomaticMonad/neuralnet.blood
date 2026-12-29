@@ -100,6 +100,28 @@ Software SaaS sells a rented chatbot widget. Chronomancer sells **authored clari
 
 ## 3. The Craft Operating System (How to Scale Bespoke Quality Without Burnout)
 
+### The 5-Step Client Mastering Workflow (Permanent `CORE` vs. Hardware-Fitted `Voice`)
+
+Every bespoke commission follows one strict physical boundary: **Memory + curated `CORE` passages are permanent plain text (model-independent forever)**, while the **Voice Adapter (LoRA)** is custom-fitted to whichever open base model matches the client's hardware.
+
+```text
+  ALL RAW WORDS (Memory / Pocket A — permanent SQLite, 0 bytes deleted)
+        │  [Step 1–2: Custom Hygiene + Human Gavel]
+        ▼
+  CORE PASSAGES (Still plain text — PERMANENT, works with ANY model!)
+        │  [Step 3–4: Bake LoRA for client's hardware & base model]
+        ▼
+  VOICE ADAPTER (Pocket B LoRA — MODEL-SPECIFIC, re-baked when hardware/models upgrade)
+```
+
+| Step | Stage | What Happens | What Is Custom Per Client | Deliverable |
+|---|---|---|---|---|
+| **1** | **Intake (Memory)** | Ingest essays, books, Obsidian notes, or Voice Memos locally in pure Blood (`0` `.Net` cap). `0` raw words deleted. | Custom extraction for messy real-world sources (audio, Google Docs, Substack, PDFs, old journals) + consent screening. | Raw `.mind` (full searchable **Memory**). |
+| **2** | **Carve Out `CORE` (Curation)** | Run the close-reading hygiene auditor, then sit with the client in the offline **Trace Inspector** (`Core \| Archive \| Quarantine`). | **Domain-specific filter & spine** — e.g., food notes aren't "errands" for a chef, and code notes aren't all "noise" for a technical founder — plus choosing which blind spots the mirror should challenge. | **Basted `.mind`** (`CORE` locked in `.curation.json` — live-tested *before* any training). |
+| **3** | **Match Hardware (Console)** | Inspect the machine the client already owns and pick the right open base model. | **16 GB laptop** → `4B` Console (`~2.3 GB` + `~32 MB` LoRA).<br>**36–64 GB Mac** → `14B` or `32B` Console (`~9–20 GB` + `~65–140 MB` LoRA). | Chosen Apache-2.0 Console matched to *their* desk. |
+| **4** | **Bake & Verify Voice (LoRA)** | Run `train_personal.py` locally strictly on approved `CORE` passages (Reverse-Q + Sibling RAFT + Stage-2 SimPO) and pack the LoRA into `.mind`. | Rank/schedule tuning, blind A/B voice fidelity check, and Witness Gate verification (`0` forged quotes, `0` *"As an AI..."* refusals). | Finished sovereign `.mind` + SHA-256 **Mastering & Provenance Audit Sheet**, installed offline (Airplane Mode verified). |
+| **5** | **Re-Master Over Time** | Quarterly/annual refresh—or whenever the client upgrades hardware or a smarter open base model drops. | Fold in new `CORE`, prune outgrown loops, and re-bake **only** the Voice LoRA onto the new base model in minutes while 100% of old Memory stays untouched. | Updated `v2`/`v3` `.mind` + signed Archive Extract. |
+
 Borrowed directly from four centuries-old high-trust craft industries:
 
 1. **The 3-Tier Atelier + Hard Mastering Intake Firewall (Audio Mastering & Savile Row):**
