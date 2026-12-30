@@ -571,6 +571,76 @@ priv fn run_spinor_bench(opt_steps: u64) needs { std.sys.Stdio } fails { std.sys
     }
 }
 
+@derive(std.Json)
+priv struct StudioWitnessJson {
+    urn: str
+    work: str
+    section: str
+    para_idx: u64
+    created_at: str
+    text: str
+    full_text: str
+    score: f64
+    poincare_dist: f64
+    witness_purity: f64
+    chiral_tension: f64
+    role: str
+}
+
+@derive(std.Json)
+priv struct StudioRetrieveJson {
+    engine: str
+    abstain: bool
+    cockpit_state: str
+    query_purity: f64
+    conformal_lambda: f64
+    witnesses: Vec<StudioWitnessJson>
+}
+
+@derive(std.Json)
+priv struct StudioRouteRowJson {
+    mind_id: str
+    prob: f64
+    poincare_dist: f64
+    mind_purity: f64
+    lexical_sig: f64
+}
+
+@derive(std.Json)
+priv struct StudioRouteJson {
+    engine: str
+    best_a: str
+    best_b: str
+    dialectical_utility: f64
+    chiral_im: f64
+    routes: Vec<StudioRouteRowJson>
+}
+
+priv fn push_unique_studio_witness(
+    mut out: Vec<StudioWitnessJson>
+    mut seen: Set<str>
+    h: PoincareWitnessHit
+    role: str
+    tension: f64
+) {
+    if seen.contains(h.urn) { return }
+    let _ = seen.insert(h.urn.clone())
+    out.push(StudioWitnessJson {
+        urn: h.urn.clone()
+        work: h.work_title.clone()
+        section: h.section.clone()
+        para_idx: h.para_idx
+        created_at: h.created_at.clone()
+        text: h.text.clone()
+        full_text: h.text.clone()
+        score: h.combined_score
+        poincare_dist: h.poincare_dist
+        witness_purity: h.witness_purity
+        chiral_tension: tension
+        role: role.clone()
+    })
+}
+
 priv fn run_mind_cli(args: [str]) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, MindError, PeftMlxError, SpinorLoraError, VonNeumannError, TensorError, std.Malformed, std.Overflow } {
     if args.len < 2 {
         std.sys.Stdio.write_out(
@@ -890,6 +960,61 @@ neuralnet.blood — Native Spinor-Chronomancer & GLN-Primitives Mind CLI (`caps`
         std.sys.Stdio.write_out(
             "  Status         : ${v.status}\n  Challenge SHA  : ${v.challenge_sha256}\n  Verified DAG   : ${v.shards_checked} stratified shards | ${v.steps_checked} proof steps | ${v.theorems_verified} target theorems\n  Detail         : ${v.detail}\n"
         )?
+    } else if verb == "studio-retrieve" && args.len >= 4 {
+        let bar_p: bool = args.len >= 5 && (args[4] == "1" || args[4] == "true")
+        let lex_p: str = if args.len >= 6 { args[5].clone() } else { default_lexicon_path() }
+        let lex: BloodSpinorLexicon = BloodSpinorLexicon.load_sqlite(lex_p)?
+        let qrep: PoincareQueryReport = query_poincare_mind(args[2], args[3], lex, 12, false)?
+        let wits: Vec<StudioWitnessJson> = []
+        let seen: Set<str> = Set.new()
+        let eng: str = if bar_p { "pure-blood-chiral-su2-bar-plugta" } else { "pure-blood-poincare-llb" }
+        if !qrep.abstain {
+            if bar_p {
+                let doublets: Vec<BarPlugtaDoublet> = retrieve_bar_plugta_doublets_blood(args[2], args[3], lex, 3, false)?
+                for d in doublets {
+                    push_unique_studio_witness(mut wits, mut seen, d.thesis, "THESIS", 0.0)
+                    push_unique_studio_witness(mut wits, mut seen, d.counter_witness, "CHIRAL_COUNTER", d.chiral_tension)
+                }
+            }
+            for h in qrep.hits {
+                if wits.len() >= 12 { break }
+                push_unique_studio_witness(mut wits, mut seen, h, "THESIS", 0.0)
+            }
+        }
+        let payload: StudioRetrieveJson = StudioRetrieveJson {
+            engine: eng
+            abstain: qrep.abstain
+            cockpit_state: qrep.cockpit_state
+            query_purity: qrep.query_purity
+            conformal_lambda: qrep.conformal_lambda
+            witnesses: move wits
+        }
+        std.sys.Stdio.write_out("${std.json.encode(payload)}\n")?
+    } else if verb == "studio-route" && args.len >= 4 {
+        let q: str = args[2]
+        let paths: Vec<str> = []
+        for i in 3..args.len { paths.push(args[i].clone()) }
+        let lex: BloodSpinorLexicon = BloodSpinorLexicon.load_sqlite(default_lexicon_path())?
+        let rep: ChiralRoundtableReport = route_chiral_roundtable_blood(q, paths.view_of(), lex, 0.45)?
+        let rows_j: Vec<StudioRouteRowJson> = Vec.with_capacity(rep.individual_routes.len())
+        for r in rep.individual_routes {
+            rows_j.push(StudioRouteRowJson {
+                mind_id: r.mind_id.clone()
+                prob: r.prob
+                poincare_dist: r.poincare_dist
+                mind_purity: r.mind_purity
+                lexical_sig: r.lexical_sig
+            })
+        }
+        let payload: StudioRouteJson = StudioRouteJson {
+            engine: "pure-blood-poincare-chiral-su2-roundtable"
+            best_a: rep.best_pair.mind_a.clone()
+            best_b: rep.best_pair.mind_b.clone()
+            dialectical_utility: rep.best_pair.dialectical_utility
+            chiral_im: rep.best_pair.povm_chiral_im
+            routes: move rows_j
+        }
+        std.sys.Stdio.write_out("${std.json.encode(payload)}\n")?
     } else {
         std.sys.Stdio.eprintln("unknown or incomplete `mind` subcommand: $verb")
     }

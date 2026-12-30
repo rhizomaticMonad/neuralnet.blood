@@ -1074,9 +1074,14 @@ pub fn route_chiral_roundtable_blood(
         } else {
             let tau: f64 = if temperature > 0.08 { temperature } else { 0.08 }
             let max_l: f64 = -1.0e9
-            for r in mut routes {
-                let l: f64 = ((r.combined - mean_c) / sd_c) / tau
-                r.prob = l
+            for idx in 0..routes.len() {
+                let z: f64 = (routes[idx].combined - mean_c) / sd_c
+                // Topic-survival operator `K_i in (0, 1]` combines absolute hyperbolic proximity
+                // with standardized table relevance so off-topic passengers cannot hitchhike!
+                let z_surv: f64 = 1.0 / (1.0 + std.f64.exp(-1.65 * (z + 0.25)))
+                mind_topics[idx] = std.f64.clamp(mind_topics[idx] * z_surv, 0.005, 1.0)
+                let l: f64 = z / tau
+                routes[idx].prob = l
                 if l > max_l { max_l = l }
             }
             let sum_e: f64 = 0.0
@@ -1096,6 +1101,7 @@ pub fn route_chiral_roundtable_blood(
         for b in (a + 1)..n_m {
             let ka: f64 = mind_topics[a]
             let kb: f64 = mind_topics[b]
+            let joint_k: f64 = std.f64.sqrt(ka * kb)
             let cos_st: f64 = spinor_dot(mind_stances[a].view_of(), mind_stances[b].view_of())
             let j_st: f64 = std.f64.abs(spinor_chiral_j_inner(mind_stances[a].view_of(), mind_stances[b].view_of()))
             let anti_bonus: f64 = 0.5 * std.f64.max(0.0, -cos_st)
@@ -1110,9 +1116,10 @@ pub fn route_chiral_roundtable_blood(
             )
             let tr_w: f64 = w_ab.h11 + w_ab.h22
             let im_w: f64 = std.f64.abs(w_ab.im12)
-            // Penalize colinear echo-chamber twins (cos_st > 0.70) while rewarding topic-gated chiral quadrature!
+            // Penalize colinear echo-chamber twins (cos_st > 0.70) while gating trace by `joint_k`
+            // so BOTH seated thinkers must survive topic gating (`K^{1/2} H K^{1/2}`)!
             let echo_pen: f64 = if cos_st > 0.70 { 0.45 * (cos_st - 0.70) * tr_w } else { 0.0 }
-            let util: f64 = 0.45 * tr_w + 1.35 * im_w - echo_pen
+            let util: f64 = 0.45 * joint_k * tr_w + 1.35 * im_w - echo_pen
 
             pairs.push(ChiralRoundtablePair {
                 mind_a: mind_ids[a].clone()

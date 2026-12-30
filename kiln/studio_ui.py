@@ -24,8 +24,10 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import re
 import sqlite3
+import subprocess
 import sys
 import time
 import urllib.error
@@ -99,6 +101,142 @@ def get_muted_urns(mind_path: Path) -> Set[str]:
         for item in rep.get("items") or []
         if item.get("effective_disposition") == "QUARANTINED"
     }
+
+
+def _blood_engine_bin() -> Optional[Path]:
+    env_p = os.environ.get("CHRONOMANCER_BLOOD_BIN", "").strip()
+    cands = [Path(env_p)] if env_p else []
+    cands.append(Path.home() / ".chronomancer" / "bin" / "neuralnet-blood")
+    for p in cands:
+        if p.is_file() and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def retrieve_desk_witnesses(
+    mind_path: Path,
+    ret_query: str,
+    bar_plugta: bool,
+    muted: Set[str],
+    limit: int = 5,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Single authoritative Desk retrieval owner:
+      - Uses compiled Pure-Blood Poincare-LLB (`bar_plugta=False`) or Chiral SU(2)
+        *Bar Plugta* Thesis + Counter-Witness Doublets (`bar_plugta=True`) +
+        Conformal Boundary-Horizon Abstention when `~/.chronomancer/bin/neuralnet-blood` exists.
+      - Falls back cleanly to stdlib `retrieve_witnesses` otherwise.
+    """
+    blood_bin = _blood_engine_bin()
+    lex_p = Path.home() / ".chronomancer" / "models" / "semantic_lexicon.sqlite"
+    if blood_bin is not None and lex_p.is_file():
+        try:
+            resolved_mind = str(Path(mind_path).resolve())
+            resolved_lex = str(lex_p.resolve())
+            proc = subprocess.run(
+                [str(blood_bin), "mind", "studio-retrieve", resolved_mind, ret_query, "1" if bar_plugta else "0", resolved_lex],
+                capture_output=True,
+                text=True,
+                timeout=8.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                obj = json.loads(proc.stdout.strip())
+                meta = {
+                    "retrieval_engine": obj.get("engine", "pure-blood-poincare-llb"),
+                    "abstain_horizon": bool(obj.get("abstain", False)),
+                    "query_purity": round(float(obj.get("query_purity", 0.0)), 4),
+                    "conformal_lambda": round(float(obj.get("conformal_lambda", 1.0)), 2),
+                }
+                if meta["abstain_horizon"]:
+                    return [], meta
+                raw_wits = obj.get("witnesses") or []
+                filtered: List[Dict[str, Any]] = []
+                for w in raw_wits:
+                    if w.get("urn") in muted:
+                        continue
+                    enriched = dict(w)
+                    enriched.setdefault("para", str(w.get("para_idx", "")))
+                    enriched.setdefault("retrieval_mode", meta["retrieval_engine"])
+                    filtered.append(enriched)
+                    if len(filtered) >= limit:
+                        break
+                if filtered:
+                    return filtered, meta
+        except Exception:
+            pass
+
+    raw_wits = retrieve_witnesses(mind_path, ret_query, limit=max(18, limit * 3), allow_fiction=False)
+    wits = [w for w in raw_wits if w.get("urn") not in muted][:limit]
+    return wits, {"retrieval_engine": "python-rrf-fallback", "abstain_horizon": False}
+
+
+def route_desk_roundtable(
+    ret_query: str,
+    minds: Dict[str, Dict[str, Any]],
+) -> Tuple[List[str], List[Dict[str, Any]]]:
+    """
+    Single authoritative Roundtable router owner:
+      - Uses Pure-Blood Poincare-LLB + Chiral SU(2) POVM Dialectical Roundtable when available
+        (seating true dialectical pairs instead of redundant colinear echoes!).
+      - Falls back cleanly to `route_across_minds_zero_ram` otherwise.
+    """
+    blood_bin = _blood_engine_bin()
+    lex_p = Path.home() / ".chronomancer" / "models" / "semantic_lexicon.sqlite"
+    if blood_bin is not None and lex_p.is_file():
+        try:
+            ordered_ids = list(minds.keys())
+            paths = [str(Path(minds[m]["path"]).resolve()) for m in ordered_ids]
+            proc = subprocess.run(
+                [str(blood_bin), "mind", "studio-route", ret_query, *paths],
+                capture_output=True,
+                text=True,
+                timeout=8.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                obj = json.loads(proc.stdout.strip())
+                best_a = str(obj.get("best_a", ""))
+                best_b = str(obj.get("best_b", ""))
+                speakers = [m for m in (best_a, best_b) if m in minds]
+                if len(speakers) == 2:
+                    spk_set = set(speakers)
+                    routing_list: List[Dict[str, Any]] = []
+                    for r in obj.get("routes") or []:
+                        mid = str(r.get("mind_id", ""))
+                        if mid in minds:
+                            routing_list.append({
+                                "mind_id": mid,
+                                "display_name": minds[mid]["display_name"],
+                                "prob": round(float(r.get("prob", 0.0)), 4),
+                                "picked": mid in spk_set,
+                                "poincare_dist": round(float(r.get("poincare_dist", 0.0)), 3),
+                                "mind_purity": round(float(r.get("mind_purity", 0.0)), 4),
+                                "dialectical_utility": round(float(obj.get("dialectical_utility", 0.0)), 4),
+                                "chiral_im": round(float(obj.get("chiral_im", 0.0)), 4),
+                                "engine": obj.get("engine", "pure-blood-poincare-chiral-su2-roundtable"),
+                            })
+                    return speakers, routing_list
+        except Exception:
+            pass
+
+    mind_sources = {mid: Path(m["path"]) for mid, m in minds.items()}
+    voice_profiles = {mid: f"{m.get('tradition', '')} {m.get('voice_notes', '')}" for mid, m in minds.items()}
+    ranked = route_across_minds_zero_ram(ret_query, mind_sources, voice_profiles=voice_profiles, temperature=0.55)
+    speakers = [mid for mid, _prob, _det in ranked[:2] if mid in minds]
+    spk_set = set(speakers)
+    routing_list = [
+        {
+            "mind_id": mid,
+            "display_name": minds[mid]["display_name"],
+            "prob": round(float(prob), 4),
+            "picked": mid in spk_set,
+            **det,
+        }
+        for mid, prob, det in ranked
+        if mid in minds
+    ]
+    return speakers, routing_list
 
 
 def discover_minds(minds_dir: Path) -> Dict[str, Dict[str, Any]]:
@@ -469,13 +607,16 @@ def build_mind_prompts(
         base = (
             f"You are speaking as {info['display_name']}. "
             "For open philosophical or personal questions, speak directly in your authentic voice without meta-commentary "
-            "like 'the archive passages do not contain...'. "
+            "like 'the archive passages do not contain...', and never wrap your own speech in quotation marks (reserve double quotes "
+            "strictly for exact verbatim phrases copied word-for-word from [1]..[N]). "
             "Only abstain when asked for a specific person, date, event, or count that is absent from [1]..[N].\n\n"
             + evidence_rule
         )
     if bar_plugta:
         base += (
-            "\n\nBAR PLUGTA: Challenge the speaker's strongest hidden premise and name the sharpest blind spot first."
+            "\n\nBAR PLUGTA (CHIRAL DIALECTIC): Challenge the speaker's strongest hidden premise and name their sharpest "
+            "blind spot first. Weave the tension between the Thesis and Counter-Witness passages below into one razor-sharp response "
+            "rather than smoothing it over."
         )
     if prior_council_turns:
         prior_txt = "\n".join(f"- {speaker}: {reply}" for speaker, reply in prior_council_turns)
@@ -486,6 +627,11 @@ def build_mind_prompts(
         def _fmt_w(idx: int, w: Dict[str, Any]) -> str:
             when = str(w.get("created_at") or "").strip()
             lbl = f"{when} · {w['work']}" if when else f"{w['work']}, {w['section']}"
+            role = str(w.get("role") or "").strip().upper()
+            if bar_plugta and role == "CHIRAL_COUNTER":
+                lbl = f"{lbl} — Counter-Witness"
+            elif bar_plugta and role == "THESIS":
+                lbl = f"{lbl} — Thesis"
             return f"[{idx}] ({lbl}): \"{w['text']}\""
         cited = "\n".join(_fmt_w(i, w) for i, w in enumerate(witnesses, 1))
         witness_block = f"Today is {today_str}. Retrieved archive passages (cite ONLY from these):\n{cited}"
@@ -2462,7 +2608,7 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 req_obj = json.loads(self.rfile.read(length).decode("utf-8"))
-                prompt = str(req_obj.get("prompt", "")).strip()
+                prompt = str(req_obj.get("prompt") or req_obj.get("question") or req_obj.get("query") or "").strip()
                 history = req_obj.get("history") if isinstance(req_obj.get("history"), list) else []
                 mode = str(req_obj.get("mode", "solo"))
                 mind_id = str(req_obj.get("mind_id", ""))
@@ -2480,24 +2626,7 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                 pushback = is_pushback_prompt(prompt)
                 routing_list: List[Dict[str, Any]] = []
                 if mode == "roundtable" and len(minds) >= 2:
-                    mind_sources = {mid: Path(m["path"]) for mid, m in minds.items()}
-                    voice_profiles = {
-                        mid: f"{m.get('tradition', '')} {m.get('voice_notes', '')}" for mid, m in minds.items()
-                    }
-                    ranked = route_across_minds_zero_ram(
-                        ret_query, mind_sources, voice_profiles=voice_profiles, temperature=0.55
-                    )
-                    speakers = [mid for mid, _prob, _det in ranked[:2] if mid in minds]
-                    spk_set = set(speakers)
-                    for mid, prob, det in ranked:
-                        if mid in minds:
-                            routing_list.append({
-                                "mind_id": mid,
-                                "display_name": minds[mid]["display_name"],
-                                "prob": round(float(prob), 4),
-                                "picked": mid in spk_set,
-                                **det,
-                            })
+                    speakers, routing_list = route_desk_roundtable(ret_query, minds)
                 else:
                     speakers = [mind_id if mind_id in minds else next(iter(minds.keys()))]
 
@@ -2522,13 +2651,13 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                             mpath = Path(info["path"])
                             t_ret0 = time.perf_counter()
                             muted_count = 0
+                            ret_meta: Dict[str, Any] = {}
                             if raw_weights:
                                 wits = []
                             else:
                                 muted = get_muted_urns(mpath)
                                 muted_count = len(muted)
-                                raw_wits = retrieve_witnesses(mpath, ret_query, limit=18, allow_fiction=False)
-                                wits = [w for w in raw_wits if w.get("urn") not in muted][:5]
+                                wits, ret_meta = retrieve_desk_witnesses(mpath, ret_query, bar_plugta, muted, limit=5)
                             retrieval_ms = round((time.perf_counter() - t_ret0) * 1000.0, 1)
                             sys_p, wit_blk, temp = build_mind_prompts(
                                 info, wits, clearness, bar_plugta, raw_weights=raw_weights, prior_council_turns=prior_s
@@ -2559,6 +2688,7 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                                 "temperature": temp,
                                 "quarantined_history": q_n,
                                 "pushback_detected": pushback,
+                                **ret_meta,
                             }
                             _emit({
                                 "type": "turn_start",
@@ -2609,13 +2739,13 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                     mpath = Path(info["path"])
                     t_ret0 = time.perf_counter()
                     muted_count = 0
+                    ret_meta = {}
                     if raw_weights:
                         wits = []
                     else:
                         muted = get_muted_urns(mpath)
                         muted_count = len(muted)
-                        raw_wits = retrieve_witnesses(mpath, ret_query, limit=18, allow_fiction=False)
-                        wits = [w for w in raw_wits if w.get("urn") not in muted][:5]
+                        wits, ret_meta = retrieve_desk_witnesses(mpath, ret_query, bar_plugta, muted, limit=5)
                     retrieval_ms = round((time.perf_counter() - t_ret0) * 1000.0, 1)
                     sys_p, wit_blk, temp = build_mind_prompts(
                         info, wits, clearness, bar_plugta, raw_weights=raw_weights, prior_council_turns=prior
@@ -2657,6 +2787,7 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                         "gen_ms": gen_ms,
                         "approx_tokens": approx_toks,
                         "tok_per_sec": tok_s,
+                        **ret_meta,
                     }
                     turns.append({
                         "mind_id": spk,

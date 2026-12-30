@@ -19,10 +19,24 @@ case "$cmd" in
   up)
     BASE_GGUF="${BASE_GGUF:-$CHRONO_HOME/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf}"
     MINDS_DIR="${MINDS_DIR:-$CHRONO_HOME/table_minds}"
-    LLAMA_BIN="${LLAMA_BIN:-$(command -v llama-server || echo "$HOME/.unsloth/llama.cpp/build/bin/llama-server")}"
-    if [ ! -x "$LLAMA_BIN" ]; then
+    if [ -z "${LLAMA_BIN:-}" ]; then
+      for cand in "$HOME/.local/opt/llama.cpp-b12600/llama-server" \
+                  "$HOME/.local/opt/llama.cpp-unsloth-b12588/llama-server" \
+                  "$HOME/.unsloth/llama.cpp/llama-server" \
+                  "$HOME/.unsloth/llama.cpp/build/bin/llama-server" \
+                  "$(command -v llama-server 2>/dev/null || true)"; do
+        if [ -n "$cand" ] && [ -x "$cand" ]; then LLAMA_BIN="$cand"; break; fi
+      done
+    fi
+    if [ -z "${LLAMA_BIN:-}" ] || [ ! -x "$LLAMA_BIN" ]; then
       echo "ERROR: llama-server not found. Install llama.cpp or set LLAMA_BIN=/path/to/llama-server" >&2
       exit 1
+    fi
+    BLOOD_ENGINE_BIN="$CHRONO_HOME/bin/neuralnet-blood"
+    if command -v blood >/dev/null 2>&1 && [ ! -x "$BLOOD_ENGINE_BIN" ]; then
+      mkdir -p "$CHRONO_HOME/bin"
+      echo "[chronomancer] Building native Pure-Blood Spinor/Poincare/Chiral-SU(2) engine -> $BLOOD_ENGINE_BIN..."
+      (cd "$ROOT/pkg/neuralnet" && blood build -o "$BLOOD_ENGINE_BIN")
     fi
     if [ ! -f "$BASE_GGUF" ]; then
       echo "ERROR: Base GGUF not found at $BASE_GGUF (set BASE_GGUF=...)" >&2
