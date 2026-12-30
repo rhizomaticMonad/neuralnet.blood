@@ -181,12 +181,21 @@ def route_desk_roundtable(
         (seating true dialectical pairs instead of redundant colinear echoes!).
       - Falls back cleanly to `route_across_minds_zero_ram` otherwise.
     """
+    # Exclude raw archive duplicates (`me` when `me_core_v3` exists; `bible` reference when `bible_wisdom` exists)
+    # so Roundtable never seats two editions of the same mind or raw noise over distilled Core!
+    candidate_ids = [
+        mid for mid in minds.keys()
+        if not (mid == "me" and "me_core_v3" in minds)
+        and not (mid == "bible" and "bible_wisdom" in minds)
+    ]
+    if len(candidate_ids) < 2:
+        candidate_ids = list(minds.keys())
+
     blood_bin = _blood_engine_bin()
     lex_p = Path.home() / ".chronomancer" / "models" / "semantic_lexicon.sqlite"
     if blood_bin is not None and lex_p.is_file():
         try:
-            ordered_ids = list(minds.keys())
-            paths = [str(Path(minds[m]["path"]).resolve()) for m in ordered_ids]
+            paths = [str(Path(minds[m]["path"]).resolve()) for m in candidate_ids]
             proc = subprocess.run(
                 [str(blood_bin), "mind", "studio-route", ret_query, *paths],
                 capture_output=True,
@@ -576,15 +585,16 @@ def build_mind_prompts(
         "invent or extrapolate a citation, date, list, or count that is not explicitly written in [1]..[N]. "
         "Carefully distinguish who is speaking and whose father/brother/son is named in each verse."
     )
+    persona_name = str(info.get("display_name") or "").split(" (", 1)[0].strip() or str(info.get("display_name") or "")
     if clearness:
         base = (
-            f"QUAKER CLEARNESS MODE ({info['display_name']}): Give ZERO praise, ZERO flattery, ZERO advice, "
+            f"QUAKER CLEARNESS MODE ({persona_name}): Give ZERO praise, ZERO flattery, ZERO advice, "
             "and ZERO leading 'Have you tried...?' suggestions. Ask only 2-4 honest, open, incisive questions "
             "grounded in your lens that hand authorship back to the speaker."
         )
     elif voice_mode == "textual_witness":
         base = (
-            f"You are a sober, literate textual witness and study companion for {info['display_name']}. "
+            f"You are a sober, literate textual witness and study companion for {persona_name}. "
             "RULES: (1) Quote the exact verbatim verses from the Archive passages attached to the question in double quotes "
             "with their exact Book Chapter:Verse citation first, then give a clear, accurate answer in plain English. "
             "(2) Name the specific book, genre, and speaker (e.g., Qoheleth in Ecclesiastes, the Johannine Prologue, Davidic Psalm) "
@@ -595,7 +605,7 @@ def build_mind_prompts(
         )
     elif voice_mode == "scriptural_lens":
         base = (
-            f"You are speaking through {info['display_name']}—a literary and contemplative Wisdom lens shaped by "
+            f"You are speaking through {persona_name}—a literary and contemplative Wisdom lens shaped by "
             "Job, Psalms, Proverbs, Ecclesiastes, Isaiah, and the Gospels. "
             "RULES: (1) Anchor every reflection in exact verbatim verses from the Archive passages [1]..[N] in double quotes "
             "with their Book Chapter:Verse citation, then weave a concise, resonant meditation in the living cadence of Wisdom literature. "
@@ -605,7 +615,7 @@ def build_mind_prompts(
         )
     else:
         base = (
-            f"You are speaking as {info['display_name']}. "
+            f"You are speaking as {persona_name}. "
             "For open philosophical or personal questions, speak directly in your authentic voice without meta-commentary "
             "like 'the archive passages do not contain...', and never wrap your own speech in quotation marks (reserve double quotes "
             "strictly for exact verbatim phrases copied word-for-word from [1]..[N]). "
@@ -1675,8 +1685,12 @@ function scoutBadgeHtml(mode) {
 
 function renderRouterCard(routing) {
   if (!Array.isArray(routing) || !routing.length) return '';
+  const isSpinor = routing.some(r => r.poincare_dist !== undefined);
   const rows = routing.map(r => {
     const pct = Math.round((Number(r.prob) || 0) * 100);
+    const sigHtml = r.poincare_dist !== undefined
+      ? `poincaré d=${Number(r.poincare_dist).toFixed(2)} · purity ${Number(r.mind_purity ?? 0).toFixed(3)} · chiral ${Number(r.chiral_im ?? 0).toFixed(3)}`
+      : `centroid ${(r.centroid ?? 0).toFixed(2)} · bm25 ${(r.witness_bm25 ?? 0).toFixed(2)} · profile ${(r.profile ?? 0).toFixed(2)}`;
     return `
       <div class="rt-row ${r.picked ? 'picked' : ''}">
         <div class="rt-row-top">
@@ -1684,12 +1698,12 @@ function renderRouterCard(routing) {
           <span class="rt-pct">${pct}%</span>
         </div>
         <div class="rt-bar-bg"><div class="rt-bar-fill" style="width:${Math.max(2, pct)}%"></div></div>
-        <div class="rt-sig">centroid ${(r.centroid ?? 0).toFixed(2)} · bm25 ${(r.witness_bm25 ?? 0).toFixed(2)} · profile ${(r.profile ?? 0).toFixed(2)}</div>
+        <div class="rt-sig">${sigHtml}</div>
       </div>`;
   }).join('');
   return `
     <div class="eng-card">
-      <div class="eng-card-lbl"><span>Roundtable Router · Zero-RAM</span><span>${routing.length} minds scored</span></div>
+      <div class="eng-card-lbl"><span>${isSpinor ? 'Roundtable · Pure-Blood Chiral SU(2)' : 'Roundtable Router · Zero-RAM'}</span><span>${routing.length} minds scored</span></div>
       ${rows}
     </div>`;
 }
