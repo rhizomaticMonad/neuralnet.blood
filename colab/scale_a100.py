@@ -288,16 +288,19 @@ def _gdn2_chunkwise(
     Shapes: q, k, v, alpha_raw, erase_raw, write_raw: [B, H, T, D]
     """
     bsz, n_heads, seq_len, d = q.shape
-    dtype = q.dtype
+    orig_dtype = q.dtype
+    tc_dtype = q.dtype if q.dtype in (torch.float16, torch.bfloat16) else torch.float32
     device = q.device
 
-    qf = q.float()
-    kf = F.normalize(k.float(), p=2, dim=-1, eps=1e-6)
-    vf = v.float()
-    af_raw = torch.sigmoid(alpha_raw.float())
-    log_a = F.logsigmoid(alpha_raw.float())
-    bf = 2.0 * torch.sigmoid(erase_raw.float())
-    uf = torch.sigmoid(write_raw.float()) * vf
+    qf = q.to(tc_dtype)
+    kf = F.normalize(k.float(), p=2, dim=-1, eps=1e-6).to(tc_dtype)
+    vf = v.to(tc_dtype)
+    # Per-head scalar Householder decay & erase gates (GDN-2 Eq. 3): 64x smaller WY system!
+    a_mean = alpha_raw.float().mean(dim=-1)
+    af_raw = torch.sigmoid(a_mean)
+    log_a = F.logsigmoid(a_mean)
+    bf = 2.0 * torch.sigmoid(erase_raw.float().mean(dim=-1))
+    uf = (torch.sigmoid(write_raw.float()) * v.float()).to(tc_dtype)
 
     c = min(chunk_size, max(1, seq_len))
     pad = (c - (seq_len % c)) % c
@@ -305,49 +308,47 @@ def _gdn2_chunkwise(
         qf = F.pad(qf, (0, 0, 0, pad))
         kf = F.pad(kf, (0, 0, 0, pad))
         vf = F.pad(vf, (0, 0, 0, pad))
-        af_raw = F.pad(af_raw, (0, 0, 0, pad), value=1.0)
-        log_a = F.pad(log_a, (0, 0, 0, pad))
-        bf = F.pad(bf, (0, 0, 0, pad))
         uf = F.pad(uf, (0, 0, 0, pad))
+        af_raw = F.pad(af_raw, (0, pad), value=1.0)
+        log_a = F.pad(log_a, (0, pad), value=0.0)
+        bf = F.pad(bf, (0, pad), value=0.0)
 
     n_chunks = (seq_len + pad) // c
 
     qc = qf.view(bsz, n_heads, n_chunks, c, d).permute(2, 0, 1, 3, 4).contiguous()
     kc = kf.view(bsz, n_heads, n_chunks, c, d).permute(2, 0, 1, 3, 4).contiguous()
-    vc = vf.view(bsz, n_heads, n_chunks, c, d).permute(2, 0, 1, 4, 3).contiguous()
-    ac_raw = af_raw.view(bsz, n_heads, n_chunks, c, d).permute(2, 0, 1, 4, 3).contiguous()
-    log_ac = log_a.view(bsz, n_heads, n_chunks, c, d).permute(2, 0, 1, 4, 3).contiguous()
-    bc = bf.view(bsz, n_heads, n_chunks, c, d).permute(2, 0, 1, 4, 3).contiguous()
-    uc = uf.view(bsz, n_heads, n_chunks, c, d).permute(2, 0, 1, 4, 3).contiguous()
+    vc = vf.view(bsz, n_heads, n_chunks, c, d).permute(2, 0, 1, 3, 4).contiguous()
+    uc = uf.view(bsz, n_heads, n_chunks, c, d).permute(2, 0, 1, 3, 4).contiguous()
+    ac_raw = af_raw.view(bsz, n_heads, n_chunks, c).permute(2, 0, 1, 3).contiguous()
+    log_ac = log_a.view(bsz, n_heads, n_chunks, c).permute(2, 0, 1, 3).contiguous()
+    bc = bf.view(bsz, n_heads, n_chunks, c).permute(2, 0, 1, 3).contiguous()
 
-    kk = torch.matmul(kc, kc.transpose(-1, -2))  # [N, B, H, C, C]
-    qk = torch.matmul(qc, kc.transpose(-1, -2))  # [N, B, H, C, C]
+    kk = torch.matmul(kc, kc.transpose(-1, -2))  # [N, B, H, C, C] Tensor-Core GEMM
+    qk = torch.matmul(qc, kc.transpose(-1, -2))  # [N, B, H, C, C] Tensor-Core GEMM
 
-    eye = torch.eye(c, device=device, dtype=torch.float32)
+    eye_c = torch.eye(c, device=device, dtype=tc_dtype)
     tril_inc = torch.tril(torch.ones((c, c), device=device, dtype=torch.bool), diagonal=0)
-    tril_strict = torch.tril(torch.ones((c, c), device=device, dtype=torch.bool), diagonal=-1)
+    tril_strict_tc = torch.tril(torch.ones((c, c), device=device, dtype=tc_dtype), diagonal=-1)
     tau = (
-        torch.sigmoid(thresh_param.float()).view(1, n_heads, 1, 1)
+        torch.sigmoid(thresh_param.float()).view(1, n_heads, 1)
         if thresh_param is not None
         else None
     )
 
-    state = torch.zeros(bsz, n_heads, d, d, device=device, dtype=torch.float32)
+    state = torch.zeros(bsz, n_heads, d, d, device=device, dtype=tc_dtype)
     y_chunks: List[torch.Tensor] = []
+    n_stages = max(1, int(math.ceil(math.log2(max(2, c)))))
 
     for n in range(n_chunks):
-        kn = kc[n]  # [B, H, C, D_k]
-        qn = qc[n]  # [B, H, C, D_k]
-        un = uc[n]  # [B, H, D_v, C]
-        bn = bc[n]  # [B, H, D_v, C]
+        kn = kc[n]  # [B, H, C, D]
+        qn = qc[n]  # [B, H, C, D]
+        un = uc[n]  # [B, H, C, D]
+        bn = bc[n]  # [B, H, C]
 
-        # KS: [B, H, C, D_k] @ [B, H, D_k, D_v] -> [B, H, D_v, C]
-        ks = torch.matmul(kn, state).transpose(-1, -2)
-
+        ks = torch.matmul(kn, state)  # [B, H, C, D]
         if tau is not None:
-            # Chunk-parallel predictive-coding surprise against crystallized chunk-start state!
-            diff = vc[n] - ks
-            surp = (diff * diff).mean(dim=-2, keepdim=True)  # [B, H, 1, C]
+            diff = (vc[n] - ks).float()
+            surp = (diff * diff).mean(dim=-1)
             g_gate = torch.sigmoid(6.0 * (surp - tau))
             a_eff = (1.0 - g_gate * (1.0 - ac_raw[n])).clamp(1e-5, 1.0)
             gn = torch.cumsum(torch.log(a_eff), dim=-1)
@@ -355,28 +356,31 @@ def _gdn2_chunkwise(
             gn = torch.cumsum(log_ac[n], dim=-1)
 
         gam_n = torch.exp(gn)
-        bgn = bn * gam_n
         g_diff = gn.unsqueeze(-1) - gn.unsqueeze(-2)
-        decay_inc = torch.exp(torch.where(tril_inc, g_diff, torch.zeros_like(g_diff))) * tril_inc.to(torch.float32)
-        decay_strict = decay_inc * tril_strict.to(torch.float32)
+        decay_inc = (
+            torch.exp(torch.where(tril_inc, g_diff, torch.zeros_like(g_diff))) * tril_inc.float()
+        ).to(tc_dtype)
+        decay_strict = decay_inc * tril_strict_tc
 
-        lhs_n = eye + bn.unsqueeze(-1) * decay_strict * kk[n].unsqueeze(-3)
-        a_intra_n = decay_inc * qk[n].unsqueeze(-3)
-        dend = torch.exp(gn[..., -1:] - gn)
-        gend = gam_n[..., -1]
+        # Exact nilpotent factored Neumann inverse (I - N)^{-1} = prod_{j=0}^{log2(C)-1} (I + N^{2^j})
+        n_cur = -(bn.to(tc_dtype).unsqueeze(-1) * decay_strict * kk[n])
+        inv_lhs = eye_c + n_cur
+        for _ in range(n_stages - 1):
+            n_cur = torch.matmul(n_cur, n_cur)
+            inv_lhs = torch.matmul(inv_lhs, eye_c + n_cur)
 
-        rhs = (un - bgn * ks).unsqueeze(-1)
-        delta = torch.linalg.solve_triangular(lhs_n, rhs, upper=False, unitriangular=True).squeeze(-1)
+        rhs_n = un - (bn * gam_n).to(tc_dtype).unsqueeze(-1) * ks
+        delta = torch.matmul(inv_lhs, rhs_n)
 
-        qs = torch.matmul(qn, state).transpose(-1, -2)
-        y_intra = torch.matmul(a_intra_n, delta.unsqueeze(-1)).squeeze(-1)
-        yn = (gam_n * qs + y_intra).transpose(-1, -2)
+        qs = torch.matmul(qn, state)
+        yn = gam_n.to(tc_dtype).unsqueeze(-1) * qs + torch.matmul(decay_inc * qk[n], delta)
         y_chunks.append(yn)
 
-        upd = torch.matmul(kn.transpose(-1, -2), (delta * dend).transpose(-1, -2))
-        state = state * gend.unsqueeze(-2) + upd
+        dend = torch.exp(gn[..., -1:] - gn).to(tc_dtype).unsqueeze(-1)
+        gend = gam_n[..., -1].to(tc_dtype).unsqueeze(-1).unsqueeze(-1)
+        state = state * gend + torch.matmul(kn.transpose(-1, -2), delta * dend)
 
-    return torch.cat(y_chunks, dim=2)[:, :, :seq_len, :].to(dtype)
+    return torch.cat(y_chunks, dim=2)[:, :, :seq_len, :].to(orig_dtype)
 
 
 def _surprise_gdn2_loop_impl(
@@ -454,7 +458,7 @@ def gdn2_recurrence(
         erase_raw,
         write_raw,
         thresh_param=thresh_param if use_surprise else None,
-        chunk_size=32,
+        chunk_size=64,
     )
 
 
@@ -623,7 +627,7 @@ class FrontierModel(nn.Module):
                         for blk in self.blocks:
                             s_cur = blk(s_cur, spinor_anchor=s_pre)
                 s_cur = s_cur.detach()
-            use_ckpt = self.training and tokens.is_cuda and (n_loops_eff * len(self.blocks) >= 12)
+            use_ckpt = self.training and tokens.is_cuda and (n_loops_eff * len(self.blocks) >= 32)
             for _ in range(n_loops_eff):
                 for blk in self.blocks:
                     if use_ckpt:
