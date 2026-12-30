@@ -1,0 +1,37 @@
+{
+  "schema_version": 2,
+  "mind_id": "hegel",
+  "mode": "lora_mind_expert",
+  "trust_domain": "PUBLIC",
+  "created_utc": "2026-12-30T13:09:36.971140+00:00",
+  "git_commit": "unknown",
+  "base_model": "Qwen/Qwen3-4B-Instruct-2507",
+  "corpus_sha256": "38fa437635ced1d0352d93d116f9a8ee8ae926d7a4fbf1ad75ae33e40fde4047",
+  "corpus_words": 376932,
+  "corpus_passages": 1817,
+  "cartridge_file": "hegel.mind",
+  "training": {
+    "seed": 2026,
+    "stage1_cpt_steps": 150,
+    "stage1_val_ppl_before": 12.13,
+    "stage1_val_ppl_after": 9.52,
+    "stage2_sft_steps": 30,
+    "stage2_sft_dialogues": 48,
+    "completion_only_sft": true,
+    "anchor_ratio": 0.1,
+    "lora_r": 8,
+    "lora_alpha": 16,
+    "lr": 0.0001,
+    "final_cpt_loss": 3.0212,
+    "final_sft_loss": 0.938
+  },
+  "eval": {
+    "golden_suite": "eval/golden_prompts.json",
+    "prompts_evaluated": 4,
+    "corporate_leaks_base_prompt": 0,
+    "corporate_leaks_base_rag": 0,
+    "corporate_leaks_expert_rag": 0,
+    "unverified_quotes_expert_rag": 0,
+    "report_path": "eval_blind_comparison.md"
+  }
+}

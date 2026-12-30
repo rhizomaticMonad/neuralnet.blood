@@ -1,0 +1,37 @@
+{
+  "schema_version": 2,
+  "mind_id": "leibniz",
+  "mode": "lora_mind_expert",
+  "trust_domain": "PUBLIC",
+  "created_utc": "2026-12-30T13:28:25.907396+00:00",
+  "git_commit": "unknown",
+  "base_model": "Qwen/Qwen3-4B-Instruct-2507",
+  "corpus_sha256": "60c6eb4bf1135994b5c14a73e1b3f4dd57a6fd0b93a581736da17a6dd3fb2783",
+  "corpus_words": 191525,
+  "corpus_passages": 912,
+  "cartridge_file": "leibniz.mind",
+  "training": {
+    "seed": 2026,
+    "stage1_cpt_steps": 150,
+    "stage1_val_ppl_before": 20.17,
+    "stage1_val_ppl_after": 14.22,
+    "stage2_sft_steps": 30,
+    "stage2_sft_dialogues": 48,
+    "completion_only_sft": true,
+    "anchor_ratio": 0.1,
+    "lora_r": 8,
+    "lora_alpha": 16,
+    "lr": 0.0001,
+    "final_cpt_loss": 2.865,
+    "final_sft_loss": 1.0253
+  },
+  "eval": {
+    "golden_suite": "eval/golden_prompts.json",
+    "prompts_evaluated": 4,
+    "corporate_leaks_base_prompt": 0,
+    "corporate_leaks_base_rag": 0,
+    "corporate_leaks_expert_rag": 0,
+    "unverified_quotes_expert_rag": 0,
+    "report_path": "eval_blind_comparison.md"
+  }
+}

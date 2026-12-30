@@ -1,0 +1,56 @@
+{
+  "schema_version": 2,
+  "kind": "sovereign_spinor_lm_a100",
+  "preset": "sovereign_125m",
+  "params": 82393441,
+  "created_utc": "2026-12-30T11:46:16.769021+00:00",
+  "public_minds": [
+    "nietzsche",
+    "marcus_aurelius",
+    "kant",
+    "hegel",
+    "leibniz",
+    "wittgenstein",
+    "taoism",
+    "zohar",
+    "jung",
+    "dubois",
+    "harper",
+    "keats",
+    "wilde",
+    "dhammapada",
+    "plato",
+    "spinoza",
+    "schopenhauer",
+    "seneca",
+    "epictetus",
+    "montaigne",
+    "emerson",
+    "thoreau",
+    "william_james",
+    "poincare",
+    "blake"
+  ],
+  "primary_words": 4813262,
+  "teacher_dialogues": 160,
+  "steps": 1200,
+  "val_by_loops": {
+    "R=1": {
+      "nll": 5.0425,
+      "ppl": 154.85
+    },
+    "R=2": {
+      "nll": 4.8788,
+      "ppl": 131.47
+    },
+    "R=4": {
+      "nll": 4.848,
+      "ppl": 127.49
+    },
+    "R=6": {
+      "nll": 4.8467,
+      "ppl": 127.31
+    }
+  },
+  "checkpoint": "spinor_lm.safetensors"
+}

@@ -701,13 +701,15 @@ def build_mind_prompts(
             f"You are speaking as {persona_name} in a live, natural conversation. "
             "Listen carefully to what was just said and answer the actual question directly, coherently, and concisely "
             "(usually 2-5 sentences unless asked to go deep). "
-            "When personal notes appear below, treat them as background memories you can draw on naturally if they fit—never "
+            "Use plain conversational punctuation (commas and periods, never em-dashes '—'). "
+            "When personal notes appear below, treat them as background memories you can draw on naturally if they fit; never "
             "force unrelated notes into your reply, never invent fake people/events, and never repeat phrases."
         )
     else:
         base = (
-            f"You are speaking as {persona_name}. "
-            "For open philosophical or personal questions, speak directly in your authentic voice without meta-commentary "
+            f"You are speaking in first person ('I', 'my') as {persona_name}; never refer to yourself in the third person. "
+            "For open philosophical or personal questions, speak directly in your authentic voice using clean classical punctuation "
+            "(commas, semicolons, colons, and periods; never use modern em-dashes '—'), without meta-commentary "
             "like 'the archive passages do not contain...', and never wrap your own speech in quotation marks (reserve double quotes "
             "strictly for exact verbatim phrases copied word-for-word from [1]..[N]). "
             "Only abstain when asked for a specific person, date, event, or count that is absent from [1]..[N].\n\n"

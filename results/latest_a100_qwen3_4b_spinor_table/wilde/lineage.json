@@ -1,0 +1,37 @@
+{
+  "schema_version": 2,
+  "mind_id": "wilde",
+  "mode": "lora_mind_expert",
+  "trust_domain": "PUBLIC",
+  "created_utc": "2026-12-30T08:23:25.776250+00:00",
+  "git_commit": "unknown",
+  "base_model": "Qwen/Qwen3-4B-Instruct-2507",
+  "corpus_sha256": "06e661b42a54f5e6effdb7cc9270b479f7e54271c6ec322b95eecb1d58c09ded",
+  "corpus_words": 91161,
+  "corpus_passages": 510,
+  "cartridge_file": "wilde.mind",
+  "training": {
+    "seed": 2026,
+    "stage1_cpt_steps": 150,
+    "stage1_val_ppl_before": 20.58,
+    "stage1_val_ppl_after": 13.45,
+    "stage2_sft_steps": 30,
+    "stage2_sft_dialogues": 48,
+    "completion_only_sft": true,
+    "anchor_ratio": 0.1,
+    "lora_r": 8,
+    "lora_alpha": 16,
+    "lr": 0.0001,
+    "final_cpt_loss": 2.0017,
+    "final_sft_loss": 0.9666
+  },
+  "eval": {
+    "golden_suite": "eval/golden_prompts.json",
+    "prompts_evaluated": 4,
+    "corporate_leaks_base_prompt": 0,
+    "corporate_leaks_base_rag": 0,
+    "corporate_leaks_expert_rag": 0,
+    "unverified_quotes_expert_rag": 0,
+    "report_path": "eval_blind_comparison.md"
+  }
+}

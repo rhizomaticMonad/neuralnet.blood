@@ -1,0 +1,37 @@
+{
+  "schema_version": 2,
+  "mind_id": "harper",
+  "mode": "lora_mind_expert",
+  "trust_domain": "PUBLIC",
+  "created_utc": "2026-12-30T07:47:32.238212+00:00",
+  "git_commit": "unknown",
+  "base_model": "Qwen/Qwen3-4B-Instruct-2507",
+  "corpus_sha256": "4677e4a082c1f186f6325ffd3f309736bf4c1d53aff05796c91f9a3a7ff75e96",
+  "corpus_words": 93179,
+  "corpus_passages": 2187,
+  "cartridge_file": "harper.mind",
+  "training": {
+    "seed": 2026,
+    "stage1_cpt_steps": 150,
+    "stage1_val_ppl_before": 23.41,
+    "stage1_val_ppl_after": 15.27,
+    "stage2_sft_steps": 30,
+    "stage2_sft_dialogues": 48,
+    "completion_only_sft": true,
+    "anchor_ratio": 0.1,
+    "lora_r": 8,
+    "lora_alpha": 16,
+    "lr": 0.0001,
+    "final_cpt_loss": 2.2698,
+    "final_sft_loss": 1.0413
+  },
+  "eval": {
+    "golden_suite": "eval/golden_prompts.json",
+    "prompts_evaluated": 4,
+    "corporate_leaks_base_prompt": 0,
+    "corporate_leaks_base_rag": 0,
+    "corporate_leaks_expert_rag": 0,
+    "unverified_quotes_expert_rag": 0,
+    "report_path": "eval_blind_comparison.md"
+  }
+}

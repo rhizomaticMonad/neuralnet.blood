@@ -1,0 +1,37 @@
+{
+  "schema_version": 2,
+  "mind_id": "marcus_aurelius",
+  "mode": "lora_mind_expert",
+  "trust_domain": "PUBLIC",
+  "created_utc": "2026-12-30T12:04:22.167761+00:00",
+  "git_commit": "unknown",
+  "base_model": "Qwen/Qwen3-4B-Instruct-2507",
+  "corpus_sha256": "8cfcab10b93deb3948e6fe63f9191abd13e5c5e3af04aecdc14ea6a9cd9e654b",
+  "corpus_words": 57422,
+  "corpus_passages": 412,
+  "cartridge_file": "marcus_aurelius.mind",
+  "training": {
+    "seed": 2026,
+    "stage1_cpt_steps": 139,
+    "stage1_val_ppl_before": 24.51,
+    "stage1_val_ppl_after": 12.07,
+    "stage2_sft_steps": 30,
+    "stage2_sft_dialogues": 48,
+    "completion_only_sft": true,
+    "anchor_ratio": 0.1,
+    "lora_r": 8,
+    "lora_alpha": 16,
+    "lr": 0.0001,
+    "final_cpt_loss": 2.3491,
+    "final_sft_loss": 1.69
+  },
+  "eval": {
+    "golden_suite": "eval/golden_prompts.json",
+    "prompts_evaluated": 4,
+    "corporate_leaks_base_prompt": 0,
+    "corporate_leaks_base_rag": 0,
+    "corporate_leaks_expert_rag": 0,
+    "unverified_quotes_expert_rag": 0,
+    "report_path": "eval_blind_comparison.md"
+  }
+}

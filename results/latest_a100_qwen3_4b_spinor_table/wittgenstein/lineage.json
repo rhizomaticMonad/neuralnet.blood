@@ -1,0 +1,37 @@
+{
+  "schema_version": 2,
+  "mind_id": "wittgenstein",
+  "mode": "lora_mind_expert",
+  "trust_domain": "PUBLIC",
+  "created_utc": "2026-12-30T12:34:04.649524+00:00",
+  "git_commit": "unknown",
+  "base_model": "Qwen/Qwen3-4B-Instruct-2507",
+  "corpus_sha256": "19c4939efcbb79b3cf1174369bcaafcd33a7a508919c2f527bfbf7bbde2cbbb9",
+  "corpus_words": 19999,
+  "corpus_passages": 833,
+  "cartridge_file": "wittgenstein.mind",
+  "training": {
+    "seed": 2026,
+    "stage1_cpt_steps": 48,
+    "stage1_val_ppl_before": 13.08,
+    "stage1_val_ppl_after": 8.6,
+    "stage2_sft_steps": 30,
+    "stage2_sft_dialogues": 48,
+    "completion_only_sft": true,
+    "anchor_ratio": 0.1,
+    "lora_r": 8,
+    "lora_alpha": 16,
+    "lr": 0.0001,
+    "final_cpt_loss": 2.2019,
+    "final_sft_loss": 0.9849
+  },
+  "eval": {
+    "golden_suite": "eval/golden_prompts.json",
+    "prompts_evaluated": 4,
+    "corporate_leaks_base_prompt": 0,
+    "corporate_leaks_base_rag": 0,
+    "corporate_leaks_expert_rag": 0,
+    "unverified_quotes_expert_rag": 0,
+    "report_path": "eval_blind_comparison.md"
+  }
+}
