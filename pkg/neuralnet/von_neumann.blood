@@ -1,0 +1,826 @@
+namespace neuralnet
+
+// ============================================================================
+// PURE-BLOOD VON NEUMANN CONTINUOUS GEOMETRY, HARDER-NARASIMHAN ARAKELOV CORE
+// DISTILLATION, AND IHARA-RIEMANN SPECTRAL ZETA MIND AUDITOR
+//
+// Directly inspired by the foundational axioms uncovered inside `constantterm/gln`:
+//   - `GaussianModel/Foundations/LinearAlgebra/Rank.lean`:
+//       Modular subspace lattice `L.Sub` with continuous normalized rank `rk(X) in [0, 1]`,
+//       exact kernel-image conservation `rk(X ⊓ ker f) + rk(X.map f) == rk(X)`,
+//       modular law `rk(X ⊔ Y) + rk(X ⊓ Y) == rk(X) + rk(Y)`,
+//       asymmetric entailment excess `exc(X, Y) = rk(X ⊔ Y) - rk(Y)` (`0 <=> X <= Y`),
+//       and 1-Lipschitz metric `dist(X, Y) = exc(X, Y) + exc(Y, X)`.
+//   - `GaussianModel/Foundations/Defs/TensorSubobjectAxioms.lean`:
+//       Disjoint-Site non-collapsing tensor product (`On S X -> On S^c Y -> rk(X x Y) = rk X * rk Y`),
+//       Arakelov degree `deg_D(X) = vol_D(X) - ht(X)`, and Harder-Narasimhan slope `deg_D(X) / rk(X)`.
+//   - `GaussianModel/Foundations/Defs/Code.lean` & `AnabelianGeometry/TeichmullerForms/Ihara`:
+//       Symmetric Sinkhorn-Hecke `d`-regular conceptual cover operator + Bass-Ihara Zeta
+//       determinant `det(I - u W + (d - 1) u^2 I)`: satisfies the Graph Riemann Hypothesis
+//       (`Re(s) == 1/2` for all nontrivial zeros) iff `|lambda_2| <= 2 sqrt(d - 1)` (Ramanujan!).
+// ============================================================================
+
+@derive(Show)
+pub enum VonNeumannError {
+    DimensionMismatch { op: str, expected: u64, got: u64 }
+    OverlappingSites { mask_a: u64, mask_b: u64 }
+    EmptyArchive { path: str }
+}
+
+/// Cyclic FP64 Jacobi symmetric eigensolver for dense `n x n` symmetric matrices `a_sym`.
+/// Overwrites `eigs_out[0..n]` with eigenvalues sorted in descending order and `vecs_out[0..n*n]`
+/// with the corresponding orthonormal eigenvectors as rows (`vecs_out[k * n + j]`).
+pub fn sym_jacobi_eigen_f64(
+    a_sym: [f64]
+    n: u64
+    max_sweeps: u64
+    mut eigs_out: [f64]
+    mut vecs_out: [f64]
+) fails { VonNeumannError } {
+    let nn: u64 = n * n
+    if a_sym.len() != nn || eigs_out.len() < n || vecs_out.len() < nn {
+        fail .DimensionMismatch { op: "sym_jacobi_eigen_f64", expected: nn, got: a_sym.len() }
+    }
+    if n == 0 { return }
+
+    let mat: Vec<f64> = Vec.with_capacity(nn)
+    for i in 0..nn {
+        mat.push(a_sym[i])
+        vecs_out[i] = 0.0
+    }
+    for d in 0..n {
+        vecs_out[d * n + d] = 1.0
+    }
+
+    for _ in 0..max_sweeps {
+        let max_off: f64 = 0.0
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let v: f64 = std.f64.abs(mat[p * n + q])
+                if v > max_off { max_off = v }
+            }
+        }
+        if max_off < 1.0e-13 { break }
+
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let apq: f64 = mat[p * n + q]
+                if std.f64.abs(apq) < 1.0e-14 { continue }
+                let app: f64 = mat[p * n + p]
+                let aqq: f64 = mat[q * n + q]
+                let tau: f64 = (aqq - app) / (2.0 * apq)
+                let t: f64 = if tau >= 0.0 {
+                    1.0 / (tau + std.f64.sqrt(1.0 + tau * tau))
+                } else {
+                    -1.0 / (-tau + std.f64.sqrt(1.0 + tau * tau))
+                }
+                let c: f64 = 1.0 / std.f64.sqrt(1.0 + t * t)
+                let s: f64 = t * c
+
+                mat[p * n + p] = app - t * apq
+                mat[q * n + q] = aqq + t * apq
+                mat[p * n + q] = 0.0
+                mat[q * n + p] = 0.0
+
+                for k in 0..n {
+                    if k != p && k != q {
+                        let akp: f64 = mat[k * n + p]
+                        let akq: f64 = mat[k * n + q]
+                        let nkp: f64 = c * akp - s * akq
+                        let nkq: f64 = s * akp + c * akq
+                        mat[k * n + p] = nkp
+                        mat[p * n + k] = nkp
+                        mat[k * n + q] = nkq
+                        mat[q * n + k] = nkq
+                    }
+                    // Rotate eigenvector rows `p` and `q`
+                    let vpk: f64 = vecs_out[p * n + k]
+                    let vqk: f64 = vecs_out[q * n + k]
+                    vecs_out[p * n + k] = c * vpk - s * vqk
+                    vecs_out[q * n + k] = s * vpk + c * vqk
+                }
+            }
+        }
+    }
+
+    for d in 0..n {
+        eigs_out[d] = mat[d * n + d]
+    }
+    // Sort descending by eigenvalue
+    for i in 0..n {
+        let best: u64 = i
+        for j in (i + 1)..n {
+            if eigs_out[j] > eigs_out[best] { best = j }
+        }
+        if best != i {
+            let tmp_e: f64 = eigs_out[i]
+            eigs_out[i] = eigs_out[best]
+            eigs_out[best] = tmp_e
+            for k in 0..n {
+                let tv: f64 = vecs_out[i * n + k]
+                vecs_out[i * n + k] = vecs_out[best * n + k]
+                vecs_out[best * n + k] = tv
+            }
+        }
+    }
+}
+
+/// Finite-dimensional **Von Neumann Continuous-Geometry Subobject** (`L.Sub` in `Rank.lean`):
+/// Stores a 2-pass re-orthogonalized basis `basis` (`rank_k x ambient_dim` orthonormal rows),
+/// `Site` support bitmask (`Sited L`), and Arakelov description complexity `height` (`ht(X) >= 0`).
+pub struct VonNeumannSubspace {
+    pub ambient_dim: u64
+    pub rank_k: u64
+    pub basis: Vec<f64>
+    pub site_mask: u64
+    pub height: f64
+}
+
+pub fn VonNeumannSubspace.bot(dim: u64) -> VonNeumannSubspace {
+    VonNeumannSubspace {
+        ambient_dim: dim
+        rank_k: 0
+        basis: []
+        site_mask: 0
+        height: 0.0
+    }
+}
+
+pub fn VonNeumannSubspace.top(dim: u64, site_mask: u64) -> VonNeumannSubspace {
+    let b: Vec<f64> = Vec.filled(dim * dim, 0.0)
+    for i in 0..dim { b[i * dim + i] = 1.0 }
+    VonNeumannSubspace {
+        ambient_dim: dim
+        rank_k: dim
+        basis: move b
+        site_mask
+        height: 0.0
+    }
+}
+
+/// Orthonormalize `n_rows` candidate vectors in `R^dim` via 2-pass Modified Gram-Schmidt
+/// (re-orthogonalized for `< 1e-14` orthogonality residual).
+pub fn VonNeumannSubspace.from_vectors(
+    dim: u64
+    rows: [f64]
+    n_rows: u64
+    site_mask: u64
+    height: f64
+    tol: f64
+) -> VonNeumannSubspace fails { VonNeumannError } {
+    if rows.len() < n_rows * dim {
+        fail .DimensionMismatch { op: "VonNeumannSubspace.from_vectors", expected: n_rows * dim, got: rows.len() }
+    }
+    let basis: Vec<f64> = []
+    let k_cur: u64 = 0
+    let work: Vec<f64> = Vec.filled(dim, 0.0)
+
+    for r in 0..n_rows {
+        if k_cur >= dim { break }
+        let src: u64 = r * dim
+        for d in 0..dim { work[d] = rows[src + d] }
+
+        // 2-pass Modified Gram-Schmidt prevents catastrophic cancellation on near-colinear vectors
+        for _ in 0..2 {
+            for j in 0..k_cur {
+                let jb: u64 = j * dim
+                let dot: f64 = 0.0
+                for d in 0..dim { dot += basis[jb + d] * work[d] }
+                for d in 0..dim { work[d] -= dot * basis[jb + d] }
+            }
+        }
+
+        let sq: f64 = 0.0
+        for d in 0..dim { sq += work[d] * work[d] }
+        let nrm: f64 = std.f64.sqrt(sq)
+        if nrm > tol {
+            let inv: f64 = 1.0 / nrm
+            for d in 0..dim { basis.push(work[d] * inv) }
+            k_cur += 1
+        }
+    }
+
+    VonNeumannSubspace {
+        ambient_dim: dim
+        rank_k: k_cur
+        basis: move basis
+        site_mask
+        height: std.f64.max(0.0, height)
+    }
+}
+
+/// Normalized continuous von Neumann rank `rk(X) = k / D in [0, 1]` (`rk(top) == 1, rk(bot) == 0`).
+pub fn VonNeumannSubspace.rk(x: VonNeumannSubspace) -> f64 {
+    if x.ambient_dim == 0 { return 0.0 }
+    x.rank_k.to_f64() / x.ambient_dim.to_f64()
+}
+
+/// Modular lattice join `X ⊔ Y` (linear span of `X` and `Y`).
+pub fn VonNeumannSubspace.join(
+    x: VonNeumannSubspace
+    y: VonNeumannSubspace
+) -> VonNeumannSubspace fails { VonNeumannError } {
+    if x.ambient_dim != y.ambient_dim {
+        fail .DimensionMismatch { op: "VonNeumannSubspace.join", expected: x.ambient_dim, got: y.ambient_dim }
+    }
+    let dim: u64 = x.ambient_dim
+    let tot: u64 = x.rank_k + y.rank_k
+    let cat: Vec<f64> = Vec.with_capacity(tot * dim)
+    for v in x.basis { cat.push(v) }
+    for v in y.basis { cat.push(v) }
+    VonNeumannSubspace.from_vectors(dim, cat.view_of(), tot, x.site_mask | y.site_mask, x.height + y.height, 1.0e-9)?
+}
+
+/// Modular lattice meet `X ⊓ Y` (exact intersection subspace via principal-angle Gram eigensolver
+/// on `G = (U_X U_Y^T)(U_X U_Y^T)^T`, avoiding any `D x D` matrix allocation!).
+pub fn VonNeumannSubspace.meet(
+    x: VonNeumannSubspace
+    y: VonNeumannSubspace
+) -> VonNeumannSubspace fails { VonNeumannError } {
+    if x.ambient_dim != y.ambient_dim {
+        fail .DimensionMismatch { op: "VonNeumannSubspace.meet", expected: x.ambient_dim, got: y.ambient_dim }
+    }
+    let dim: u64 = x.ambient_dim
+    let kx: u64 = x.rank_k
+    let ky: u64 = y.rank_k
+    if kx == 0 || ky == 0 {
+        return VonNeumannSubspace.bot(dim)
+    }
+
+    // M = U_X @ U_Y^T in [kx, ky]
+    let m_mat: Vec<f64> = Vec.filled(kx * ky, 0.0)
+    for i in 0..kx {
+        let ib: u64 = i * dim
+        for j in 0..ky {
+            let jb: u64 = j * dim
+            let dot: f64 = 0.0
+            for d in 0..dim { dot += x.basis[ib + d] * y.basis[jb + d] }
+            m_mat[i * ky + j] = dot
+        }
+    }
+
+    // G = M @ M^T in [kx, kx] (eigenvalues are cos^2(theta_i) in [0, 1]; cos^2 == 1 <=> intersection!)
+    let g_mat: Vec<f64> = Vec.filled(kx * kx, 0.0)
+    for i in 0..kx {
+        for j in i..kx {
+            let acc: f64 = 0.0
+            for c in 0..ky { acc += m_mat[i * ky + c] * m_mat[j * ky + c] }
+            g_mat[i * kx + j] = acc
+            g_mat[j * kx + i] = acc
+        }
+    }
+
+    let eigs: Vec<f64> = Vec.filled(kx, 0.0)
+    let vecs: Vec<f64> = Vec.filled(kx * kx, 0.0)
+    sym_jacobi_eigen_f64(g_mat.view_of(), kx, 40, mut eigs.slice_mut(0, kx), mut vecs.slice_mut(0, kx * kx))?
+
+    let inter_rows: Vec<f64> = []
+    let n_inter: u64 = 0
+    for r in 0..kx {
+        if eigs[r] >= 1.0 - 1.0e-8 {
+            for d in 0..dim {
+                let acc: f64 = 0.0
+                for i in 0..kx { acc += vecs[r * kx + i] * x.basis[i * dim + d] }
+                inter_rows.push(acc)
+            }
+            n_inter += 1
+        }
+    }
+
+    VonNeumannSubspace.from_vectors(
+        dim,
+        inter_rows.view_of(),
+        n_inter,
+        x.site_mask & y.site_mask,
+        std.f64.min(x.height, y.height),
+        1.0e-9
+    )?
+}
+
+/// Exact discrete modular rank excess `exc(X, Y) = rk(X ⊔ Y) - rk(Y)` (`Rank.lean`).
+pub fn VonNeumannSubspace.exc(x: VonNeumannSubspace, y: VonNeumannSubspace) -> f64 fails { VonNeumannError } {
+    let j: VonNeumannSubspace = x.join(y)?
+    std.f64.max(0.0, j.rk() - y.rk())
+}
+
+/// Smooth Grassmannian projection excess `exc_cont(X, Y) = Tr(P_X (I - P_Y)) / D in [0, rk(X)]`:
+/// - `exc_cont(X, Y) == 0.0 <=> span(X) <= span(Y)` (exact logical entailment!).
+/// - Runs in `O(k_X * k_Y * D)` with zero `D x D` matrix allocation!
+pub fn VonNeumannSubspace.exc_continuous(
+    x: VonNeumannSubspace
+    y: VonNeumannSubspace
+) -> f64 fails { VonNeumannError } {
+    if x.ambient_dim != y.ambient_dim {
+        fail .DimensionMismatch { op: "exc_continuous", expected: x.ambient_dim, got: y.ambient_dim }
+    }
+    if x.ambient_dim == 0 || x.rank_k == 0 { return 0.0 }
+    let dim: u64 = x.ambient_dim
+    let overlap_sq: f64 = 0.0
+    for i in 0..x.rank_k {
+        let ib: u64 = i * dim
+        for j in 0..y.rank_k {
+            let jb: u64 = j * dim
+            let dot: f64 = 0.0
+            for d in 0..dim { dot += x.basis[ib + d] * y.basis[jb + d] }
+            overlap_sq += dot * dot
+        }
+    }
+    std.f64.max(0.0, (x.rank_k.to_f64() - overlap_sq) / dim.to_f64())
+}
+
+/// Complete von Neumann subspace metric `dist(X, Y) = exc(X, Y) + exc(Y, X)` (`Rank.lean`).
+pub fn VonNeumannSubspace.dist_vn(x: VonNeumannSubspace, y: VonNeumannSubspace) -> f64 fails { VonNeumannError } {
+    x.exc(y)? + y.exc(x)?
+}
+
+/// 1-Lipschitz linear pushforward `X.map(f)` under `f_mat` (`dim x dim` row-major, `(f u)_r = sum_c f[r, c] u_c`).
+pub fn VonNeumannSubspace.map_linear(
+    x: VonNeumannSubspace
+    f_mat: [f64]
+) -> VonNeumannSubspace fails { VonNeumannError } {
+    let dim: u64 = x.ambient_dim
+    if f_mat.len() != dim * dim {
+        fail .DimensionMismatch { op: "map_linear", expected: dim * dim, got: f_mat.len() }
+    }
+    let mapped: Vec<f64> = Vec.filled(x.rank_k * dim, 0.0)
+    for j in 0..x.rank_k {
+        let jb: u64 = j * dim
+        for r in 0..dim {
+            let acc: f64 = 0.0
+            let fr: u64 = r * dim
+            for c in 0..dim { acc += f_mat[fr + c] * x.basis[jb + c] }
+            mapped[jb + r] = acc
+        }
+    }
+    VonNeumannSubspace.from_vectors(dim, mapped.view_of(), x.rank_k, x.site_mask, x.height, 1.0e-9)?
+}
+
+/// Kernel intersection `X ⊓ ker(f)` satisfying `rk(X ⊓ ker f) + rk(X.map f) == rk(X)` (`Rank.lean:10`).
+pub fn VonNeumannSubspace.ker_intersect(
+    x: VonNeumannSubspace
+    f_mat: [f64]
+) -> VonNeumannSubspace fails { VonNeumannError } {
+    let dim: u64 = x.ambient_dim
+    if f_mat.len() != dim * dim {
+        fail .DimensionMismatch { op: "ker_intersect", expected: dim * dim, got: f_mat.len() }
+    }
+    let kx: u64 = x.rank_k
+    if kx == 0 { return VonNeumannSubspace.bot(dim) }
+
+    // B[j, r] = (f u_j)_r in [kx, dim], then Gram H = B @ B^T in [kx, kx]
+    let b_mat: Vec<f64> = Vec.filled(kx * dim, 0.0)
+    for j in 0..kx {
+        let jb: u64 = j * dim
+        for r in 0..dim {
+            let acc: f64 = 0.0
+            let fr: u64 = r * dim
+            for c in 0..dim { acc += f_mat[fr + c] * x.basis[jb + c] }
+            b_mat[jb + r] = acc
+        }
+    }
+    let h_mat: Vec<f64> = Vec.filled(kx * kx, 0.0)
+    for i in 0..kx {
+        for j in i..kx {
+            let acc: f64 = 0.0
+            for d in 0..dim { acc += b_mat[i * dim + d] * b_mat[j * dim + d] }
+            h_mat[i * kx + j] = acc
+            h_mat[j * kx + i] = acc
+        }
+    }
+    let eigs: Vec<f64> = Vec.filled(kx, 0.0)
+    let vecs: Vec<f64> = Vec.filled(kx * kx, 0.0)
+    sym_jacobi_eigen_f64(h_mat.view_of(), kx, 40, mut eigs.slice_mut(0, kx), mut vecs.slice_mut(0, kx * kx))?
+
+    let ker_rows: Vec<f64> = []
+    let n_ker: u64 = 0
+    for r in 0..kx {
+        if eigs[r] <= 1.0e-12 {
+            for d in 0..dim {
+                let acc: f64 = 0.0
+                for i in 0..kx { acc += vecs[r * kx + i] * x.basis[i * dim + d] }
+                ker_rows.push(acc)
+            }
+            n_ker += 1
+        }
+    }
+    VonNeumannSubspace.from_vectors(dim, ker_rows.view_of(), n_ker, x.site_mask, x.height, 1.0e-9)?
+}
+
+/// Disjoint-Site Non-Collapsing Tensor Product `X.tens(Y)` (`TensorSubobjectAxioms.lean:32,96`):
+/// Requires `(x.site_mask & y.site_mask) == 0` (`On S X` and `On S^c Y`), structurally excluding
+/// diagonal superposition collapse and guaranteeing `rk(X x Y) == rk(X) * rk(Y)` and
+/// `deg_{D+E}(X x Y) == rk(Y) * deg_D(X) + rk(X) * deg_E(Y)`!
+pub fn VonNeumannSubspace.tensor_disjoint(
+    x: VonNeumannSubspace
+    y: VonNeumannSubspace
+) -> VonNeumannSubspace fails { VonNeumannError } {
+    if (x.site_mask & y.site_mask) != 0 {
+        fail .OverlappingSites { mask_a: x.site_mask, mask_b: y.site_mask }
+    }
+    let dx: u64 = x.ambient_dim
+    let dy: u64 = y.ambient_dim
+    let dout: u64 = dx * dy
+    let kout: u64 = x.rank_k * y.rank_k
+    let basis: Vec<f64> = Vec.with_capacity(kout * dout)
+    for ix in 0..x.rank_k {
+        let xb: u64 = ix * dx
+        for iy in 0..y.rank_k {
+            let yb: u64 = iy * dy
+            for a in 0..dx {
+                let ux: f64 = x.basis[xb + a]
+                for b in 0..dy {
+                    basis.push(ux * y.basis[yb + b])
+                }
+            }
+        }
+    }
+    // From `deg_tens`:ht(X x Y) = rk(Y) * ht(X) + rk(X) * ht(Y) so deg = vol - ht satisfies `deg_tens`!
+    let ht_tens: f64 = y.rk() * x.height + x.rk() * y.height
+    VonNeumannSubspace {
+        ambient_dim: dout
+        rank_k: kout
+        basis: move basis
+        site_mask: x.site_mask | y.site_mask
+        height: ht_tens
+    }
+}
+
+/// Local Arakelov Divisor Volume `vol_D(X) = (1 / D) * Tr(P_X Diag(div_weights))`.
+pub fn VonNeumannSubspace.arakelov_vol(
+    x: VonNeumannSubspace
+    div_weights: [f64]
+) -> f64 fails { VonNeumannError } {
+    if div_weights.len() != x.ambient_dim {
+        fail .DimensionMismatch { op: "arakelov_vol", expected: x.ambient_dim, got: div_weights.len() }
+    }
+    if x.ambient_dim == 0 || x.rank_k == 0 { return 0.0 }
+    let dim: u64 = x.ambient_dim
+    let acc: f64 = 0.0
+    for j in 0..x.rank_k {
+        let jb: u64 = j * dim
+        for d in 0..dim {
+            let u: f64 = x.basis[jb + d]
+            acc += div_weights[d] * u * u
+        }
+    }
+    acc / dim.to_f64()
+}
+
+/// Arakelov Degree `deg_D(X) = vol_D(X) - ht(X)` (`TensorSubobjectAxioms.lean:79`).
+pub fn VonNeumannSubspace.arakelov_deg(
+    x: VonNeumannSubspace
+    div_weights: [f64]
+) -> f64 fails { VonNeumannError } {
+    x.arakelov_vol(div_weights)? - x.height
+}
+
+/// Harder-Narasimhan Slope `mu_D(X) = (vol_D(X) - ht(X)) / rk(X)`.
+pub fn VonNeumannSubspace.hn_slope(
+    x: VonNeumannSubspace
+    div_weights: [f64]
+) -> f64 fails { VonNeumannError } {
+    let r: f64 = x.rk()
+    if r <= 1.0e-12 { return std.f64.NEG_INFINITY }
+    x.arakelov_deg(div_weights)? / r
+}
+
+// --- 2. Passage-to-Subspace Encoder & Harder-Narasimhan Semistable Core Filtration ---
+
+/// Encode a human passage into a multi-dimensional `VonNeumannSubspace` (`rank <= max_rank` in `R^256`)
+/// by partitioning its WordPiece stream into `max_rank` conceptual clause windows and orthonormalizing!
+pub fn encode_text_von_neumann_subspace(
+    lex: BloodSpinorLexicon
+    text: str
+    max_rank: u64
+    site_mask: u64
+    height_scale: f64
+) -> VonNeumannSubspace fails { VonNeumannError } {
+    let dim: u64 = lex.dim
+    let ids: Vec<u64> = lex.tokenize_ids(text, 256)
+    if ids.is_empty() || max_rank == 0 {
+        return VonNeumannSubspace.bot(dim)
+    }
+    let n_tok: u64 = ids.len()
+    let n_segs: u64 = if n_tok < max_rank { n_tok } else { max_rank }
+    let rows: Vec<f64> = Vec.filled(n_segs * dim, 0.0)
+
+    for seg in 0..n_segs {
+        let t_start: u64 = (seg * n_tok) / n_segs
+        let t_end: u64 = ((seg + 1) * n_tok) / n_segs
+        let dst: u64 = seg * dim
+        for ti in t_start..t_end {
+            let tid: u64 = ids[ti]
+            let sc: f64 = lex.scales[tid]
+            let v_off: u64 = tid * dim
+            for d in 0..dim {
+                rows[dst + d] += lex.vecs_i8[v_off + d].to_f64() * sc
+            }
+        }
+    }
+
+    let desc_ht: f64 = height_scale * std.f64.ln(1.0 + text.len().to_f64()) / dim.to_f64()
+    VonNeumannSubspace.from_vectors(dim, rows.view_of(), n_segs, site_mask, desc_ht, 1.0e-7)?
+}
+
+pub struct HnCoreStep {
+    pub step_idx: u64
+    pub urn: str
+    pub section: str
+    pub text: str
+    pub passage_rank: u64
+    pub novel_excess: f64
+    pub marginal_vol: f64
+    pub arakelov_height: f64
+    pub marginal_slope: f64
+    pub cumulative_rk: f64
+}
+
+pub struct HnCoreReport {
+    pub mind_id: str
+    pub passages_scanned: u64
+    pub selected_steps: Vec<HnCoreStep>
+    pub final_flag_rk: f64
+    pub rejected_redundant: u64
+}
+
+/// Distill a `.mind` archive (`me_raw` -> `me_core`) via **Harder-Narasimhan Arakelov Slope Filtration**:
+/// Constructs the canonical maximal-slope flag `0 = F_0 < F_1 < ... < F_m` maximizing
+/// `(Delta vol_D - ht(w)) / exc_cont(X_w, F_{t-1})` at every step and rejecting redundant/low-slope rambling!
+pub fn hn_distill_core_blood(
+    cartridge_path: str
+    lex: BloodSpinorLexicon
+    max_select: u64
+) -> HnCoreReport needs { std.sys.Fs } fails { MindError, VonNeumannError } {
+    let db: bsqlite.Database = bsqlite.Database.open(cartridge_path) catch {
+        e => fail map_sql_err(e)
+    }
+    let loaded: Result<(str, Vec<(str, str, str)>), bsqlite.Error> = try {
+        let mid: str = cartridge_path.clone()
+        let mrs: bsqlite.RowSet = db.query("SELECT value FROM meta WHERE key = 'mind_id' LIMIT 1")?
+        if mrs.len() > 0 {
+            mid = cell_str(mrs, 0, 0)
+        }
+        let wrs: bsqlite.RowSet = db.query(
+            "SELECT urn, section, text FROM witnesses WHERE length(text) >= 60 ORDER BY rowid ASC LIMIT 160"
+        )?
+        let rows_vec: Vec<(str, str, str)> = Vec.with_capacity(wrs.len())
+        for r in 0..wrs.len() {
+            rows_vec.push((cell_str(wrs, r, 0), cell_str(wrs, r, 1), cell_str(wrs, r, 2)))
+        }
+        (mid, move rows_vec)
+    }
+    db.close()
+    let (mind_id, wrows) = match move loaded {
+        .Ok(pair) => pair
+        .Err(e) => fail map_sql_err(e)
+    }
+    if wrows.is_empty() {
+        fail .EmptyArchive { path: cartridge_path.clone() }
+    }
+
+    let dim: u64 = lex.dim
+    let n_w: u64 = wrows.len()
+    let urns: Vec<str> = Vec.with_capacity(n_w)
+    let secs: Vec<str> = Vec.with_capacity(n_w)
+    let texts: Vec<str> = Vec.with_capacity(n_w)
+    let subs: Vec<VonNeumannSubspace> = Vec.with_capacity(n_w)
+    let div_w: Vec<f64> = Vec.filled(dim, 0.0)
+
+    for i in 0..n_w {
+        let u: str = wrows[i].0.clone()
+        let sc: str = wrows[i].1.clone()
+        let tx: str = wrows[i].2.clone()
+        let sub: VonNeumannSubspace = encode_text_von_neumann_subspace(lex, tx, 4, 1, 0.018)?
+        for j in 0..sub.rank_k {
+            let jb: u64 = j * dim
+            for d in 0..dim {
+                let bv: f64 = sub.basis[jb + d]
+                div_w[d] += bv * bv
+            }
+        }
+        urns.push(move u)
+        secs.push(move sc)
+        texts.push(move tx)
+        subs.push(move sub)
+    }
+
+    // Normalize global archive Evidence Divisor `D` so max coordinate weight == 4.0
+    let max_dw: f64 = 1.0e-12
+    for d in 0..dim {
+        if div_w[d] > max_dw { max_dw = div_w[d] }
+    }
+    let scale_dw: f64 = 4.0 / max_dw
+    for d in 0..dim { div_w[d] *= scale_dw }
+
+    let used: Vec<bool> = Vec.filled(n_w, false)
+    let flag: VonNeumannSubspace = VonNeumannSubspace.bot(dim)
+    let flag_vol: f64 = 0.0
+    let steps: Vec<HnCoreStep> = []
+    let rejected: u64 = 0
+    let limit: u64 = if max_select < n_w { max_select } else { n_w }
+
+    for step in 0..limit {
+        let best_idx: Option<u64> = .None
+        let best_slope: f64 = 0.0
+        let best_exc: f64 = 0.0
+        let best_dvol: f64 = 0.0
+
+        for i in 0..n_w {
+            if used[i] || subs[i].rank_k == 0 { continue }
+            let exc_i: f64 = subs[i].exc_continuous(flag)?
+            if exc_i <= 1.0e-4 {
+                continue
+            }
+            let joined: VonNeumannSubspace = flag.join(subs[i])?
+            let j_vol: f64 = joined.arakelov_vol(div_w.view_of())?
+            let d_vol: f64 = std.f64.max(0.0, j_vol - flag_vol)
+            let d_deg: f64 = d_vol - subs[i].height
+            let slope: f64 = d_deg / exc_i
+            if slope > best_slope {
+                best_slope = slope
+                best_idx = .Some(i)
+                best_exc = exc_i
+                best_dvol = d_vol
+            }
+        }
+
+        let .Some(win) = best_idx else { break }
+        used[win] = true
+        flag = flag.join(subs[win])?
+        flag_vol = flag.arakelov_vol(div_w.view_of())?
+        steps.push(HnCoreStep {
+            step_idx: step + 1
+            urn: urns[win].clone()
+            section: secs[win].clone()
+            text: texts[win].clone()
+            passage_rank: subs[win].rank_k
+            novel_excess: best_exc
+            marginal_vol: best_dvol
+            arakelov_height: subs[win].height
+            marginal_slope: best_slope
+            cumulative_rk: flag.rk()
+        })
+    }
+
+    for i in 0..n_w {
+        if !used[i] { rejected += 1 }
+    }
+
+    HnCoreReport {
+        mind_id
+        passages_scanned: n_w
+        selected_steps: move steps
+        final_flag_rk: flag.rk()
+        rejected_redundant: rejected
+    }
+}
+
+// --- 3. Ihara-Riemann Spectral Zeta Mind Auditor (`Code.WeilInequality` & Ramanujan Bound) ---
+
+pub struct IharaZetaReport {
+    pub mind_id: str
+    pub nodes_analyzed: u64
+    pub degree_d: f64
+    pub perron_lambda1: f64
+    pub max_nontrivial_abs_lambda: f64
+    pub ramanujan_bound: f64
+    pub spectral_gap: f64
+    pub satisfies_riemann_hypothesis: bool
+    pub zeta_inv_at_half: f64
+    pub rift_urn_pos: str
+    pub rift_urn_neg: str
+    pub status: str
+}
+
+/// Build a symmetric Sinkhorn-Hecke `d`-regular (`d = 4.0`) conceptual cover operator over `.mind`
+/// witness subspaces and test the **Graph Riemann Hypothesis (Ramanujan Bound)** via Bass's Ihara Zeta
+/// determinant `det(I - u W + (d - 1) u^2 I)` (`|lambda_2| <= 2 sqrt(d - 1) <=> all zeros on Re(s) = 1/2`)!
+pub fn audit_mind_ihara_zeta_blood(
+    cartridge_path: str
+    lex: BloodSpinorLexicon
+    max_nodes: u64
+) -> IharaZetaReport needs { std.sys.Fs } fails { MindError, VonNeumannError } {
+    let lim: u64 = if max_nodes < 8 { 8 } else { max_nodes }
+    let db: bsqlite.Database = bsqlite.Database.open(cartridge_path) catch {
+        e => fail map_sql_err(e)
+    }
+    let loaded: Result<(str, Vec<(str, str)>), bsqlite.Error> = try {
+        let mid: str = cartridge_path.clone()
+        let mrs: bsqlite.RowSet = db.query("SELECT value FROM meta WHERE key = 'mind_id' LIMIT 1")?
+        if mrs.len() > 0 {
+            mid = cell_str(mrs, 0, 0)
+        }
+        let wrs: bsqlite.RowSet = db.query(
+            "SELECT urn, text FROM witnesses WHERE length(text) >= 60 ORDER BY rowid ASC LIMIT $lim"
+        )?
+        let rows_vec: Vec<(str, str)> = Vec.with_capacity(wrs.len())
+        for r in 0..wrs.len() {
+            rows_vec.push((cell_str(wrs, r, 0), cell_str(wrs, r, 1)))
+        }
+        (mid, move rows_vec)
+    }
+    db.close()
+    let (mind_id, wrows) = match move loaded {
+        .Ok(pair) => pair
+        .Err(e) => fail map_sql_err(e)
+    }
+    if wrows.len() < 4 {
+        fail .EmptyArchive { path: cartridge_path.clone() }
+    }
+
+    let n: u64 = wrows.len()
+    let urns: Vec<str> = Vec.with_capacity(n)
+    let subs: Vec<VonNeumannSubspace> = Vec.with_capacity(n)
+    for i in 0..n {
+        urns.push(wrows[i].0.clone())
+        subs.push(encode_text_von_neumann_subspace(lex, wrows[i].1, 3, 1, 0.01)?)
+    }
+
+    // Symmetric subspace affinity kernel K_{ij} = exp(beta * overlap) for i != j, 0 on diagonal
+    let deg_d: f64 = 4.0
+    let w_mat: Vec<f64> = Vec.filled(n * n, 0.0)
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let rk_i: f64 = subs[i].rk()
+            let exc_ij: f64 = subs[i].exc_continuous(subs[j])?
+            let overlap: f64 = std.f64.max(0.0, rk_i - exc_ij) * 256.0
+            let kij: f64 = std.f64.exp(6.0 * overlap)
+            w_mat[i * n + j] = kij
+            w_mat[j * n + i] = kij
+        }
+    }
+
+    // Symmetric Sinkhorn-Knopp equilibration so W = W^T and every row/col sums to `deg_d = 4.0`
+    let row_s: Vec<f64> = Vec.filled(n, 0.0)
+    for _ in 0..30 {
+        for i in 0..n {
+            let acc: f64 = 0.0
+            for j in 0..n { acc += w_mat[i * n + j] }
+            row_s[i] = if acc > 1.0e-15 { std.f64.sqrt(deg_d / acc) } else { 1.0 }
+        }
+        for i in 0..n {
+            for j in 0..n {
+                w_mat[i * n + j] *= row_s[i] * row_s[j]
+            }
+        }
+    }
+
+    let eigs: Vec<f64> = Vec.filled(n, 0.0)
+    let vecs: Vec<f64> = Vec.filled(n * n, 0.0)
+    sym_jacobi_eigen_f64(w_mat.view_of(), n, 45, mut eigs.slice_mut(0, n), mut vecs.slice_mut(0, n * n))?
+
+    let lambda1: f64 = eigs[0]
+    let max_nontriv: f64 = 0.0
+    let fiedler_row: u64 = 1
+    for k in 1..n {
+        let al: f64 = std.f64.abs(eigs[k])
+        if al > max_nontriv {
+            max_nontriv = al
+            fiedler_row = k
+        }
+    }
+
+    let ram_bound: f64 = 2.0 * std.f64.sqrt(deg_d - 1.0)
+    let satisfies_rh: bool = max_nontriv <= ram_bound + 1.0e-9
+    let gap: f64 = deg_d - max_nontriv
+
+    // Evaluate Bass-Ihara determinant factor prod_{k=2..n} (1 - lambda_k u + (d - 1) u^2) on critical line u = (d - 1)^{-1/2} * i -> real modulus!
+    // At real test point u_test = 0.5 / sqrt(d - 1) (inside convergence disc):
+    let u_test: f64 = 0.5 / std.f64.sqrt(deg_d - 1.0)
+    let det_prod: f64 = 1.0
+    for k in 1..n {
+        det_prod *= (1.0 - eigs[k] * u_test + (deg_d - 1.0) * u_test * u_test)
+    }
+
+    // Fiedler rift poles (most positive vs most negative components of dominant nontrivial eigenvector)
+    let pos_idx: u64 = 0
+    let neg_idx: u64 = 0
+    let pos_val: f64 = std.f64.NEG_INFINITY
+    let neg_val: f64 = std.f64.INFINITY
+    for j in 0..n {
+        let v: f64 = vecs[fiedler_row * n + j]
+        if v > pos_val { pos_val = v; pos_idx = j }
+        if v < neg_val { neg_val = v; neg_idx = j }
+    }
+
+    let status: str = if satisfies_rh {
+        "GREEN_RAMANUJAN_CRITICAL_LINE"
+    } else {
+        "AMBER_OFF_LINE_SIEGEL_RIFT"
+    }
+
+    IharaZetaReport {
+        mind_id
+        nodes_analyzed: n
+        degree_d: deg_d
+        perron_lambda1: lambda1
+        max_nontrivial_abs_lambda: max_nontriv
+        ramanujan_bound: ram_bound
+        spectral_gap: gap
+        satisfies_riemann_hypothesis: satisfies_rh
+        zeta_inv_at_half: det_prod
+        rift_urn_pos: urns[pos_idx].clone()
+        rift_urn_neg: urns[neg_idx].clone()
+        status
+    }
+}

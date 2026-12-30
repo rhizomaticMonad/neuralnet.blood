@@ -349,13 +349,15 @@ pub fn run_spinor_vs_euclidean_experiment(
     let eval_eps: u64 = 40
     let rows_out: Vec<DepthScalingRow> = []
 
-    for arm in 0..3 {
+    for arm in 0..4 {
         let label: str = if arm == 0 {
             "Euclidean MiniGpt (RMSNorm+SwiGLU+loop_emb)"
         } else if arm == 1 {
             "SpinorGpt Chiral-2:1 Loxo+Bilinear+Huginn  "
-        } else {
+        } else if arm == 2 {
             "SpinorGpt Ewald(r=6)+SurpriseGDN2+Huginn   "
+        } else {
+            "SpinorGpt ChargedBit-8+Shtuka+Chiral+Huginn"
         }
 
         let acc1_sum: f64 = 0.0
@@ -427,7 +429,9 @@ pub fn run_spinor_vs_euclidean_experiment(
                 }
             } else {
                 provide { Rng.Seeded(seed) } {
-                    let mixer: SpinorMixerKind = if arm == 1 { .ChiralLoxoGqa } else { .EwaldSurpriseGdn2 { r_ew: 6 } }
+                    let mixer: SpinorMixerKind = if arm == 2 { .EwaldSurpriseGdn2 { r_ew: 6 } } else { .ChiralLoxoGqa }
+                    let use_cb: u64 = if arm == 3 { 8 } else { 0 }
+                    let use_sh: bool = arm == 3
                     let cfg: SpinorConfig = SpinorConfig {
                         vocab_size: DIAG_VOCAB
                         model_dim: 24
@@ -441,6 +445,8 @@ pub fn run_spinor_vs_euclidean_experiment(
                         mixer
                         chiral_pair: true
                         use_jepa: false
+                        charged_bit_rails: use_cb
+                        use_shtuka_rails: use_sh
                     }
                     let store: ParamStore = ParamStore.new()
                     let model: SpinorGpt = SpinorGpt.init(mut store, cfg)

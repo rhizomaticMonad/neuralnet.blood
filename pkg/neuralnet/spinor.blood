@@ -571,6 +571,8 @@ pub struct SpinorConfig {
     pub mixer: SpinorMixerKind = .ChiralLoxoGqa
     pub chiral_pair: bool = true
     pub use_jepa: bool = false
+    pub charged_bit_rails: u64 = 0
+    pub use_shtuka_rails: bool = false
     pub rope_theta: f32 = 10000.0
     pub v_max: f32 = 0.40
 }
@@ -610,6 +612,9 @@ pub struct SpinorBlock {
     pub gamma_m: ParamId
     pub lambda_anc_raw: Option<ParamId>
     pub lambda_glia_raw: Option<ParamId>
+    pub bitonic_rails: u64
+    pub bitonic_angles: Option<ParamId>
+    pub bitonic_charges: Option<ParamId>
     pub n_heads: u64
     pub n_kv_heads: u64
     pub n_nope_heads: u64
@@ -695,6 +700,18 @@ pub fn SpinorBlock.init(
     } else {
         .None
     }
+    let n_bgates: u64 = bitonic_num_gates(config.charged_bit_rails)
+    let (bitonic_angles, bitonic_charges): (Option<ParamId>, Option<ParamId>) =
+        if n_bgates > 0 && config.model_dim % config.charged_bit_rails == 0 {
+            let ang_t: Tensor = Tensor.randn(Shape.d1("gate", n_bgates), 0.15)
+            let ch_t: Tensor = Tensor.randn(Shape.d1("model", config.model_dim), 0.25)
+            (
+                .Some(store.add("${name}.bitonic_angles", move ang_t, true)),
+                .Some(store.add("${name}.bitonic_charges", move ch_t, true))
+            )
+        } else {
+            (.None, .None)
+        }
 
     SpinorBlock {
         wq
@@ -709,6 +726,9 @@ pub fn SpinorBlock.init(
         gamma_m
         lambda_anc_raw
         lambda_glia_raw
+        bitonic_rails: if bitonic_angles is .Some(_) { config.charged_bit_rails } else { 0 }
+        bitonic_angles
+        bitonic_charges
         n_heads: config.n_heads
         n_kv_heads: eff_kv_heads
         n_nope_heads: config.n_nope_heads
@@ -773,6 +793,15 @@ pub fn SpinorBlock.forward(
 
     let b_nl: Var = blk.wo.forward(mut tape, vars, attn_out)?
     let s_mid: UnitSpinor = s_in.gyro_mobius_step(mut tape, b_nl, vars[blk.omega_a.id], vars[blk.gamma_a.id], blk.v_max)?
+    if blk.bitonic_rails >= 2 {
+        if blk.bitonic_angles is .Some(ba_id) {
+            if blk.bitonic_charges is .Some(bc_id) {
+                s_mid = UnitSpinor {
+                    var: tape.charged_bitonic(s_mid.as_var(), vars[ba_id.id], vars[bc_id.id], blk.bitonic_rails)?
+                }
+            }
+        }
+    }
 
     // Activation-free Pure Bilinear local field + Dual Premise & Glial Witness Clifford Zeeman Pinning!
     let b_loc: Var = blk.ffn.forward(mut tape, vars, s_mid.as_var())?
@@ -797,6 +826,7 @@ pub struct SpinorGpt {
     pub config: SpinorConfig
     pub tok_emb: ParamId
     pub engram: Option<EngramMemory>
+    pub shtuka_mix_raw: Option<ParamId>
     pub prelude: Option<SpinorBlock>
     pub core_blocks: Vec<SpinorBlock>
     pub coda: Option<SpinorBlock>
@@ -811,6 +841,12 @@ pub fn SpinorGpt.init(mut store: ParamStore, config: SpinorConfig) -> SpinorGpt 
     let tok_emb: ParamId = store.add("spinor_tok_emb", move emb_t, true)
     let engram: Option<EngramMemory> = if config.engram_slots > 0 {
         .Some(EngramMemory.init(mut store, "spinor_engram", config.engram_slots, config.model_dim, 0.5))
+    } else {
+        .None
+    }
+    let shtuka_mix_raw: Option<ParamId> = if config.use_shtuka_rails {
+        // Initial phi = (pi/2) * sigmoid(0.0) = pi/4 -> equal-energy dual-rail `(Key_{t-1} on S, Value_t on S^c)`!
+        .Some(store.add("spinor_shtuka_mix_raw", Tensor.full(Shape.d1("scalar", 1), 0.0), true))
     } else {
         .None
     }
@@ -852,6 +888,7 @@ pub fn SpinorGpt.init(mut store: ParamStore, config: SpinorConfig) -> SpinorGpt 
         config: eff_config
         tok_emb
         engram
+        shtuka_mix_raw
         prelude
         core_blocks: move core_blocks
         coda
@@ -877,7 +914,12 @@ pub fn SpinorGpt.forward_huginn_with_glia(
         let mem_v: Var = tape.engram_lookup(vars[mem.table.id], tokens, mem.n_slots, mem.gate_scale)?
         x0 = tape.add(x0, mem_v)?
     }
-    let s0: UnitSpinor = UnitSpinor.project(mut tape, x0, 1.0e-6)?
+    let s0_raw: UnitSpinor = UnitSpinor.project(mut tape, x0, 1.0e-6)?
+    let s0: UnitSpinor = if model.shtuka_mix_raw is .Some(sm_id) {
+        UnitSpinor { var: tape.shtuka_rail_shift(s0_raw.as_var(), vars[sm_id.id])? }
+    } else {
+        s0_raw
+    }
     let s_pre: UnitSpinor = if model.prelude is .Some(pre_blk) {
         pre_blk.forward(mut tape, vars, s0, .None, .None)?
     } else {

@@ -86,6 +86,8 @@ priv enum TapeOp {
     }
     SoftplusScale { x: Var, raw_scalar: Var }
     SigmoidLerp { a: Var, b: Var, raw_gate: Var }
+    ChargedBitonic { x: Var, angles: Var, charge_w: Var, n_rails: u64 }
+    ShtukaRailShift { s: Var, mix_raw: Var }
 }
 
 priv struct TapeNode {
@@ -1126,6 +1128,177 @@ pub fn Tape.poincare_log0(mut t: Tape, x: Var, c_raw: Var, n_heads: u64) -> Var 
         }
     }
     tape_add_node(mut t, out_off, len, move out_shape, req, .PoincareLog0 { x, c_raw, n_heads })
+}
+
+/// Number of `SO(2)` reversible wire-crossing gates in Batcher's Bitonic network (`BatcherBitonic.sorter`)
+/// across `n_rails = 2^H` wire rails: `(H * (H + 1) / 2) * (n_rails / 2)`.
+pub fn bitonic_num_gates(n_rails: u64) -> u64 {
+    if n_rails < 2 || (n_rails & (n_rails - 1)) != 0 { return 0 }
+    let h_bits: u64 = 0
+    while (1 << h_bits) < n_rails { h_bits += 1 }
+    let n_stages: u64 = (h_bits * (h_bits + 1)) / 2
+    n_stages * (n_rails / 2)
+}
+
+/// Differentiable **Charged-Bit Batcher Bitonic Gate Network** on `(S^{D-1})^L`
+/// (`constantterm/gln` `ChargedBits/Defs.lean` + `SortingNetworks/BatcherBitonic.lean`):
+/// - Partitions `dim` into `n_rails = 2^H` disjoint `Site` rails (`rail_dim = dim / n_rails`).
+/// - Projects per-token rail charges `q_p = <w_p, x_p> / sqrt(rail_dim)` (`Charges.q`).
+/// - Traverses all `H(H+1)/2` non-planar Batcher Bitonic butterfly stages (`Seed.claim` crossing fabric),
+///   applying exact `SO(2)` Givens rotations `theta = alpha_g + sigma_{p,k} * (q_p - q_{p + 2^j})`.
+/// - Strictly preserves `||y_t||_2 == ||x_t||_2 == 1.0` (`ht = 0`, zero norm drift, zero heap allocs!).
+pub fn Tape.charged_bitonic(
+    mut t: Tape
+    x: Var
+    angles: Var
+    charge_w: Var
+    n_rails: u64
+) -> Var fails { TensorError } {
+    if t.nodes[x.id].shape.rank != 2 {
+        fail TensorError.InvalidRank { op: "charged_bitonic", expected: 2, got: t.nodes[x.id].shape.rank_u64() }
+    }
+    let rows: u64 = t.nodes[x.id].shape.ax0_size
+    let dim: u64 = t.nodes[x.id].shape.ax1_size
+    let n_gates: u64 = bitonic_num_gates(n_rails)
+    if n_gates == 0 || dim % n_rails != 0 || t.nodes[angles.id].len != n_gates || t.nodes[charge_w.id].len != dim {
+        fail TensorError.ShapeMismatch {
+            op: "charged_bitonic"
+            expected: "n_rails=2^H dividing dim=$dim, angles=$n_gates, charge_w=$dim"
+            got: "n_rails=$n_rails, angles=${t.nodes[angles.id].len}, charge_w=${t.nodes[charge_w.id].len}"
+        }
+    }
+
+    let h_bits: u64 = 0
+    while (1 << h_bits) < n_rails { h_bits += 1 }
+    let rail_dim: u64 = dim / n_rails
+    let pairs: u64 = n_rails / 2
+    let inv_sqrt_rd: f64 = 1.0 / std.f64.sqrt(rail_dim.to_f64())
+
+    let xo: u64 = t.nodes[x.id].offset
+    let ao: u64 = t.nodes[angles.id].offset
+    let wo: u64 = t.nodes[charge_w.id].offset
+    let req: bool = t.nodes[x.id].requires_grad || t.nodes[angles.id].requires_grad || t.nodes[charge_w.id].requires_grad
+    let out_shape: Shape = t.nodes[x.id].shape.clone()
+    let len: u64 = rows * dim
+    let out_off: u64 = slab_alloc(mut t, len)
+
+    ensure_len(mut t.work, dim + n_rails)
+    let o_cur: u64 = 0
+    let o_q: u64 = dim
+
+    for r in 0..rows {
+        let base: u64 = r * dim
+        for p in 0..n_rails {
+            let r_off: u64 = p * rail_dim
+            let acc: f64 = 0.0
+            for c in 0..rail_dim {
+                let xv: f32 = t.values[xo + base + r_off + c]
+                t.work[o_cur + r_off + c] = xv
+                acc += (xv * t.values[wo + r_off + c]).to_f64()
+            }
+            t.work[o_q + p] = (acc * inv_sqrt_rd).to_f32()
+        }
+
+        let stage_idx: u64 = 0
+        for k_blk in 1..=h_bits {
+            let j_rev: u64 = k_blk
+            while j_rev > 0 {
+                j_rev -= 1
+                let stride: u64 = 1 << j_rev
+                let low_mask: u64 = stride - 1
+                for pair_idx in 0..pairs {
+                    let p: u64 = ((pair_idx - (pair_idx & low_mask)) << 1) | (pair_idx & low_mask)
+                    let qw: u64 = p + stride
+                    let sigma: f64 = if ((p >> k_blk) & 1) == 1 { -1.0 } else { 1.0 }
+                    let g_idx: u64 = stage_idx * pairs + pair_idx
+                    let theta: f64 = t.values[ao + g_idx].to_f64()
+                        + sigma * (t.work[o_q + p].to_f64() - t.work[o_q + qw].to_f64())
+                    let ct: f64 = std.f64.cos(theta)
+                    let st: f64 = std.f64.sin(theta)
+                    let p_off: u64 = o_cur + p * rail_dim
+                    let q_off: u64 = o_cur + qw * rail_dim
+                    for c in 0..rail_dim {
+                        let up: f64 = t.work[p_off + c].to_f64()
+                        let uq: f64 = t.work[q_off + c].to_f64()
+                        t.work[p_off + c] = (up * ct - uq * st).to_f32()
+                        t.work[q_off + c] = (up * st + uq * ct).to_f32()
+                    }
+                }
+                stage_idx += 1
+            }
+        }
+
+        for d in 0..dim {
+            t.values[out_off + base + d] = t.work[o_cur + d]
+        }
+    }
+
+    tape_add_node(mut t, out_off, len, move out_shape, req, .ChargedBitonic { x, angles, charge_w, n_rails })
+}
+
+/// Disjoint-Site Dual-Rail Causal Frobenius / Shtuka Binding on `(S^{D-1})^L`
+/// (`constantterm/gln` `TensorSubobjectAxioms.lean` `On S` / `On S^c` + `Shtukas`):
+/// Splits `dim` into orthogonal Key-Site `S = [0..D/2)` and Value-Site `S^c = [D/2..D)`,
+/// rotates Site `S` causally with its `t - 1` predecessor via `phi = (pi/2) * sigmoid(mix_raw)`,
+/// and sphere-normalizes back onto `S^{D-1}` so `(Key_{t-1}, Value_t)` coexist on disjoint sites!
+pub fn Tape.shtuka_rail_shift(mut t: Tape, s: Var, mix_raw: Var) -> Var fails { TensorError } {
+    if t.nodes[s.id].shape.rank != 2 {
+        fail TensorError.InvalidRank { op: "shtuka_rail_shift", expected: 2, got: t.nodes[s.id].shape.rank_u64() }
+    }
+    let rows: u64 = t.nodes[s.id].shape.ax0_size
+    let dim: u64 = t.nodes[s.id].shape.ax1_size
+    if dim < 2 || dim % 2 != 0 || t.nodes[mix_raw.id].len != 1 {
+        fail TensorError.ShapeMismatch {
+            op: "shtuka_rail_shift"
+            expected: "even dim >= 2 and scalar mix_raw"
+            got: "dim=$dim, mix_len=${t.nodes[mix_raw.id].len}"
+        }
+    }
+    let half: u64 = dim / 2
+    let so: u64 = t.nodes[s.id].offset
+    let mo: u64 = t.nodes[mix_raw.id].offset
+    let req: bool = t.nodes[s.id].requires_grad || t.nodes[mix_raw.id].requires_grad
+    let out_shape: Shape = t.nodes[s.id].shape.clone()
+    let len: u64 = rows * dim
+    let out_off: u64 = slab_alloc(mut t, len)
+
+    let phi: f64 = 1.5707963267948966 * sig_f32(t.values[mo]).to_f64()
+    let c0: f64 = std.f64.cos(phi)
+    let c1: f64 = std.f64.sin(phi)
+    let eps: f64 = 1.0e-8
+    ensure_len(mut t.work, dim)
+
+    for r in 0..rows {
+        let base: u64 = r * dim
+        let u2: f64 = 0.0
+        if r == 0 {
+            for d in 0..dim {
+                let ud: f64 = t.values[so + base + d].to_f64()
+                t.work[d] = ud.to_f32()
+                u2 += ud * ud
+            }
+        } else {
+            let prev: u64 = (r - 1) * dim
+            // Site S (`0..half`): 100% pure uncorrupted current token rail!
+            for d in 0..half {
+                let ud: f64 = t.values[so + base + d].to_f64()
+                t.work[d] = ud.to_f32()
+                u2 += ud * ud
+            }
+            // Site S^c (`half..dim`): binds `t - 1`'s Site-S rail (`prev + (d - half)`) with current Site-S^c!
+            for d in half..dim {
+                let ud: f64 = c0 * t.values[so + base + d].to_f64() + c1 * t.values[so + prev + (d - half)].to_f64()
+                t.work[d] = ud.to_f32()
+                u2 += ud * ud
+            }
+        }
+        let inv_n: f64 = 1.0 / std.f64.sqrt(u2 + eps)
+        for d in 0..dim {
+            t.values[out_off + base + d] = (t.work[d].to_f64() * inv_n).to_f32()
+        }
+    }
+
+    tape_add_node(mut t, out_off, len, move out_shape, req, .ShtukaRailShift { s, mix_raw })
 }
 
 /// Passive Loxo-Rel + Chiral-Pair 2:1 GQA + Zero-Frequency NoPE Doublets + Ewald Near-Field Window
@@ -2459,6 +2632,226 @@ priv fn spinor_mobius_backward(mut t: Tape, g_off: u64, s: Var, field: Var, gamm
     }
 }
 
+priv fn charged_bitonic_backward(
+    mut t: Tape
+    g_off: u64
+    x: Var
+    angles: Var
+    charge_w: Var
+    n_rails: u64
+) {
+    let rows: u64 = t.nodes[x.id].shape.ax0_size
+    let dim: u64 = t.nodes[x.id].shape.ax1_size
+    let xo: u64 = t.nodes[x.id].offset
+    let ao: u64 = t.nodes[angles.id].offset
+    let wo: u64 = t.nodes[charge_w.id].offset
+    let need_x: bool = t.nodes[x.id].requires_grad
+    let need_a: bool = t.nodes[angles.id].requires_grad
+    let need_w: bool = t.nodes[charge_w.id].requires_grad
+    if !need_x && !need_a && !need_w { return }
+
+    let h_bits: u64 = 0
+    while (1 << h_bits) < n_rails { h_bits += 1 }
+    let n_stages: u64 = (h_bits * (h_bits + 1)) / 2
+    let rail_dim: u64 = dim / n_rails
+    let pairs: u64 = n_rails / 2
+    let inv_sqrt_rd: f64 = 1.0 / std.f64.sqrt(rail_dim.to_f64())
+
+    let states_len: u64 = (n_stages + 1) * dim
+    let o_states: u64 = 0
+    let o_q: u64 = states_len
+    let o_dq: u64 = o_q + n_rails
+    let o_dcur: u64 = o_dq + n_rails
+    ensure_len(mut t.work, o_dcur + dim)
+
+    for r in 0..rows {
+        let base: u64 = r * dim
+        for p in 0..n_rails {
+            let r_off: u64 = p * rail_dim
+            let acc: f64 = 0.0
+            for c in 0..rail_dim {
+                let xv: f32 = t.values[xo + base + r_off + c]
+                t.work[o_states + r_off + c] = xv
+                acc += (xv * t.values[wo + r_off + c]).to_f64()
+            }
+            t.work[o_q + p] = (acc * inv_sqrt_rd).to_f32()
+            t.work[o_dq + p] = 0.0
+        }
+
+        // Recompute forward trajectory across all `n_stages` into `t.work` (0 heap allocs!)
+        let st_fwd: u64 = 0
+        for k_blk in 1..=h_bits {
+            let j_rev: u64 = k_blk
+            while j_rev > 0 {
+                j_rev -= 1
+                let src_st: u64 = o_states + st_fwd * dim
+                let dst_st: u64 = o_states + (st_fwd + 1) * dim
+                for d in 0..dim { t.work[dst_st + d] = t.work[src_st + d] }
+                let stride: u64 = 1 << j_rev
+                let low_mask: u64 = stride - 1
+                for pair_idx in 0..pairs {
+                    let p: u64 = ((pair_idx - (pair_idx & low_mask)) << 1) | (pair_idx & low_mask)
+                    let qw: u64 = p + stride
+                    let sigma: f64 = if ((p >> k_blk) & 1) == 1 { -1.0 } else { 1.0 }
+                    let g_idx: u64 = st_fwd * pairs + pair_idx
+                    let theta: f64 = t.values[ao + g_idx].to_f64()
+                        + sigma * (t.work[o_q + p].to_f64() - t.work[o_q + qw].to_f64())
+                    let ct: f64 = std.f64.cos(theta)
+                    let st: f64 = std.f64.sin(theta)
+                    let p_off: u64 = dst_st + p * rail_dim
+                    let q_off: u64 = dst_st + qw * rail_dim
+                    for c in 0..rail_dim {
+                        let up: f64 = t.work[p_off + c].to_f64()
+                        let uq: f64 = t.work[q_off + c].to_f64()
+                        t.work[p_off + c] = (up * ct - uq * st).to_f32()
+                        t.work[q_off + c] = (up * st + uq * ct).to_f32()
+                    }
+                }
+                st_fwd += 1
+            }
+        }
+
+        for d in 0..dim {
+            t.work[o_dcur + d] = t.grads[g_off + base + d]
+        }
+
+        // Exact reverse sweep `st_bwd = n_stages - 1` down to `0`
+        let st_bwd: u64 = n_stages
+        let k_rev: u64 = h_bits
+        while k_rev >= 1 {
+            for j_step in 0..k_rev {
+                st_bwd -= 1
+                let post_st: u64 = o_states + (st_bwd + 1) * dim
+                let stride: u64 = 1 << j_step
+                let low_mask: u64 = stride - 1
+                for pair_idx in 0..pairs {
+                    let p: u64 = ((pair_idx - (pair_idx & low_mask)) << 1) | (pair_idx & low_mask)
+                    let qw: u64 = p + stride
+                    let sigma: f64 = if ((p >> k_rev) & 1) == 1 { -1.0 } else { 1.0 }
+                    let g_idx: u64 = st_bwd * pairs + pair_idx
+                    let theta: f64 = t.values[ao + g_idx].to_f64()
+                        + sigma * (t.work[o_q + p].to_f64() - t.work[o_q + qw].to_f64())
+                    let ct: f64 = std.f64.cos(theta)
+                    let st: f64 = std.f64.sin(theta)
+                    let p_off: u64 = p * rail_dim
+                    let q_off: u64 = qw * rail_dim
+                    let d_theta: f64 = 0.0
+                    for c in 0..rail_dim {
+                        let yp: f64 = t.work[post_st + p_off + c].to_f64()
+                        let yq: f64 = t.work[post_st + q_off + c].to_f64()
+                        let dyp: f64 = t.work[o_dcur + p_off + c].to_f64()
+                        let dyq: f64 = t.work[o_dcur + q_off + c].to_f64()
+                        d_theta += dyq * yp - dyp * yq
+                        t.work[o_dcur + p_off + c] = (dyp * ct + dyq * st).to_f32()
+                        t.work[o_dcur + q_off + c] = (-dyp * st + dyq * ct).to_f32()
+                    }
+                    if need_a {
+                        t.grads[ao + g_idx] += d_theta.to_f32()
+                    }
+                    t.work[o_dq + p] += (sigma * d_theta).to_f32()
+                    t.work[o_dq + qw] -= (sigma * d_theta).to_f32()
+                }
+            }
+            k_rev -= 1
+        }
+
+        for p in 0..n_rails {
+            let r_off: u64 = p * rail_dim
+            let dqp: f64 = t.work[o_dq + p].to_f64() * inv_sqrt_rd
+            for c in 0..rail_dim {
+                let xv: f64 = t.values[xo + base + r_off + c].to_f64()
+                let wv: f64 = t.values[wo + r_off + c].to_f64()
+                if need_x {
+                    t.grads[xo + base + r_off + c] += (t.work[o_dcur + r_off + c].to_f64() + dqp * wv).to_f32()
+                }
+                if need_w {
+                    t.grads[wo + r_off + c] += (dqp * xv).to_f32()
+                }
+            }
+        }
+    }
+}
+
+priv fn shtuka_rail_shift_backward(mut t: Tape, g_off: u64, s: Var, mix_raw: Var) {
+    let rows: u64 = t.nodes[s.id].shape.ax0_size
+    let dim: u64 = t.nodes[s.id].shape.ax1_size
+    let half: u64 = dim / 2
+    let so: u64 = t.nodes[s.id].offset
+    let mo: u64 = t.nodes[mix_raw.id].offset
+    let need_s: bool = t.nodes[s.id].requires_grad
+    let need_m: bool = t.nodes[mix_raw.id].requires_grad
+    if !need_s && !need_m { return }
+
+    let sig_m: f64 = sig_f32(t.values[mo]).to_f64()
+    let phi: f64 = 1.5707963267948966 * sig_m
+    let c0: f64 = std.f64.cos(phi)
+    let c1: f64 = std.f64.sin(phi)
+    let eps: f64 = 1.0e-8
+    let d_phi: f64 = 0.0
+    ensure_len(mut t.work, dim)
+
+    for r in 0..rows {
+        let base: u64 = r * dim
+        let u2: f64 = 0.0
+        let dot: f64 = 0.0
+        if r == 0 {
+            for d in 0..dim {
+                let ud: f64 = t.values[so + base + d].to_f64()
+                t.work[d] = ud.to_f32()
+                u2 += ud * ud
+                dot += t.grads[g_off + base + d].to_f64() * t.values[g_off + base + d].to_f64()
+            }
+            let inv_n: f64 = 1.0 / std.f64.sqrt(u2 + eps)
+            if need_s {
+                for d in 0..dim {
+                    let yv: f64 = t.values[g_off + base + d].to_f64()
+                    let dyv: f64 = t.grads[g_off + base + d].to_f64()
+                    t.grads[so + base + d] += (inv_n * (dyv - yv * dot)).to_f32()
+                }
+            }
+        } else {
+            let prev: u64 = (r - 1) * dim
+            for d in 0..half {
+                let ud: f64 = t.values[so + base + d].to_f64()
+                t.work[d] = ud.to_f32()
+                u2 += ud * ud
+                dot += t.grads[g_off + base + d].to_f64() * t.values[g_off + base + d].to_f64()
+            }
+            for d in half..dim {
+                let ud: f64 = c0 * t.values[so + base + d].to_f64() + c1 * t.values[so + prev + (d - half)].to_f64()
+                t.work[d] = ud.to_f32()
+                u2 += ud * ud
+                dot += t.grads[g_off + base + d].to_f64() * t.values[g_off + base + d].to_f64()
+            }
+            let inv_n: f64 = 1.0 / std.f64.sqrt(u2 + eps)
+            if need_s {
+                for d in 0..half {
+                    let yv: f64 = t.values[g_off + base + d].to_f64()
+                    let dyv: f64 = t.grads[g_off + base + d].to_f64()
+                    t.grads[so + base + d] += (inv_n * (dyv - yv * dot)).to_f32()
+                }
+            }
+            for d in half..dim {
+                let yv: f64 = t.values[g_off + base + d].to_f64()
+                let dyv: f64 = t.grads[g_off + base + d].to_f64()
+                let du: f64 = inv_n * (dyv - yv * dot)
+                if need_s {
+                    t.grads[so + base + d] += (c0 * du).to_f32()
+                    t.grads[so + prev + (d - half)] += (c1 * du).to_f32()
+                }
+                if need_m {
+                    let s_cur: f64 = t.values[so + base + d].to_f64()
+                    let s_prv: f64 = t.values[so + prev + (d - half)].to_f64()
+                    d_phi += du * (-c1 * s_cur + c0 * s_prv)
+                }
+            }
+        }
+    }
+    if need_m {
+        t.grads[mo] += (d_phi * 1.5707963267948966 * sig_m * (1.0 - sig_m)).to_f32()
+    }
+}
+
 priv fn poincare_log0_backward(mut t: Tape, g_off: u64, x: Var, c_raw: Var, n_heads: u64) {
     let rows: u64 = t.nodes[x.id].shape.ax0_size
     let dim: u64 = t.nodes[x.id].shape.ax1_size
@@ -3077,6 +3470,12 @@ pub fn Tape.backward(mut t: Tape, loss: Var) needs { Compute } fails { TensorErr
                     for i in 0..g_len { dot += ((t.values[bo + i] - t.values[ao + i]) * t.grads[g_off + i]).to_f64() }
                     t.grads[ro] += (dot * (g * om_g).to_f64()).to_f32()
                 }
+            }
+            .ChargedBitonic { x, angles, charge_w, n_rails } => {
+                charged_bitonic_backward(mut t, g_off, x, angles, charge_w, n_rails)
+            }
+            .ShtukaRailShift { s, mix_raw } => {
+                shtuka_rail_shift_backward(mut t, g_off, s, mix_raw)
             }
         }
     }
