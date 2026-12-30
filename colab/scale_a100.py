@@ -623,9 +623,15 @@ class FrontierModel(nn.Module):
                         for blk in self.blocks:
                             s_cur = blk(s_cur, spinor_anchor=s_pre)
                 s_cur = s_cur.detach()
+            use_ckpt = self.training and tokens.is_cuda and (n_loops_eff * len(self.blocks) >= 12)
             for _ in range(n_loops_eff):
                 for blk in self.blocks:
-                    s_cur = blk(s_cur, spinor_anchor=s_pre)
+                    if use_ckpt:
+                        s_cur = torch.utils.checkpoint.checkpoint(
+                            blk, s_cur, 1.0, s_pre, use_reentrant=False
+                        )
+                    else:
+                        s_cur = blk(s_cur, spinor_anchor=s_pre)
             scale = math.sqrt(float(self.cfg.model_dim))
             logits = self.lm_head(s_cur) * scale
             return logits, s_cur
