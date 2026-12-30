@@ -430,6 +430,8 @@ def main() -> None:
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         scaler.step(opt)
         scaler.update()
+        if not math.isfinite(step_ce):
+            raise RuntimeError(f"Non-finite training CE at step {step}/{args.steps}: {step_ce}")
         last_loss = step_ce
         if hasattr(pbar, "set_postfix"):
             pbar.set_postfix(ce=f"{last_loss:.3f}", lr=f"{lr_now:.2e}")

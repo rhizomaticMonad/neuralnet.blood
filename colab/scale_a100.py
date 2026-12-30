@@ -326,28 +326,27 @@ def _gdn2_chunkwise(
     kk = torch.matmul(kc, kc.transpose(-1, -2))  # [N, B, H, C, C] Tensor-Core GEMM
     qk = torch.matmul(qc, kc.transpose(-1, -2))  # [N, B, H, C, C] Tensor-Core GEMM
 
-    eye_c = torch.eye(c, device=device, dtype=tc_dtype)
+    eye_c = torch.eye(c, device=device, dtype=torch.float32)
     tril_inc = torch.tril(torch.ones((c, c), device=device, dtype=torch.bool), diagonal=0)
-    tril_strict_tc = torch.tril(torch.ones((c, c), device=device, dtype=tc_dtype), diagonal=-1)
+    tril_strict_f = torch.tril(torch.ones((c, c), device=device, dtype=torch.float32), diagonal=-1)
     tau = (
         torch.sigmoid(thresh_param.float()).view(1, n_heads, 1)
         if thresh_param is not None
         else None
     )
 
-    state = torch.zeros(bsz, n_heads, d, d, device=device, dtype=tc_dtype)
+    state = torch.zeros(bsz, n_heads, d, d, device=device, dtype=torch.float32)
     y_chunks: List[torch.Tensor] = []
-    n_stages = max(1, int(math.ceil(math.log2(max(2, c)))))
 
     for n in range(n_chunks):
-        kn = kc[n]  # [B, H, C, D]
-        qn = qc[n]  # [B, H, C, D]
-        un = uc[n]  # [B, H, C, D]
-        bn = bc[n]  # [B, H, C]
+        kn = kc[n].float()  # [B, H, C, D]
+        qn = qc[n].float()  # [B, H, C, D]
+        un = uc[n].float()  # [B, H, C, D]
+        bn = bc[n]          # [B, H, C] fp32
 
         ks = torch.matmul(kn, state)  # [B, H, C, D]
         if tau is not None:
-            diff = (vc[n] - ks).float()
+            diff = vc[n].float() - ks
             surp = (diff * diff).mean(dim=-1)
             g_gate = torch.sigmoid(6.0 * (surp - tau))
             a_eff = (1.0 - g_gate * (1.0 - ac_raw[n])).clamp(1e-5, 1.0)
@@ -357,27 +356,21 @@ def _gdn2_chunkwise(
 
         gam_n = torch.exp(gn)
         g_diff = gn.unsqueeze(-1) - gn.unsqueeze(-2)
-        decay_inc = (
-            torch.exp(torch.where(tril_inc, g_diff, torch.zeros_like(g_diff))) * tril_inc.float()
-        ).to(tc_dtype)
-        decay_strict = decay_inc * tril_strict_tc
+        decay_inc_f = torch.exp(torch.where(tril_inc, g_diff, torch.zeros_like(g_diff))) * tril_inc.float()
+        decay_strict_f = decay_inc_f * tril_strict_f
 
-        # Exact nilpotent factored Neumann inverse (I - N)^{-1} = prod_{j=0}^{log2(C)-1} (I + N^{2^j})
-        n_cur = -(bn.to(tc_dtype).unsqueeze(-1) * decay_strict * kk[n])
-        inv_lhs = eye_c + n_cur
-        for _ in range(n_stages - 1):
-            n_cur = torch.matmul(n_cur, n_cur)
-            inv_lhs = torch.matmul(inv_lhs, eye_c + n_cur)
-
-        rhs_n = un - (bn * gam_n).to(tc_dtype).unsqueeze(-1) * ks
-        delta = torch.matmul(inv_lhs, rhs_n)
+        # 64x-collapsed [B, H, C, C] FP32 unitriangular forward substitution:
+        # immune to the (62 choose 31) ~ 4.65e17 uncancelled binomial blowup of explicit N^{2^j} powers!
+        lhs_n = eye_c + bn.unsqueeze(-1) * decay_strict_f * kk[n].float()
+        rhs_n = un - (bn * gam_n).unsqueeze(-1) * ks
+        delta = torch.linalg.solve_triangular(lhs_n, rhs_n, upper=False, unitriangular=True)
 
         qs = torch.matmul(qn, state)
-        yn = gam_n.to(tc_dtype).unsqueeze(-1) * qs + torch.matmul(decay_inc * qk[n], delta)
+        yn = (gam_n.unsqueeze(-1) * qs + torch.matmul(decay_inc_f * qk[n].float(), delta)).to(tc_dtype)
         y_chunks.append(yn)
 
-        dend = torch.exp(gn[..., -1:] - gn).to(tc_dtype).unsqueeze(-1)
-        gend = gam_n[..., -1].to(tc_dtype).unsqueeze(-1).unsqueeze(-1)
+        dend = torch.exp(gn[..., -1:] - gn).unsqueeze(-1)
+        gend = gam_n[..., -1].unsqueeze(-1).unsqueeze(-1)
         state = state * gend + torch.matmul(kn.transpose(-1, -2), delta * dend)
 
     return torch.cat(y_chunks, dim=2)[:, :, :seq_len, :].to(orig_dtype)
