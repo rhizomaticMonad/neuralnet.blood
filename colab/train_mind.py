@@ -750,39 +750,75 @@ def synthesize_grounded_socratic_sft(
     examples: List[Dict[str, str]] = []
     rejected_bleed = 0
     t0 = time.perf_counter()
-    print(f"  [Stage-2 SFT] Synthesizing up to {n_examples} clean non-fiction Socratic dialogues on A100 ($0 API cost)...")
+    print(f"  [Stage-2 SFT] Synthesizing up to {n_examples} clean non-fiction Socratic dialogues on GPU ($0 API cost)...")
     base_model.eval()
-    for idx, p in enumerate(picks, 1):
-        if len(examples) >= n_examples:
-            break
-        prompt = f"Work: {p['work_title']} ({p['section']})\nPassage:\n\"{p['text']}\"\n\nWrite USER: and MIND: now."
-        raw = chat_reply(base_model, tokenizer, synth_sys, prompt, device, max_new_tokens=300)
-        m_u = re.search(r"USER:\s*(.+?)\s*MIND:", raw, re.S | re.I)
-        m_m = re.search(r"MIND:\s*(.+)$", raw, re.S | re.I)
-        if not m_u or not m_m:
-            continue
-        user_txt = re.sub(r"\s+", " ", m_u.group(1)).strip().strip('"')
-        mind_txt = re.sub(r"\s+", " ", m_m.group(1)).strip().strip('"')
-        if len(user_txt.split()) < 8 or len(mind_txt.split()) < 20:
-            continue
-        if has_character_bleed(user_txt, mind_txt, name, str(p["work_title"])):
-            rejected_bleed += 1
-            continue
-        examples.append(
-            {
-                "work": str(p["work_title"]),
-                "section": str(p["section"]),
-                "passage_text": str(p["text"]),
-                "user": user_txt,
-                "assistant": mind_txt,
-                "is_anchor": False,
-            }
-        )
-        if idx % 20 == 0 or len(examples) == n_examples or idx == len(picks):
+    orig_pad_side = getattr(tokenizer, "padding_side", "right")
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token_id = tokenizer.eos_token_id
+    tokenizer.padding_side = "left"
+    synth_batch = 8
+    try:
+        for b0 in range(0, len(picks), synth_batch):
+            if len(examples) >= n_examples:
+                break
+            chunk = picks[b0 : b0 + synth_batch]
+            formatted_prompts: List[str] = []
+            for p in chunk:
+                u_prompt = f"Work: {p['work_title']} ({p['section']})\nPassage:\n\"{p['text']}\"\n\nWrite USER: and MIND: now."
+                msgs = [
+                    {"role": "system", "content": synth_sys},
+                    {"role": "user", "content": u_prompt},
+                ]
+                formatted_prompts.append(apply_chat_template_no_think(tokenizer, msgs, add_generation_prompt=True))
+            inp = tokenizer(formatted_prompts, return_tensors="pt", padding=True).to(device)
+            prev_cache = getattr(base_model.config, "use_cache", True)
+            base_model.config.use_cache = True
+            try:
+                with torch.no_grad():
+                    gen = base_model.generate(
+                        **inp,
+                        max_new_tokens=280,
+                        do_sample=True,
+                        temperature=0.75,
+                        top_p=0.9,
+                        use_cache=True,
+                        pad_token_id=tokenizer.pad_token_id,
+                    )
+            finally:
+                base_model.config.use_cache = prev_cache
+            prompt_len = inp["input_ids"].shape[1]
+            for p, row_ids in zip(chunk, gen):
+                if len(examples) >= n_examples:
+                    break
+                raw = tokenizer.decode(row_ids[prompt_len:], skip_special_tokens=True).strip()
+                m_u = re.search(r"USER:\s*(.+?)\s*MIND:", raw, re.S | re.I)
+                m_m = re.search(r"MIND:\s*(.+)$", raw, re.S | re.I)
+                if not m_u or not m_m:
+                    continue
+                user_txt = re.sub(r"\s+", " ", m_u.group(1)).strip().strip('"')
+                mind_txt = re.sub(r"\s+", " ", m_m.group(1)).strip().strip('"')
+                if len(user_txt.split()) < 8 or len(mind_txt.split()) < 20:
+                    continue
+                if has_character_bleed(user_txt, mind_txt, name, str(p["work_title"])):
+                    rejected_bleed += 1
+                    continue
+                examples.append(
+                    {
+                        "work": str(p["work_title"]),
+                        "section": str(p["section"]),
+                        "passage_text": str(p["text"]),
+                        "user": user_txt,
+                        "assistant": mind_txt,
+                        "is_anchor": False,
+                    }
+                )
+            done_idx = min(len(picks), b0 + len(chunk))
             print(
-                f"    synthesized {idx}/{len(picks)} -> kept {len(examples)} clean "
+                f"    synthesized {done_idx}/{len(picks)} -> kept {len(examples)} clean "
                 f"(rejected {rejected_bleed} bleed/cliché, {time.perf_counter()-t0:.1f}s)"
             )
+    finally:
+        tokenizer.padding_side = orig_pad_side
 
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_cache = cache_path.with_suffix(".jsonl.tmp")
@@ -871,14 +907,20 @@ def chat_reply(
     ]
     text = apply_chat_template_no_think(tokenizer, messages, add_generation_prompt=True)
     inputs = tokenizer(text, return_tensors="pt").to(device)
-    out = model.generate(
-        **inputs,
-        max_new_tokens=max_new_tokens,
-        do_sample=True,
-        temperature=0.75,
-        top_p=0.9,
-        pad_token_id=tokenizer.eos_token_id,
-    )
+    prev_cache = getattr(model.config, "use_cache", True)
+    model.config.use_cache = True
+    try:
+        out = model.generate(
+            **inputs,
+            max_new_tokens=max_new_tokens,
+            do_sample=True,
+            temperature=0.75,
+            top_p=0.9,
+            use_cache=True,
+            pad_token_id=tokenizer.eos_token_id,
+        )
+    finally:
+        model.config.use_cache = prev_cache
     gen_ids = out[0][inputs["input_ids"].shape[1] :]
     return tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
 
@@ -926,14 +968,17 @@ def run_cartridge_mode(
     out_dir.mkdir(parents=True, exist_ok=True)
     db_path = mind_dir / "memory.sqlite"
 
-    print(f"  Loading base model `{base_model_id}` in bf16...")
+    has_hw_bf16 = device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8
+    dtype = torch.bfloat16 if has_hw_bf16 else torch.float16
+    print(f"  Loading base model `{base_model_id}` in {dtype}...")
     tokenizer = AutoTokenizer.from_pretrained(base_model_id)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
     base_model = AutoModelForCausalLM.from_pretrained(base_model_id, dtype=dtype, device_map="auto")
+    vram_gb = (torch.cuda.get_device_properties(device).total_memory / (1024**3)) if device.type == "cuda" else 64.0
+    use_grad_ckpt = vram_gb < 22.0
 
-    # 1. Pre-training synthesis of Stage-2 Grounded Socratic SFT dialogues (using clean base model!)
+    # 1. Pre-training synthesis of Stage-2 Grounded Socratic SFT dialogues (using clean base model with full KV cache!)
     sft_cache = out_dir / "socratic_sft.jsonl"
     sft_dialogues: List[Dict[str, str]] = []
     if sft_steps > 0 and sft_synth_count > 0:
@@ -965,6 +1010,13 @@ def run_cartridge_mode(
         ctrl_cites[pid] = cites
         ctrl_prompt[pid] = chat_reply(base_model, tokenizer, build_author_system_prompt(manifest, None), vn, device)
         ctrl_rag[pid] = chat_reply(base_model, tokenizer, build_author_system_prompt(manifest, cites), vn, device)
+
+    if use_grad_ckpt:
+        base_model.config.use_cache = False
+        base_model.gradient_checkpointing_enable()
+        if hasattr(base_model, "enable_input_require_grads"):
+            base_model.enable_input_require_grads()
+        print(f"  [vram-guard] Enabled gradient checkpointing during training for {vram_gb:.1f} GB GPU.")
 
     # 3. Attach corpus-scaled all-linear LoRA adapter (or resume from Stage-1 CPT checkpoint!)
     ckpt_cpt_dir = out_dir / "ckpt_cpt"
@@ -1029,6 +1081,7 @@ def run_cartridge_mode(
         t0 = time.perf_counter()
         last_cpt_loss = 0.0
 
+        scaler_cpt = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and not has_hw_bf16))
         pbar_cpt = tqdm(range(1, eff_cpt_steps + 1), desc=f"CPT[{mind_id}]", leave=False, dynamic_ncols=True)
         for step in pbar_cpt:
             lr_now = wsd_lr(step, eff_cpt_steps, lr, min_lr_ratio=0.1)
@@ -1040,11 +1093,15 @@ def run_cartridge_mode(
                 idx = int(torch.randint(0, len(token_blocks), (1,), generator=rng).item())
                 seq = token_blocks[idx]
                 inp = torch.tensor([seq], dtype=torch.long, device=device)
-                out = model(input_ids=inp, labels=inp)
-                (out.loss / grad_accum).backward()
+                with torch.amp.autocast(device_type=device.type, dtype=dtype, enabled=(device.type == "cuda")):
+                    out = model(input_ids=inp, labels=inp)
+                    loss_sc = out.loss / grad_accum
+                scaler_cpt.scale(loss_sc).backward()
                 step_loss += float(out.loss.item()) / grad_accum
+            scaler_cpt.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
+            scaler_cpt.step(opt)
+            scaler_cpt.update()
             last_cpt_loss = step_loss
             if hasattr(pbar_cpt, "set_postfix"):
                 pbar_cpt.set_postfix(loss=f"{last_cpt_loss:.3f}")
@@ -1133,6 +1190,7 @@ def run_cartridge_mode(
             f"  Stage-2 RAFT Socratic SFT (NEFTune=5.0): {len(encoded_sft)} clean dialogues + 10% anchor ({len(encoded_anchors)} pairs) "
             f"| steps={eff_sft_steps} (capped from {sft_steps}) | lr={sft_lr}"
         )
+        scaler_sft = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and not has_hw_bf16))
         pbar_sft = tqdm(range(1, eff_sft_steps + 1), desc=f"SFT[{mind_id}]", leave=False, dynamic_ncols=True)
         try:
             for step in pbar_sft:
@@ -1151,11 +1209,15 @@ def run_cartridge_mode(
                         ids, labs = encoded_sft[si]
                     inp = torch.tensor([ids], dtype=torch.long, device=device)
                     lbl = torch.tensor([labs], dtype=torch.long, device=device)
-                    out = model(input_ids=inp, labels=lbl)
-                    (out.loss / grad_accum).backward()
+                    with torch.amp.autocast(device_type=device.type, dtype=dtype, enabled=(device.type == "cuda")):
+                        out = model(input_ids=inp, labels=lbl)
+                        s_loss_sc = out.loss / grad_accum
+                    scaler_sft.scale(s_loss_sc).backward()
                     s_loss += float(out.loss.item()) / grad_accum
+                scaler_sft.unscale_(opt_sft)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                opt_sft.step()
+                scaler_sft.step(opt_sft)
+                scaler_sft.update()
                 last_sft_loss = s_loss
                 if hasattr(pbar_sft, "set_postfix"):
                     pbar_sft.set_postfix(loss=f"{last_sft_loss:.3f}")
@@ -1200,6 +1262,9 @@ def run_cartridge_mode(
     print(f"  [gguf] Baked & embedded portable `{gguf_file.name}` ({gguf_info['bytes'] / (1024*1024):.1f} MB, {gguf_info['tensors']} F16 tensors)")
 
     # 7. Evaluate System C (Mind Expert LoRA + Verbatim SQLite RAG) + Witness Transclusion Gate!
+    if use_grad_ckpt and hasattr(model, "gradient_checkpointing_disable"):
+        model.gradient_checkpointing_disable()
+    model.config.use_cache = True
     print(f"  Running post-training System C (Mind Expert + SQLite RAG) on {len(eval_items)} golden prompts...")
     model.eval()
     leaks_a = leaks_b = leaks_c = 0
@@ -1320,7 +1385,7 @@ def main() -> None:
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    use_bf16 = device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8
     print(f"Device: {device} ({torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'}) | bf16={use_bf16}")
 
     mind_dir, manifest = ensure_mind_data(args.mind)

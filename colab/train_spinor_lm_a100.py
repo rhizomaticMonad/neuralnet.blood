@@ -142,7 +142,8 @@ def synthesize_teacher_dialogues(
 
     print(f"[teacher-distill] Loading `{teacher_model_id}` on {device} to synthesize {count} grounded Socratic dialogues...")
     tok = AutoTokenizer.from_pretrained(teacher_model_id)
-    dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
+    has_hw_bf16 = device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8
+    dtype = torch.bfloat16 if has_hw_bf16 else torch.float16
     teacher = AutoModelForCausalLM.from_pretrained(teacher_model_id, dtype=dtype, device_map="auto")
     teacher.eval()
 
@@ -159,30 +160,46 @@ def synthesize_teacher_dialogues(
         "Given a primary philosophical passage, write a sharp 2-turn Socratic dialogue (`Question:` followed by `Reflection:`) "
         "in crisp, timeless literary English with zero modern AI filler and zero em-dashes."
     )
-    for idx, ex in enumerate(picks, 1):
-        msgs = [
-            {"role": "system", "content": sys_msg},
-            {"role": "user", "content": f'Primary passage:\n"{ex}"\n\nWrite `Question:` and `Reflection:` now:'},
-        ]
-        try:
-            prompt = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
-        except TypeError:
-            prompt = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
-        inp = tok(prompt, return_tensors="pt").to(device)
-        with torch.no_grad():
-            gen = teacher.generate(
-                **inp,
-                max_new_tokens=220,
-                do_sample=True,
-                temperature=0.65,
-                top_p=0.9,
-                pad_token_id=tok.eos_token_id,
-            )
-        out = tok.decode(gen[0][inp["input_ids"].shape[1] :], skip_special_tokens=True).strip()
-        if len(out.split()) >= 25:
-            dialogues.append(f"{out}\n\nPrimary Witness:\n{ex}")
-        if idx % 25 == 0 or idx == len(picks):
-            print(f"  [teacher-distill] {idx}/{len(picks)} -> {len(dialogues)} dialogues synthesized")
+    orig_pad_side = getattr(tok, "padding_side", "right")
+    if tok.pad_token_id is None:
+        tok.pad_token_id = tok.eos_token_id
+    tok.padding_side = "left"
+    synth_batch = 8
+    try:
+        for b0 in range(0, len(picks), synth_batch):
+            chunk = picks[b0 : b0 + synth_batch]
+            prompts: List[str] = []
+            for ex in chunk:
+                msgs = [
+                    {"role": "system", "content": sys_msg},
+                    {"role": "user", "content": f'Primary passage:\n"{ex}"\n\nWrite `Question:` and `Reflection:` now:'},
+                ]
+                try:
+                    p_str = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+                except TypeError:
+                    p_str = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+                prompts.append(p_str)
+            inp = tok(prompts, return_tensors="pt", padding=True).to(device)
+            with torch.no_grad():
+                gen = teacher.generate(
+                    **inp,
+                    max_new_tokens=220,
+                    do_sample=True,
+                    temperature=0.65,
+                    top_p=0.9,
+                    use_cache=True,
+                    pad_token_id=tok.pad_token_id,
+                )
+            prompt_len = inp["input_ids"].shape[1]
+            for ex, row_ids in zip(chunk, gen):
+                out = tok.decode(row_ids[prompt_len:], skip_special_tokens=True).strip()
+                if len(out.split()) >= 25:
+                    dialogues.append(f"{out}\n\nPrimary Witness:\n{ex}")
+            done_idx = min(len(picks), b0 + len(chunk))
+            if done_idx % 24 < synth_batch or done_idx == len(picks):
+                print(f"  [teacher-distill] {done_idx}/{len(picks)} -> {len(dialogues)} dialogues synthesized")
+    finally:
+        tok.padding_side = orig_pad_side
 
     del teacher
     if torch.cuda.is_available():
@@ -233,7 +250,7 @@ def eval_perplexity_by_loops(
     batch_size: int,
     loop_counts: List[int],
     device: torch.device,
-    use_bf16: bool,
+    amp_dtype: torch.dtype,
 ) -> Dict[int, Tuple[float, float]]:
     """Evaluate validation NLL & Perplexity across test-time loop depths `R in {1, 2, 4, 6}`!"""
     model.eval()
@@ -250,9 +267,9 @@ def eval_perplexity_by_loops(
                 break
             seqs = torch.stack([val_tensor[s : s + ctx_len + 1] for s in b_starts]).to(device)
             inp, tgt = seqs[:, :-1], seqs[:, 1:]
-            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
                 logits, _ = model.forward_hidden(inp, loop_override=r_loops)
-                loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), tgt.reshape(-1))
+                loss = F.cross_entropy(logits.float().reshape(-1, logits.size(-1)), tgt.reshape(-1))
             losses.append(float(loss.item()))
         mean_nll = sum(losses) / max(1, len(losses))
         results[r_loops] = (round(mean_nll, 4), round(math.exp(min(15.0, mean_nll)), 2))
@@ -268,7 +285,7 @@ def generate_spinor_prose(
     max_new_tokens: int,
     ctx_len: int,
     device: torch.device,
-    use_bf16: bool,
+    amp_dtype: torch.dtype,
     temperature: float = 0.72,
     top_k: int = 40,
 ) -> str:
@@ -277,7 +294,7 @@ def generate_spinor_prose(
     x = torch.tensor([ids[-ctx_len:]], dtype=torch.long, device=device)
     for _ in range(max_new_tokens):
         xc = x[:, -ctx_len:]
-        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
             logits, _ = model.forward_hidden(xc, loop_override=loops)
         nxt = logits[:, -1, :].float() / max(0.05, temperature)
         # Mild repetition penalty (1.12) across recent 96 tokens
@@ -312,7 +329,8 @@ def main() -> None:
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    has_hw_bf16 = device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8
+    amp_dtype = torch.bfloat16 if has_hw_bf16 else torch.float16
     torch.manual_seed(args.seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
@@ -388,6 +406,7 @@ def main() -> None:
     save_every = max(50, args.steps // 16)
     last_loss = 0.0
 
+    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and not has_hw_bf16))
     pbar = tqdm(range(start_step, args.steps + 1), desc=f"SpinorLM[{args.preset}]", dynamic_ncols=True)
     for step in pbar:
         model.train()
@@ -400,15 +419,17 @@ def main() -> None:
             starts = torch.randint(0, max_start, (args.batch_size,), generator=rng)
             batch = torch.stack([train_tensor[int(s) : int(s) + args.ctx_len + 1] for s in starts]).to(device)
             inp, tgt = batch[:, :-1], batch[:, 1:]
-            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
                 logits, h_fin = model.forward_hidden(inp)
-                ce = F.cross_entropy(logits.reshape(-1, eff_vocab), tgt.reshape(-1))
+                ce = F.cross_entropy(logits.float().reshape(-1, eff_vocab), tgt.reshape(-1))
                 j_loss = model.jepa_loss(h_fin)
                 tot = ce + (0.08 * j_loss if j_loss is not None else 0.0)
-            (tot / args.grad_accum).backward()
+            scaler.scale(tot / args.grad_accum).backward()
             step_ce += float(ce.item()) / args.grad_accum
+        scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        opt.step()
+        scaler.step(opt)
+        scaler.update()
         last_loss = step_ce
         if hasattr(pbar, "set_postfix"):
             pbar.set_postfix(ce=f"{last_loss:.3f}", lr=f"{lr_now:.2e}")
@@ -421,7 +442,7 @@ def main() -> None:
             os.replace(tmp_w, ckpt_weights)
 
             loop_eval = eval_perplexity_by_loops(
-                model, val_tensor, min(args.ctx_len, 256), max(2, args.batch_size // 2), [1, 2, 4], device, use_bf16
+                model, val_tensor, min(args.ctx_len, 256), max(2, args.batch_size // 2), [1, 2, 4], device, amp_dtype
             )
             st_obj = {
                 "track": f"Job B: Sovereign Spinor-LM ({args.preset})",
@@ -443,7 +464,7 @@ def main() -> None:
 
     # Final multi-depth evaluation (`R = 1, 2, 4, 6`) + English Philosophical Generation Samples!
     final_eval = eval_perplexity_by_loops(
-        model, val_tensor, min(args.ctx_len, 256), max(2, args.batch_size // 2), [1, 2, 4, 6], device, use_bf16
+        model, val_tensor, min(args.ctx_len, 256), max(2, args.batch_size // 2), [1, 2, 4, 6], device, amp_dtype
     )
     probes = [
         "Question: Why does human greatness require resistance rather than comfort?\nReflection:",
@@ -457,8 +478,8 @@ def main() -> None:
         f"- **Held-Out Perplexity by Test-Time Loop Depth:** `R=1: {final_eval[1][1]}` | `R=2: {final_eval[2][1]}` | `R=4: {final_eval[4][1]}` | `R=6: {final_eval[6][1]}`\n",
     ]
     for pr in probes:
-        s_r1 = generate_spinor_prose(model, tok, pr, loops=1, max_new_tokens=110, ctx_len=args.ctx_len, device=device, use_bf16=use_bf16)
-        s_r4 = generate_spinor_prose(model, tok, pr, loops=4, max_new_tokens=110, ctx_len=args.ctx_len, device=device, use_bf16=use_bf16)
+        s_r1 = generate_spinor_prose(model, tok, pr, loops=1, max_new_tokens=110, ctx_len=args.ctx_len, device=device, amp_dtype=amp_dtype)
+        s_r4 = generate_spinor_prose(model, tok, pr, loops=4, max_new_tokens=110, ctx_len=args.ctx_len, device=device, amp_dtype=amp_dtype)
         sample_lines.append(f"---\n\n### Prompt\n`{pr}`\n\n#### `R = 1` Loop (Fast System-1 Pass)\n{s_r1}\n\n#### `R = 4` Loops (Deep Recurrent Spinor Fixed-Point)\n{s_r4}\n")
 
     (out_dir / "samples.md").write_text("\n".join(sample_lines), encoding="utf-8")
