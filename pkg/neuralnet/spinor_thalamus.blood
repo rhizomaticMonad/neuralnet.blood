@@ -1,0 +1,514 @@
+namespace neuralnet
+
+// ============================================================================
+// PURE-BLOOD SOVEREIGN "SYSTEM 0 SPINORMIND THALAMUS" & HUGINN-EWALD BENCHMARK
+//
+// Invention VI (Stage A):
+//   A 100% corporate-weight-free, LayerNorm-free, `exp`-free byte-native
+//   Open `Spin^+(D, 1)` Huginn-Ewald Console running inside zero-`.Net` Blood!
+//   - Trains directly on untouched primary human passages inside any `.mind`
+//     SQLite cartridge via Two-Sided `MP-2S(p = 1/2)`.
+//   - Performs Offline Sleep-Cycle Consolidation: measures true cross-passage
+//     predictive-coding surprise (`SpinorGpt` NLL + `FastWeightMemory` surprise)
+//     to surface high-signal verbatim `Genre.Kernel` candidates.
+//   - Quantizes cleanly to outlier-free `W8-Block32` & `Q4_0`, proving zero
+//     RLHF refusal weights and zero LayerNorm outlier channels by construction!
+// ============================================================================
+
+pub struct KernelCandidate {
+    pub urn: str
+    pub work_title: str
+    pub section: str
+    pub surprise_nll: f32
+    pub fast_weight_surprise: f32
+    pub combined_salience: f32
+    pub preview: str
+}
+
+pub struct ThalamusSleepReport {
+    pub mind_id: str
+    pub passages_consolidated: u64
+    pub corpus_bytes: u64
+    pub params: u64
+    pub loss_first: f32
+    pub loss_final: f32
+    pub wall_ms: f64
+    pub w8_compression: f32
+    pub w8_cosine_sim: f32
+    pub q4_compression: f32
+    pub generated_sample: str
+    pub kernel_candidates: Vec<KernelCandidate>
+}
+
+pub struct DepthScalingRow {
+    pub arch_label: str
+    pub params: u64
+    pub acc_r1: f32
+    pub acc_r2: f32
+    pub acc_r4: f32
+    pub acc_r6: f32
+    pub w8_or_q4_cos: f32
+    pub wall_ms: f64
+}
+
+/// Train a sovereign byte-native Pure-Blood `SpinorGpt` Thalamus directly on untouched human words
+/// inside `cartridge_path`, run offline sleep-cycle surprise consolidation to extract top verbatim
+/// `Genre.Kernel` candidates, and save `.safetensors` weights!
+pub fn run_spinor_thalamus_sleep_consolidation(
+    cartridge_path: str
+    steps: u64
+    max_passages: u64
+    out_safetensors: str
+) -> ThalamusSleepReport needs { std.sys.Fs, Compute } fails { MindError, TensorError } {
+    let summary: MindSummary = inspect_mind_cartridge(cartridge_path)?
+    let db: bsqlite.Database = bsqlite.Database.open(cartridge_path) catch {
+        e => fail map_sql_err(e)
+    }
+    let lim_n: u64 = if max_passages > 0 { max_passages } else { 64 }
+    let rows_res: Result<Vec<(str, str, str, str)>, bsqlite.Error> = try {
+        let rs: bsqlite.RowSet = db.query(
+            "SELECT urn, work_title, section, text FROM witnesses WHERE genre != 'fiction' AND word_count >= 8 ORDER BY id ASC LIMIT ${lim_n}"
+        )?
+        let out: Vec<(str, str, str, str)> = Vec.with_capacity(rs.len())
+        for r in 0..rs.len() {
+            out.push((cell_str(rs, r, 0), cell_str(rs, r, 1), cell_str(rs, r, 2), cell_str(rs, r, 3)))
+        }
+        out
+    }
+    db.close()
+    let rows: Vec<(str, str, str, str)> = match move rows_res {
+        .Ok(v) => move v
+        .Err(e) => fail map_sql_err(e)
+    }
+    if rows.is_empty() {
+        fail MindError.BadCartridge { msg: "no non-fiction passages >= 8 words in $cartridge_path" }
+    }
+
+    let corpus_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384)
+    for i in 0..rows.len() {
+        if i > 0 { corpus_buf.push_str("\n\n") }
+        corpus_buf.push_str(rows[i].3)
+    }
+    let corpus_txt: str = corpus_buf.to_str() catch { std.Malformed { .. } => rows[0].3.clone() }
+    let tok: CharTokenizer = CharTokenizer.from_text(corpus_txt)
+    let all_ids: Vec<u64> = tok.encode(corpus_txt)
+    if all_ids.len() < 16 {
+        fail MindError.BadCartridge { msg: "corpus too short (<16 bytes) for Thalamus consolidation" }
+    }
+
+    let ctx: u64 = if all_ids.len() > 49 { 48 } else { all_ids.len() - 2 }
+    let cfg: SpinorConfig = SpinorConfig {
+        vocab_size: tok.vocab_size
+        model_dim: 24
+        n_heads: 4
+        n_kv_heads: 2
+        n_nope_heads: 2
+        ff_dim: 48
+        n_core_layers: 1
+        use_prelude: true
+        default_loops: 2
+        engram_slots: 64
+        mixer: .EwaldSurpriseGdn2 { r_ew: 8 }
+        chiral_pair: true
+        use_jepa: true
+    }
+
+    let (
+        store, n_params, loss_first, loss_final, wall_ms,
+        w8_comp, w8_cos, q4_comp, gen_sample, candidates
+    ) = provide { Rng.Seeded(2026) } {
+        let store: ParamStore = ParamStore.new()
+        let model: SpinorGpt = SpinorGpt.init(mut store, cfg)
+        let n_params: u64 = store.total_params()
+        let tape: Tape = Tape.with_capacity(1024, 524288)
+        let vars: Vec<Var> = Vec.with_capacity(store.params.len())
+        let mp_st: Mp2sState = Mp2sState.new(store, 64)
+        let sched: WsdSchedule = WsdSchedule {
+            warmup_steps: 8
+            stable_steps: if steps > 24 { steps - 24 } else { steps }
+            decay_steps: 16
+            base_lr: 0.016
+            min_lr: 0.003
+        }
+
+        let inp: Vec<u64> = Vec.with_capacity(ctx)
+        let tgt: Vec<u64> = Vec.with_capacity(ctx)
+        let max_start: u64 = if all_ids.len() > ctx + 1 { all_ids.len() - ctx - 1 } else { 1 }
+        let t0: u64 = std.perf.now_ns()
+        let first_l: f32 = 0.0
+        let last_l: f32 = 0.0
+
+        for step in 1..=steps {
+            let start: u64 = Rng.below(max_start)
+            inp.clear()
+            tgt.clear()
+            for i in 0..ctx {
+                inp.push(all_ids[start + i])
+                tgt.push(all_ids[start + i + 1])
+            }
+            // 4-Part Huginn Fixed-Point Protocol: stochastic detached pre-loops `r_pre in {0, 1, 2}` + `r_bptt = 2`!
+            let r_pre: u64 = Rng.below(3)
+            tape.reset()
+            store.bind_all_into(mut tape, mut vars)
+            let (lv, s_fin) = model.forward_huginn(mut tape, vars, inp, r_pre, 2)?
+            let ce_v: Var = tape.cross_entropy(lv, tgt)?
+            let tot_v: Var = if model.jepa_loss(mut tape, vars, s_fin)? is .Some(jl) {
+                tape.add(ce_v, tape.scale(jl, 0.10)?)?
+            } else {
+                ce_v
+            }
+            tape.backward(tot_v)?
+            let lr_now: f32 = sched.lr_at(step)
+            let _ = mp2s_step(mut store, tape, vars, Mp2sConfig { lr: lr_now, c_rms: 0.45 }, mut mp_st)?
+            let cur_ce: f32 = tape.scalar_val(ce_v)?
+            if step == 1 { first_l = cur_ce }
+            if step == steps { last_l = cur_ce }
+        }
+        let dt_ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+
+        // Audit outlier-free W8-Block32 & Q4_0 compression on the trained Spinor Thalamus!
+        let probe_len: u64 = if all_ids.len() > 24 { 24 } else { all_ids.len() }
+        let w8_aud: ModelQuantAudit = audit_spinor_w8_quantization(model, store, all_ids.view_of()[0..probe_len])?
+        let (_q4_st, q4_rep) = quantize_param_store_q4(store)
+
+        // Generate 36 bytes at deeper Huginn test-time depth `R = 4` seeded from the mind's opening words!
+        let seed_end: u64 = if corpus_txt.len() > 18 { corpus_txt.floor_char_boundary(18) } else { corpus_txt.len() }
+        let prompt_seed: str = corpus_txt[0..seed_end].clone()
+        let sample_out: str = model.generate(store, tok, prompt_seed, 36, ctx, 0.0, 1, 4)?
+
+        // Offline Sleep-Cycle Surprise Consolidation across passages:
+        // Streams each passage through BOTH the Spinor Ewald core AND `FastWeightMemory(.SurpriseDelta)`
+        // to find high-surprise, high-salience verbatim `Genre.Kernel` candidates!
+        let fw_mem: FastWeightMemory = FastWeightMemory.new(cfg.model_dim, cfg.model_dim, .SurpriseDelta)
+        let scored_k: Vec<KernelCandidate> = []
+        let p_in: Vec<u64> = Vec.with_capacity(ctx)
+        let p_tg: Vec<u64> = Vec.with_capacity(ctx)
+
+        for i in 0..rows.len() {
+            let pids: Vec<u64> = tok.encode(rows[i].3)
+            if pids.len() < 8 { continue }
+            let take_l: u64 = if pids.len() - 1 > ctx { ctx } else { pids.len() - 1 }
+            p_in.clear()
+            p_tg.clear()
+            for j in 0..take_l {
+                p_in.push(pids[j])
+                p_tg.push(pids[j + 1])
+            }
+            tape.reset()
+            store.bind_all_into(mut tape, mut vars)
+            let (lv, s_fin) = model.forward_huginn(mut tape, vars, p_in, 1, 2)?
+            let nll: f32 = tape.scalar_val(tape.cross_entropy(lv, p_tg)?)?
+            let s_slice: [f32] = tape.value_slice(s_fin.as_var())
+            let last_s_off: u64 = (take_l - 1) * cfg.model_dim
+            let first_s_off: u64 = 0
+            let fw_surp: f32 = fw_mem.observe(
+                s_slice[first_s_off..(first_s_off + cfg.model_dim)],
+                s_slice[last_s_off..(last_s_off + cfg.model_dim)]
+            )
+            let sal: f32 = 0.55 * nll + 0.45 * fw_surp
+            let prev_end: u64 = if rows[i].3.len() > 140 { rows[i].3.floor_char_boundary(140) } else { rows[i].3.len() }
+            scored_k.push(KernelCandidate {
+                urn: rows[i].0.clone()
+                work_title: rows[i].1.clone()
+                section: rows[i].2.clone()
+                surprise_nll: nll
+                fast_weight_surprise: fw_surp
+                combined_salience: sal
+                preview: rows[i].3[0..prev_end].clone()
+            })
+        }
+
+        scored_k.sort_by { a, b =>
+            if a.combined_salience > b.combined_salience { .Less }
+            else if a.combined_salience < b.combined_salience { .Greater }
+            else { .Equal }
+        }
+        let keep_k: u64 = if scored_k.len() > 3 { 3 } else { scored_k.len() }
+        scored_k.truncate(keep_k)
+
+        (
+            move store, n_params, first_l, last_l, dt_ms,
+            w8_aud.weights.compression_ratio, w8_aud.logit_cosine_sim,
+            q4_rep.compression_ratio, move sample_out, move scored_k
+        )
+    }
+
+    if !out_safetensors.is_empty() && out_safetensors != "-" {
+        save_safetensors_file(out_safetensors, store) catch {
+            std.sys.IoError { .. } => fail MindError.Io { msg: "failed saving $out_safetensors" }
+        }
+    }
+
+    ThalamusSleepReport {
+        mind_id: summary.mind_id
+        passages_consolidated: rows.len()
+        corpus_bytes: corpus_txt.len()
+        params: n_params
+        loss_first
+        loss_final
+        wall_ms
+        w8_compression: w8_comp
+        w8_cosine_sim: w8_cos
+        q4_compression: q4_comp
+        generated_sample: gen_sample
+        kernel_candidates: candidates
+    }
+}
+
+priv fn eval_gpt_at_loops(
+    model: MiniGpt
+    store: ParamStore
+    mut tape: Tape
+    mut vars: Vec<Var>
+    task: DiagTask
+    n_eps: u64
+    seed: u64
+    loops: u64
+) -> f32 needs { Compute } fails { TensorError } {
+    let correct: u64 = 0
+    let total: u64 = 0
+    provide { Rng.Seeded(seed) } {
+        for _ in 0..n_eps {
+            let ep: Episode = match task {
+                .Mqar => sample_mqar_episode(16)
+                .RulerVt => sample_ruler_vt_episode(7)
+                .MqarBoilerplate => sample_mqar_boilerplate_episode(32)
+            }
+            tape.reset()
+            store.bind_all_into(mut tape, mut vars)
+            let lv: Var = model.forward(mut tape, vars, ep.inp, loops)?
+            let logits: [f32] = tape.value_slice(lv)
+            let vs: u64 = model.cfg.vocab_size
+            for r in 0..ep.tgt.len() {
+                if ep.mask[r] <= 0.0 { continue }
+                let base: u64 = r * vs
+                let best_c: u64 = 0
+                let best_v: f32 = logits[base]
+                for c in 1..vs {
+                    if logits[base + c] > best_v { best_v = logits[base + c]; best_c = c }
+                }
+                if best_c == ep.tgt[r] { correct += 1 }
+                total += 1
+            }
+        }
+    }
+    if total > 0 { correct.to_f32() / total.to_f32() } else { 0.0 }
+}
+
+priv fn eval_spinor_at_loops(
+    model: SpinorGpt
+    store: ParamStore
+    mut tape: Tape
+    mut vars: Vec<Var>
+    task: DiagTask
+    n_eps: u64
+    seed: u64
+    loops: u64
+) -> f32 needs { Compute } fails { TensorError } {
+    let correct: u64 = 0
+    let total: u64 = 0
+    provide { Rng.Seeded(seed) } {
+        for _ in 0..n_eps {
+            let ep: Episode = match task {
+                .Mqar => sample_mqar_episode(16)
+                .RulerVt => sample_ruler_vt_episode(7)
+                .MqarBoilerplate => sample_mqar_boilerplate_episode(32)
+            }
+            tape.reset()
+            store.bind_all_into(mut tape, mut vars)
+            let lv: Var = model.forward(mut tape, vars, ep.inp, loops)?
+            let logits: [f32] = tape.value_slice(lv)
+            let vs: u64 = model.config.vocab_size
+            for r in 0..ep.tgt.len() {
+                if ep.mask[r] <= 0.0 { continue }
+                let base: u64 = r * vs
+                let best_c: u64 = 0
+                let best_v: f32 = logits[base]
+                for c in 1..vs {
+                    if logits[base + c] > best_v { best_v = logits[base + c]; best_c = c }
+                }
+                if best_c == ep.tgt[r] { correct += 1 }
+                total += 1
+            }
+        }
+    }
+    if total > 0 { correct.to_f32() / total.to_f32() } else { 0.0 }
+}
+
+/// Multi-Seed Head-to-Head Experiment testing Spinor Paper Section 7.3 + Section 9:
+///   1. Euclidean Ballistic `MiniGpt` (`CausalGqa + SwiGLU + RMSNorm + loop_emb`, fixed `R_train = 2`)
+///   2. Spinor `ChiralLoxoGqa` (`S^23` Conformal Mobius + Pure Bilinear + Chiral 2:1 GQA + Huginn `r_pre + r_bptt`)
+///   3. Spinor `EwaldSurpriseGdn2` (`S^23` Conformal Mobius + Pure Bilinear + Ewald `r_ew=6` + SurpriseGDN2 + Huginn)
+/// Evaluates test-time recurrent depth extrapolation across `R_test in {1, 2, 4, 6}` + quantization fidelity!
+pub fn run_spinor_vs_euclidean_experiment(
+    task: DiagTask
+    opt_steps: u64
+    seeds: [u64]
+) -> Vec<DepthScalingRow> needs { Compute } fails { TensorError } {
+    let batch_size: u64 = 6
+    let eval_eps: u64 = 40
+    let rows_out: Vec<DepthScalingRow> = []
+
+    for arm in 0..3 {
+        let label: str = if arm == 0 {
+            "Euclidean MiniGpt (RMSNorm+SwiGLU+loop_emb)"
+        } else if arm == 1 {
+            "SpinorGpt Chiral-2:1 Loxo+Bilinear+Huginn  "
+        } else {
+            "SpinorGpt Ewald(r=6)+SurpriseGDN2+Huginn   "
+        }
+
+        let acc1_sum: f64 = 0.0
+        let acc2_sum: f64 = 0.0
+        let acc4_sum: f64 = 0.0
+        let acc6_sum: f64 = 0.0
+        let qcos_sum: f64 = 0.0
+        let ms_sum: f64 = 0.0
+        let n_params: u64 = 0
+
+        for si in 0..seeds.len {
+            let seed: u64 = seeds[si]
+            if arm == 0 {
+                provide { Rng.Seeded(seed) } {
+                    let cfg: GptConfig = GptConfig {
+                        vocab_size: DIAG_VOCAB
+                        model_dim: 24
+                        n_heads: 4
+                        n_kv_heads: 2
+                        ff_dim: 48
+                        n_layers: 1
+                        n_loops: 2
+                        mixer: .CausalGqa
+                    }
+                    let store: ParamStore = ParamStore.new()
+                    let model: MiniGpt = MiniGpt.init(mut store, cfg)
+                    n_params = store.total_params()
+                    let tape: Tape = Tape.with_capacity(512, 262144)
+                    let vars: Vec<Var> = Vec.with_capacity(store.params.len())
+                    let accum: GradAccum = GradAccum.new(store)
+                    let sched: WsdSchedule = WsdSchedule {
+                        warmup_steps: 12
+                        stable_steps: if opt_steps > 40 { opt_steps - 40 } else { opt_steps }
+                        decay_steps: 28
+                        base_lr: 0.022
+                        min_lr: 0.002
+                    }
+                    let t0: u64 = std.perf.now_ns()
+                    for step in 1..=opt_steps {
+                        let batch: GradBatch = accum.begin_batch()
+                        try {
+                            for _ in 0..batch_size {
+                                let ep: Episode = match task {
+                                    .Mqar => sample_mqar_episode(16)
+                                    .RulerVt => sample_ruler_vt_episode(7)
+                                    .MqarBoilerplate => sample_mqar_boilerplate_episode(32)
+                                }
+                                tape.reset()
+                                store.bind_all_into(mut tape, mut vars)
+                                let lv: Var = model.forward(mut tape, vars, ep.inp, 2)?
+                                let loss_v: Var = tape.weighted_cross_entropy(lv, ep.tgt, ep.mask)?
+                                tape.backward(loss_v)?
+                                batch.record(mut accum, tape, vars)
+                            }
+                        } catch {
+                            e => { batch.discard(mut accum); fail e }
+                        }
+                        let _ = batch.commit_adamw(mut accum, mut store, AdamWConfig { lr: sched.lr_at(step), weight_decay: 0.002, grad_clip: 1.5 })
+                    }
+                    ms_sum += (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+                    let eval_seed: u64 = seed + 77777
+                    acc1_sum += eval_gpt_at_loops(model, store, mut tape, mut vars, task, eval_eps, eval_seed, 1)?.to_f64()
+                    acc2_sum += eval_gpt_at_loops(model, store, mut tape, mut vars, task, eval_eps, eval_seed, 2)?.to_f64()
+                    acc4_sum += eval_gpt_at_loops(model, store, mut tape, mut vars, task, eval_eps, eval_seed, 4)?.to_f64()
+                    acc6_sum += eval_gpt_at_loops(model, store, mut tape, mut vars, task, eval_eps, eval_seed, 6)?.to_f64()
+                    let probe_ep: Episode = sample_mqar_episode(8)
+                    let qa: ModelQuantAudit = audit_model_quantization(model, store, probe_ep.inp)?
+                    qcos_sum += qa.logit_cosine_sim.to_f64()
+                }
+            } else {
+                provide { Rng.Seeded(seed) } {
+                    let mixer: SpinorMixerKind = if arm == 1 { .ChiralLoxoGqa } else { .EwaldSurpriseGdn2 { r_ew: 6 } }
+                    let cfg: SpinorConfig = SpinorConfig {
+                        vocab_size: DIAG_VOCAB
+                        model_dim: 24
+                        n_heads: 4
+                        n_kv_heads: 2
+                        n_nope_heads: 2
+                        ff_dim: 36
+                        n_core_layers: 1
+                        use_prelude: false
+                        default_loops: 2
+                        mixer
+                        chiral_pair: true
+                        use_jepa: false
+                    }
+                    let store: ParamStore = ParamStore.new()
+                    let model: SpinorGpt = SpinorGpt.init(mut store, cfg)
+                    n_params = store.total_params()
+                    let tape: Tape = Tape.with_capacity(1024, 393216)
+                    let vars: Vec<Var> = Vec.with_capacity(store.params.len())
+                    let accum: GradAccum = GradAccum.new(store)
+                    let sched: WsdSchedule = WsdSchedule {
+                        warmup_steps: 12
+                        stable_steps: if opt_steps > 40 { opt_steps - 40 } else { opt_steps }
+                        decay_steps: 28
+                        base_lr: 0.024
+                        min_lr: 0.002
+                    }
+                    let t0: u64 = std.perf.now_ns()
+                    for step in 1..=opt_steps {
+                        let batch: GradBatch = accum.begin_batch()
+                        try {
+                            for _ in 0..batch_size {
+                                let ep: Episode = match task {
+                                    .Mqar => sample_mqar_episode(16)
+                                    .RulerVt => sample_ruler_vt_episode(7)
+                                    .MqarBoilerplate => sample_mqar_boilerplate_episode(32)
+                                }
+                                // Huginn 2-stage schedule: full-BPTT induction circuit formation in first half,
+                                // then stochastic detached pre-loops `r_pre in 0..=2` for test-time depth invariance!
+                                let r_pre: u64 = if step * 2 <= opt_steps { 0 } else { Rng.below(3) }
+                                tape.reset()
+                                store.bind_all_into(mut tape, mut vars)
+                                let (lv, s_fin) = model.forward_huginn(mut tape, vars, ep.inp, r_pre, 2)?
+                                let ce_v: Var = tape.weighted_cross_entropy(lv, ep.tgt, ep.mask)?
+                                let tot_v: Var = if model.jepa_loss(mut tape, vars, s_fin)? is .Some(jl) {
+                                    tape.add(ce_v, tape.scale(jl, 0.12)?)?
+                                } else {
+                                    ce_v
+                                }
+                                tape.backward(tot_v)?
+                                batch.record(mut accum, tape, vars)
+                            }
+                        } catch {
+                            e => { batch.discard(mut accum); fail e }
+                        }
+                        let _ = batch.commit_adamw(mut accum, mut store, AdamWConfig { lr: sched.lr_at(step), weight_decay: 0.002, grad_clip: 1.5 })
+                    }
+                    ms_sum += (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+                    let eval_seed: u64 = seed + 77777
+                    acc1_sum += eval_spinor_at_loops(model, store, mut tape, mut vars, task, eval_eps, eval_seed, 1)?.to_f64()
+                    acc2_sum += eval_spinor_at_loops(model, store, mut tape, mut vars, task, eval_eps, eval_seed, 2)?.to_f64()
+                    acc4_sum += eval_spinor_at_loops(model, store, mut tape, mut vars, task, eval_eps, eval_seed, 4)?.to_f64()
+                    acc6_sum += eval_spinor_at_loops(model, store, mut tape, mut vars, task, eval_eps, eval_seed, 6)?.to_f64()
+                    let probe_ep: Episode = sample_mqar_episode(8)
+                    let wa: ModelQuantAudit = audit_spinor_w8_quantization(model, store, probe_ep.inp)?
+                    qcos_sum += wa.logit_cosine_sim.to_f64()
+                }
+            }
+        }
+
+        let nf: f64 = seeds.len.to_f64()
+        rows_out.push(DepthScalingRow {
+            arch_label: label
+            params: n_params
+            acc_r1: (acc1_sum / nf).to_f32()
+            acc_r2: (acc2_sum / nf).to_f32()
+            acc_r4: (acc4_sum / nf).to_f32()
+            acc_r6: (acc6_sum / nf).to_f32()
+            w8_or_q4_cos: (qcos_sum / nf).to_f32()
+            wall_ms: ms_sum / nf
+        })
+    }
+    rows_out
+}

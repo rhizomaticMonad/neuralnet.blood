@@ -124,7 +124,7 @@ priv fn init_surprise_thresh(mut store: ParamStore, name: str, n_heads: u64) -> 
     store.add("${name}.delta_thresh", Tensor { shape: Shape.d1("head", n_heads), data: move th }, true)
 }
 
-priv fn init_gdn2_gates(mut store: ParamStore, name: str, model_dim: u64) -> (Linear, Linear, Linear) needs { Rng } {
+pub fn init_gdn2_gates(mut store: ParamStore, name: str, model_dim: u64) -> (Linear, Linear, Linear) needs { Rng } {
     let w_alpha = Linear.init(mut store, "${name}.w_alpha", "model", model_dim, "q_dim", model_dim, true)
     // Bias alpha toward high retention (~sigmoid(2.0) = 0.88) at init!
     if w_alpha.bias is .Some(b_id) {

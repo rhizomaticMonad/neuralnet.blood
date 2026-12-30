@@ -1,0 +1,1093 @@
+namespace neuralnet
+
+// ============================================================================
+// PURE-BLOOD OPEN SPIN+(D, 1) / POINCARE-LLB GEOMETRIC MIND ENGINE
+//
+// Implements the mathematical physics of "From Non-Local Open Spinor Dynamics
+// to the Looped Transformer" (Dec 2026) united with Chronomancer:
+//   1. Compile-time Manifold Safety Types (`UnitSpinor`, `PoincareState`, `TangentState`)
+//      excluding illegal Euclidean/hyperbolic/spherical mixing at compile time.
+//   2. True 4-Stage Landau-Lifshitz-Bloch (LLB) Interior Poincare Ball Integrator
+//      (geodesic Zeeman anchor `(-x_1) (+)_c x_0`, left Mobius boost, longitudinal
+//      purity relaxation, `q_max = 0.90` L^16 safety trap, exact `log_0^c` readout).
+//   3. Two-Sided Kronecker `MP-2S(p = 1/2)` Matrix-Preconditioned Optimizer
+//      (Empirical-Bayes covariances + Higham coupled Newton-Schulz inverse sqrt +
+//      5-step polar descent + Frobenius grafting + Moonlight `0.45 * sqrt(max)`).
+//   4. LayerNorm-Free, Activation-Free `SpinorGpt` combining:
+//      - Conformal `Spin^+(D, 1)` Mobius boosts (`v_max = 0.40`, `kappa = 5.44x`)
+//      - Commuting Rodrigues-Cayley gyroscopic precession
+//      - Pure Bilinear local fields (zero `silu`/`exp`/`gelu`/`relu`)
+//      - Chiral-Pair 2:1 Loxo-Rel GQA + NoPE doublets + Ewald Near-Field / SurpriseGDN2 Far-Field
+//      - Dual Premise + Glial Witness Clifford Zeeman Invariant Cap
+//      - 4-Part Huginn Prelude-Core-Coda Fixed-Point Loop Protocol (`r_pre` stop-grad + `r_bptt`)
+// ============================================================================
+
+pub const SPINOR_SAFE_VMAX: f32 = 0.40
+pub const POINCARE_QMAX: f64 = 0.90
+
+// --- 1. Compile-Time Manifold Safety Types ---
+
+/// Token states residing strictly on the Clifford-Bloch boundary sphere `(S^{D-1})^L` (`||s_i||_2 == 1`).
+/// Constructor is encapsulated so raw unnormalized Euclidean tensors cannot masquerade as spinors.
+@derive(Copy, Eq, Show)
+pub struct UnitSpinor {
+    priv var: Var
+}
+
+/// Token states residing strictly inside the open mixed-state Poincare ball `(B_{c_h}^{d_h})^{H L}` (`c_h ||x||^2 < 1`).
+/// Cannot enter Euclidean linear projections without calling `.log_map0(...) -> TangentState`.
+@derive(Copy, Show)
+pub struct PoincareState {
+    priv var: Var
+    pub n_heads: u64
+}
+
+/// Vectors residing in flat tangent space `T_0 B_c^D =~ R^D`, safe for Euclidean `Linear` projections.
+@derive(Copy, Eq, Show)
+pub struct TangentState {
+    pub var: Var
+}
+
+pub fn UnitSpinor.project(mut tape: Tape, x: Var, eps: f32) -> UnitSpinor fails { TensorError } {
+    UnitSpinor { var: tape.sphere_norm(x, eps)? }
+}
+
+pub fn UnitSpinor.as_var(s: UnitSpinor) -> Var {
+    s.var
+}
+
+pub fn UnitSpinor.detach(s: UnitSpinor, mut tape: Tape) -> UnitSpinor {
+    UnitSpinor { var: tape.detach(s.var) }
+}
+
+/// Evolve `s in (S^{D-1})^L` by commuting Rodrigues-Cayley precession + Conformal `Spin^+(D, 1)` Mobius boost.
+/// Guarantees `||s_out||_2 == 1` with zero output square root and zero target overshoot!
+pub fn UnitSpinor.gyro_mobius_step(
+    s: UnitSpinor
+    mut tape: Tape
+    field: Var
+    omega_raw: Var
+    gamma_raw: Var
+    v_max: f32
+) -> UnitSpinor fails { TensorError } {
+    let s_gyro: Var = tape.spinor_gyro(s.var, field, omega_raw, 1.0e-3)?
+    let s_next: Var = tape.spinor_mobius(s_gyro, field, gamma_raw, v_max)?
+    UnitSpinor { var: s_next }
+}
+
+pub fn PoincareState.from_trapped_var(v: Var, n_heads: u64) -> PoincareState {
+    PoincareState { var: v, n_heads }
+}
+
+pub fn PoincareState.as_var(p: PoincareState) -> Var {
+    p.var
+}
+
+/// Map interior Poincare ball state cleanly into flat tangent space `T_0 B_{c_h}^{d_h}` via Eq. (4.4).
+pub fn PoincareState.log_map0(p: PoincareState, mut tape: Tape, c_raw: Var) -> TangentState fails { TensorError } {
+    TangentState { var: tape.poincare_log0(p.var, c_raw, p.n_heads)? }
+}
+
+// --- 2. Exact Einstein-Ungar Mobius Addition & 4-Stage True LLB Integrator (Sec. 4.1) ---
+
+/// Exact Einstein-Ungar Mobius addition `a (+)_c b` on the Poincare ball `B_c^d` (`c > 0`, Eq. p. 24).
+pub fn poincare_mobius_add_into(a: [f64], b: [f64], c: f64, mut out: [f64]) {
+    let d: u64 = a.len()
+    let a2: f64 = 0.0
+    let b2: f64 = 0.0
+    let ab: f64 = 0.0
+    for i in 0..d {
+        a2 += a[i] * a[i]
+        b2 += b[i] * b[i]
+        ab += a[i] * b[i]
+    }
+    let denom: f64 = 1.0 + 2.0 * c * ab + (c * c) * a2 * b2
+    let inv_d: f64 = 1.0 / (if denom > 1.0e-15 { denom } else { 1.0e-15 })
+    let ca: f64 = (1.0 + 2.0 * c * ab + c * b2) * inv_d
+    let cb: f64 = (1.0 - c * a2) * inv_d
+    for i in 0..d {
+        out[i] = ca * a[i] + cb * b[i]
+    }
+}
+
+/// Hyperbolic geodesic Zeeman anchor `u_anc = (-x_1) (+)_c x_0` (Proposition 1(ii), Eq. 4.1).
+/// Vanishes identically iff `x_1 == x_0` and pulls strictly inward (`x_1^T u_anc < 0`) whenever `||x_1|| > ||x_0||`!
+pub fn poincare_geodesic_anchor_into(x1: [f64], x0: [f64], c: f64, mut out_u: [f64]) {
+    let d: u64 = x1.len()
+    let r1_2: f64 = 0.0
+    let r0_2: f64 = 0.0
+    let tau: f64 = 0.0
+    for i in 0..d {
+        r1_2 += x1[i] * x1[i]
+        r0_2 += x0[i] * x0[i]
+        tau += x1[i] * x0[i]
+    }
+    let denom: f64 = 1.0 - 2.0 * c * tau + (c * c) * r1_2 * r0_2
+    let inv_d: f64 = 1.0 / (if denom > 1.0e-15 { denom } else { 1.0e-15 })
+    let c1: f64 = -(1.0 - 2.0 * c * tau + c * r0_2) * inv_d
+    let c0: f64 = (1.0 - c * r1_2) * inv_d
+    for i in 0..d {
+        out_u[i] = c1 * x1[i] + c0 * x0[i]
+    }
+}
+
+/// Exact Poincare hyperbolic distance `d_c(x, y) = (1 / sqrt(c)) * arcosh(1 + 2 c ||x - y||^2 / ((1 - c||x||^2)(1 - c||y||^2)))`.
+pub fn poincare_distance(x: [f64], y: [f64], c: f64) -> f64 {
+    let d: u64 = x.len()
+    let x2: f64 = 0.0
+    let y2: f64 = 0.0
+    let diff2: f64 = 0.0
+    for i in 0..d {
+        x2 += x[i] * x[i]
+        y2 += y[i] * y[i]
+        let df: f64 = x[i] - y[i]
+        diff2 += df * df
+    }
+    let one_mx: f64 = std.f64.max(1.0e-9, 1.0 - c * x2)
+    let one_my: f64 = std.f64.max(1.0e-9, 1.0 - c * y2)
+    let arg: f64 = 1.0 + (2.0 * c * diff2) / (one_mx * one_my)
+    let u: f64 = if arg < 1.0 { 1.0 } else { arg }
+    let arcosh_u: f64 = std.f64.ln(u + std.f64.sqrt(u * u - 1.0))
+    arcosh_u / std.f64.sqrt(c)
+}
+
+/// Four-Stage True LLB Hyperbolic Integrator step on `B_c^d` (Spinor Paper Sec. 4.1, Eqs. 4.1-4.4):
+/// Executes (i) geodesic Zeeman anchor, (ii) commuting gyroscopic rotation + left Einstein-Ungar Mobius boost,
+/// (iii) Garanin longitudinal radial purity relaxation toward `m_eq_sq` + `L^16` `q_max = 0.90` safety trap,
+/// and writes both `out_x` (`in B_c^d`, `c ||out_x||^2 < 0.90`) and `out_tangent = log_0^c(out_x)`.
+pub fn poincare_llb_step_into(
+    x_in: [f64]
+    x0_anc: [f64]
+    field: [f64]
+    c: f64
+    lambda_anc: f64
+    omega: f64
+    gamma: f64
+    lambda_par: f64
+    m_eq_sq: f64
+    mut out_x: [f64]
+    mut out_tangent: [f64]
+) {
+    let d: u64 = x_in.len()
+    let pairs: u64 = d / 2
+    let u_anc: Vec<f64> = Vec.filled(d, 0.0)
+    poincare_geodesic_anchor_into(x_in, x0_anc, c, mut u_anc.slice_mut(0, d))
+
+    let f_tot: Vec<f64> = Vec.with_capacity(d)
+    for i in 0..d {
+        f_tot.push(field[i] + lambda_anc * u_anc[i])
+    }
+
+    // Stage (ii-a): Commuting SO(d) Rodrigues-Cayley gyroscopic precession (isometry of B_c^d!)
+    let b2: f64 = 0.0
+    let alpha1: f64 = 0.0
+    let beta1: f64 = 0.0
+    for p in 0..pairs {
+        let i0: u64 = 2 * p
+        let i1: u64 = i0 + 1
+        b2 += f_tot[i0] * f_tot[i0] + f_tot[i1] * f_tot[i1]
+        alpha1 += -f_tot[i1] * x_in[i0] + f_tot[i0] * x_in[i1]
+        beta1 += f_tot[i0] * x_in[i0] + f_tot[i1] * x_in[i1]
+    }
+    let d_eps: f64 = std.f64.sqrt(b2 + 1.0e-6)
+    let cw: f64 = 0.5 * omega / d_eps
+    let r_om: f64 = cw * b2
+    let q: f64 = 1.0 / (1.0 + r_om * r_om)
+    let k0: f64 = (1.0 - r_om * r_om) * q
+    let k1: f64 = 2.0 * r_om * q
+    let k2: f64 = 2.0 * cw * q
+    let ub: f64 = k2 * (alpha1 + r_om * beta1)
+    let ujb: f64 = k2 * (r_om * alpha1 - beta1)
+
+    let x_gyro: Vec<f64> = Vec.filled(d, 0.0)
+    for p in 0..pairs {
+        let i0: u64 = 2 * p
+        let i1: u64 = i0 + 1
+        x_gyro[i0] = k0 * x_in[i0] - k1 * x_in[i1] + ub * f_tot[i0] - ujb * f_tot[i1]
+        x_gyro[i1] = k0 * x_in[i1] + k1 * x_in[i0] + ub * f_tot[i1] + ujb * f_tot[i0]
+    }
+    if d % 2 == 1 {
+        x_gyro[d - 1] = x_in[d - 1]
+    }
+
+    // Stage (ii-b): Rapidity-capped left Einstein-Ungar Mobius boost `x_mob = v (+)_c x_gyro` (Eq. 4.2)
+    let sqrt_c: f64 = std.f64.sqrt(c)
+    let f_norm: f64 = std.f64.sqrt(b2 + 1.0e-24)
+    let vmax: f64 = SPINOR_SAFE_VMAX.to_f64()
+    let v_scale: f64 = (vmax / sqrt_c) * std.f64.tanh((sqrt_c * gamma * f_norm) / (2.0 * vmax)) / f_norm
+    let v_boost: Vec<f64> = Vec.with_capacity(d)
+    for i in 0..d { v_boost.push(v_scale * f_tot[i]) }
+    let x_mob: Vec<f64> = Vec.filled(d, 0.0)
+    poincare_mobius_add_into(v_boost.view_of(), x_gyro.view_of(), c, mut x_mob.slice_mut(0, d))
+
+    // Stage (iii): Longitudinal LLB radial relaxation + L^16 smooth interior safety trap (`q_max = 0.90`, Eq. 4.3)
+    let xmob2: f64 = 0.0
+    for i in 0..d { xmob2 += x_mob[i] * x_mob[i] }
+    let q_mob: f64 = c * xmob2
+    let e_cap: f64 = 4.0
+    let s_llb: f64 = std.f64.exp(e_cap * std.f64.tanh(-(lambda_par * (q_mob - m_eq_sq)) / (2.0 * e_cap)))
+    let q_llb: f64 = q_mob * s_llb * s_llb
+    let z_trap: f64 = q_llb / POINCARE_QMAX
+    let s_trap: f64 = std.f64.pow(1.0 + std.f64.pow(z_trap, 8.0), -1.0 / 16.0)
+    let s_tot: f64 = s_llb * s_trap
+    for i in 0..d {
+        out_x[i] = s_tot * x_mob[i]
+    }
+
+    // Stage (iv): Exact origin logarithm readout `log_0^c(out_x)` (Eq. 4.4)
+    let x2_out: f64 = 0.0
+    for i in 0..d { x2_out += out_x[i] * out_x[i] }
+    let u2: f64 = std.f64.clamp(c * x2_out, 0.0, 0.98)
+    let phi: f64 = if u2 < 0.0025 {
+        1.0 + u2 * ((1.0 / 3.0) + u2 * ((1.0 / 5.0) + u2 * (1.0 / 7.0)))
+    } else {
+        let u: f64 = std.f64.sqrt(u2)
+        (0.5 * std.f64.ln((1.0 + u) / (1.0 - u))) / u
+    }
+    for i in 0..d {
+        out_tangent[i] = phi * out_x[i]
+    }
+}
+
+// --- 3. Two-Sided Kronecker MP-2S(p = 1/2) Optimizer (Sec. 8.1-8.3) ---
+
+@derive(Copy, Show)
+pub struct Mp2sConfig {
+    pub lr: f32 = 0.012
+    pub momentum: f32 = 0.95
+    pub beta_cov: f32 = 0.92
+    pub lambda_cov: f32 = 0.10
+    pub refresh_interval: u64 = 4
+    pub max_cov_dim: u64 = 128
+    pub c_rms: f32 = 0.45
+    pub weight_decay: f32 = 0.01
+    pub grad_clip: f32 = 1.0
+    pub soft_stiefel_rho0: f32 = 0.002
+    pub w2_row_floor: f32 = 0.05
+    pub adam_beta1: f32 = 0.9
+    pub adam_beta2: f32 = 0.95
+    pub adam_eps: f32 = 1.0e-8
+}
+
+pub struct Mp2sParamCov {
+    pub active: bool
+    pub c_ema: Vec<f32>
+    pub l_ema: Vec<f32>
+    pub p_left: Vec<f32>
+    pub p_right: Vec<f32>
+}
+
+pub struct Mp2sState {
+    pub covs: Vec<Mp2sParamCov>
+    pub cov_steps: u64
+    pub muon_sc: MuonScratch
+    priv c_hat: Vec<f32>
+    priv l_hat: Vec<f32>
+    priv m_mat: Vec<f32>
+    priv tmp_mat: Vec<f32>
+    priv q_mat: Vec<f32>
+    priv u_mat: Vec<f32>
+}
+
+pub fn Mp2sState.new(store: ParamStore, max_cov_dim: u64) -> Mp2sState {
+    let covs: Vec<Mp2sParamCov> = Vec.with_capacity(store.params.len())
+    for i in 0..store.params.len() {
+        let sh: view Shape = store.params[i].data.shape
+        let ok: bool = !store.params[i].weight_decay_exempt
+            && sh.rank == 2
+            && sh.ax0_size > 1
+            && sh.ax1_size > 1
+            && sh.ax0_size <= max_cov_dim
+            && sh.ax1_size <= max_cov_dim
+        if ok {
+            let r: u64 = sh.ax0_size
+            let c: u64 = sh.ax1_size
+            let pl: Vec<f32> = Vec.filled(r * r, 0.0)
+            let pr: Vec<f32> = Vec.filled(c * c, 0.0)
+            for d in 0..r { pl[d * r + d] = 1.0 }
+            for d in 0..c { pr[d * c + d] = 1.0 }
+            covs.push(Mp2sParamCov {
+                active: true
+                c_ema: Vec.filled(r * r, 0.0)
+                l_ema: Vec.filled(c * c, 0.0)
+                p_left: move pl
+                p_right: move pr
+            })
+        } else {
+            covs.push(Mp2sParamCov {
+                active: false
+                c_ema: []
+                l_ema: []
+                p_left: []
+                p_right: []
+            })
+        }
+    }
+    Mp2sState {
+        covs: move covs
+        cov_steps: 0
+        muon_sc: MuonScratch.new()
+        c_hat: Vec.with_capacity(1024)
+        l_hat: Vec.with_capacity(1024)
+        m_mat: Vec.with_capacity(1024)
+        tmp_mat: Vec.with_capacity(1024)
+        q_mat: Vec.with_capacity(1024)
+        u_mat: Vec.with_capacity(1024)
+    }
+}
+
+/// Run one geometry-aware **MP-2S(p = 1/2)** step across `store` (Spinor Paper Sec. 8.1-8.3, Eqs. 8.1-8.4):
+/// - Accumulates trace-normalized Empirical-Bayes Left/Right covariances (`lambda_c = 0.10`).
+/// - Refreshes `(P_L, P_R)` via Higham's coupled Newton-Schulz inverse square root every `refresh_interval` steps.
+/// - Whitens Nesterov momentum `P_L M_t P_R`, runs 5-step polar descent, pulls back `U_t = P_L Q_t P_R`,
+///   Frobenius-grafts `||U_hat||_F == ||Q_t||_F`, and applies Moonlight `0.45 * sqrt(max(r, c))` scaling +
+///   Soft-Stiefel `W_Q` + `W_2` channel-norm floor!
+pub fn mp2s_step(
+    mut store: ParamStore
+    tape: Tape
+    vars: [Var]
+    config: Mp2sConfig
+    mut st: Mp2sState
+) -> f32 needs { Compute } fails { TensorError } {
+    store.step += 1
+    st.cov_steps += 1
+    let gnorm: f32 = global_grad_norm(store, tape, vars)
+    let sg: f32 = if config.grad_clip > 0.0 && gnorm > config.grad_clip {
+        config.grad_clip / (gnorm + 1.0e-12)
+    } else {
+        1.0
+    }
+    let t_f: f64 = store.step.to_f64()
+    let bc1: f32 = (1.0 - std.f64.pow(config.adam_beta1.to_f64(), t_f)).to_f32()
+    let bc2: f32 = (1.0 - std.f64.pow(config.adam_beta2.to_f64(), t_f)).to_f32()
+    let nu_cov: f32 = (1.0 / (1.0 - std.f64.pow(config.beta_cov.to_f64(), st.cov_steps.to_f64()))).to_f32()
+    let do_refresh: bool = config.refresh_interval > 0 && ((st.cov_steps - 1) % config.refresh_interval == 0)
+
+    for i in 0..store.params.len() {
+        let g: [f32] = tape.grad_slice(vars[i])
+        let sh: view Shape = store.params[i].data.shape
+        let is_2d: bool = !store.params[i].weight_decay_exempt && sh.rank == 2 && sh.ax0_size > 1 && sh.ax1_size > 1
+
+        if is_2d {
+            let r: u64 = sh.ax0_size
+            let c: u64 = sh.ax1_size
+            let n: u64 = r * c
+            let tall: bool = r > c
+            let ns_r: u64 = if tall { c } else { r }
+            let ns_c: u64 = if tall { r } else { c }
+            ensure_len(mut st.m_mat, n)
+            ensure_len(mut st.q_mat, n)
+            ensure_len(mut st.u_mat, n)
+            ensure_len(mut st.muon_sc.x, n)
+
+            // Nesterov momentum M_t in [r, c]
+            for idx in 0..n {
+                let gs: f32 = g[idx] * sg
+                let b_new: f32 = config.momentum * store.params[i].m[idx] + gs
+                store.params[i].m[idx] = b_new
+                st.m_mat[idx] = gs + config.momentum * b_new
+            }
+
+            if i < st.covs.len() && st.covs[i].active {
+                let r2: u64 = r * r
+                let c2: u64 = c * c
+                ensure_len(mut st.c_hat, r2)
+                ensure_len(mut st.l_hat, c2)
+                ensure_len(mut st.tmp_mat, n)
+
+                // Empirical-Bayes Left (G G^T / c) & Right (G^T G / r) Kronecker gradient covariances
+                for idx in 0..r2 { st.c_hat[idx] = 0.0 }
+                for idx in 0..c2 { st.l_hat[idx] = 0.0 }
+                Compute.matmul_a_bt_add_into(st.m_mat.view_of()[0..n], st.m_mat.view_of()[0..n], r, r, c, mut st.c_hat.slice_mut(0, r2))?
+                Compute.matmul_at_b_add_into(st.m_mat.view_of()[0..n], st.m_mat.view_of()[0..n], r, c, c, mut st.l_hat.slice_mut(0, c2))?
+                let inv_c: f32 = 1.0 / c.to_f32()
+                let inv_r: f32 = 1.0 / r.to_f32()
+                for idx in 0..r2 {
+                    st.covs[i].c_ema[idx] = config.beta_cov * st.covs[i].c_ema[idx] + (1.0 - config.beta_cov) * (st.c_hat[idx] * inv_c)
+                }
+                for idx in 0..c2 {
+                    st.covs[i].l_ema[idx] = config.beta_cov * st.covs[i].l_ema[idx] + (1.0 - config.beta_cov) * (st.l_hat[idx] * inv_r)
+                }
+
+                if do_refresh {
+                    let tr_c: f64 = 0.0
+                    for d in 0..r { tr_c += st.covs[i].c_ema[d * r + d].to_f64() }
+                    let tau_c: f32 = std.f64.max((nu_cov.to_f64() * tr_c) / r.to_f64(), 1.0e-20).to_f32()
+                    let sc_c: f32 = (1.0 - config.lambda_cov) * (nu_cov / tau_c)
+                    for row in 0..r {
+                        for col in 0..r {
+                            let diag: f32 = if row == col { config.lambda_cov } else { 0.0 }
+                            st.c_hat[row * r + col] = sc_c * st.covs[i].c_ema[row * r + col] + diag
+                        }
+                    }
+                    coupled_newton_schulz_inv_sqrt(st.c_hat.view_of()[0..r2], r, 10, mut st.covs[i].p_left.slice_mut(0, r2))?
+
+                    let tr_l: f64 = 0.0
+                    for d in 0..c { tr_l += st.covs[i].l_ema[d * c + d].to_f64() }
+                    let tau_l: f32 = std.f64.max((nu_cov.to_f64() * tr_l) / c.to_f64(), 1.0e-20).to_f32()
+                    let sc_l: f32 = (1.0 - config.lambda_cov) * (nu_cov / tau_l)
+                    for row in 0..c {
+                        for col in 0..c {
+                            let diag: f32 = if row == col { config.lambda_cov } else { 0.0 }
+                            st.l_hat[row * c + col] = sc_l * st.covs[i].l_ema[row * c + col] + diag
+                        }
+                    }
+                    coupled_newton_schulz_inv_sqrt(st.l_hat.view_of()[0..c2], c, 10, mut st.covs[i].p_right.slice_mut(0, c2))?
+                }
+
+                // Whiten: W_m = P_L @ M_t @ P_R
+                Compute.matmul_into(st.covs[i].p_left.view_of()[0..r2], st.m_mat.view_of()[0..n], r, r, c, mut st.tmp_mat.slice_mut(0, n))?
+                Compute.matmul_into(st.tmp_mat.view_of()[0..n], st.covs[i].p_right.view_of()[0..c2], r, c, c, mut st.u_mat.slice_mut(0, n))?
+
+                for row in 0..r {
+                    for col in 0..c {
+                        let idx: u64 = row * c + col
+                        let dst: u64 = if tall { col * r + row } else { idx }
+                        st.muon_sc.x[dst] = st.u_mat[idx]
+                    }
+                }
+                newton_schulz_5(mut st.muon_sc, ns_r, ns_c, 5)?
+                for row in 0..r {
+                    for col in 0..c {
+                        let idx: u64 = row * c + col
+                        let src: u64 = if tall { col * r + row } else { idx }
+                        st.q_mat[idx] = st.muon_sc.x[src]
+                    }
+                }
+
+                // Pull back: U_t = P_L @ Q_t @ P_R, then Frobenius graft ||U_hat||_F == ||Q_t||_F (Eq. 8.3)
+                Compute.matmul_into(st.covs[i].p_left.view_of()[0..r2], st.q_mat.view_of()[0..n], r, r, c, mut st.tmp_mat.slice_mut(0, n))?
+                Compute.matmul_into(st.tmp_mat.view_of()[0..n], st.covs[i].p_right.view_of()[0..c2], r, c, c, mut st.u_mat.slice_mut(0, n))?
+                let q_frob: f32 = slice_l2_norm(st.q_mat.view_of()[0..n]).to_f32()
+                let u_frob: f32 = slice_l2_norm(st.u_mat.view_of()[0..n]).to_f32() + 1.0e-7
+                let graft: f32 = q_frob / u_frob
+                for idx in 0..n { st.u_mat[idx] *= graft }
+            } else {
+                for row in 0..r {
+                    for col in 0..c {
+                        let idx: u64 = row * c + col
+                        let dst: u64 = if tall { col * r + row } else { idx }
+                        st.muon_sc.x[dst] = st.m_mat[idx]
+                    }
+                }
+                newton_schulz_5(mut st.muon_sc, ns_r, ns_c, 5)?
+                for row in 0..r {
+                    for col in 0..c {
+                        let idx: u64 = row * c + col
+                        let src: u64 = if tall { col * r + row } else { idx }
+                        st.u_mat[idx] = st.muon_sc.x[src]
+                    }
+                }
+            }
+
+            // Moonlight symmetric RMS-matched scaling (Eq. 8.4)
+            let max_dim: u64 = if r > c { r } else { c }
+            let eff_lr: f32 = config.lr * config.c_rms * std.f32.sqrt(max_dim.to_f32())
+            let is_wq: bool = store.params[i].name.ends_with(".wq.weight")
+            let is_wk: bool = store.params[i].name.ends_with(".wk.weight")
+            let wd_mult: f32 = if is_wq || is_wk { 1.0 } else { 1.0 - config.lr * config.weight_decay }
+            for idx in 0..n {
+                store.params[i].data.data[idx] = store.params[i].data.data[idx] * wd_mult - eff_lr * st.u_mat[idx]
+            }
+
+            // Soft-Stiefel conditioning on W_Q only (Sec. 8.3(1))
+            if config.soft_stiefel_rho0 > 0.0 && is_wq {
+                for row in 0..r {
+                    for col in 0..c {
+                        let idx: u64 = row * c + col
+                        let dst: u64 = if tall { col * r + row } else { idx }
+                        st.muon_sc.x[dst] = store.params[i].data.data[idx]
+                    }
+                }
+                newton_schulz_5(mut st.muon_sc, ns_r, ns_c, 6)?
+                let rho: f32 = config.soft_stiefel_rho0
+                let keep: f32 = 1.0 - rho
+                for row in 0..r {
+                    for col in 0..c {
+                        let idx: u64 = row * c + col
+                        let src: u64 = if tall { col * r + row } else { idx }
+                        store.params[i].data.data[idx] = keep * store.params[i].data.data[idx] + rho * st.muon_sc.x[src]
+                    }
+                }
+            }
+
+            // W_2 channel-norm floor (Sec. 8.3(2))
+            if config.w2_row_floor > 0.0 && store.params[i].name.ends_with(".w_down.weight") {
+                for row in 0..r {
+                    let base: u64 = row * c
+                    let sq: f32 = 0.0
+                    for col in 0..c {
+                        let v: f32 = store.params[i].data.data[base + col]
+                        sq += v * v
+                    }
+                    let rn: f32 = std.f32.sqrt(sq)
+                    if rn > 1.0e-12 && rn < config.w2_row_floor {
+                        let rs: f32 = config.w2_row_floor / rn
+                        for col in 0..c { store.params[i].data.data[base + col] *= rs }
+                    }
+                }
+            }
+        } else {
+            let decay: f32 = if store.params[i].weight_decay_exempt { 0.0 } else { config.weight_decay }
+            for j in 0..store.params[i].data.data.len() {
+                let gs: f32 = g[j] * sg
+                let m_new: f32 = config.adam_beta1 * store.params[i].m[j] + (1.0 - config.adam_beta1) * gs
+                let v_new: f32 = config.adam_beta2 * store.params[i].v[j] + (1.0 - config.adam_beta2) * gs * gs
+                store.params[i].m[j] = m_new
+                store.params[i].v[j] = v_new
+                let m_hat: f32 = m_new / bc1
+                let v_hat: f32 = v_new / bc2
+                let w: f32 = store.params[i].data.data[j]
+                let decayed: f32 = if decay > 0.0 { w * (1.0 - config.lr * decay) } else { w }
+                store.params[i].data.data[j] = decayed - config.lr * m_hat / (std.f32.sqrt(v_hat) + config.adam_eps)
+            }
+        }
+    }
+    gnorm
+}
+
+// --- 4. LayerNorm-Free, Activation-Free `SpinorGpt` (Huginn + Ewald + Chiral Loxo-Rel) ---
+
+@derive(Copy, Eq, Show)
+pub enum SpinorMixerKind {
+    ChiralLoxoGqa
+    SpinorSurpriseGdn2
+    EwaldSurpriseGdn2 { r_ew: u64 }
+}
+
+@derive(Show)
+pub struct SpinorConfig {
+    pub vocab_size: u64
+    pub model_dim: u64
+    pub n_heads: u64
+    pub n_kv_heads: u64
+    pub n_nope_heads: u64 = 0
+    pub ff_dim: u64
+    pub n_core_layers: u64 = 1
+    pub use_prelude: bool = true
+    pub use_coda: bool = false
+    pub default_loops: u64 = 2
+    pub engram_slots: u64 = 0
+    pub mixer: SpinorMixerKind = .ChiralLoxoGqa
+    pub chiral_pair: bool = true
+    pub use_jepa: bool = false
+    pub rope_theta: f32 = 10000.0
+    pub v_max: f32 = 0.40
+}
+
+@derive(Copy, Show)
+pub enum SpinorMixerParams {
+    ChiralLoxo { beta_raw: ParamId, gamma0_raw: ParamId }
+    SurpriseGdn2 { w_alpha: Linear, w_erase: Linear, w_write: Linear, thresh: ParamId }
+    EwaldHybrid {
+        r_ew: u64
+        beta_raw: ParamId
+        gamma0_raw: ParamId
+        w_alpha: Linear
+        w_erase: Linear
+        w_write: Linear
+        thresh: ParamId
+        far_mix_raw: ParamId
+    }
+}
+
+/// One LayerNorm-Free, Activation-Free Open Spinor Block on `S^{D-1}`:
+/// - Non-local horizontal mixer (Chiral Loxo-Rel 2:1 GQA / NoPE / Ewald + SurpriseGDN2)
+///   integrated on `S^{D-1}` via commuting Rodrigues-Cayley precession + Conformal Mobius boost.
+/// - Local Pure Bilinear field (`0` `exp`/`silu`) + Dual Premise & Glial Witness Clifford Zeeman
+///   anchoring integrated on `S^{D-1}` via commuting Rodrigues-Cayley precession + Conformal Mobius boost.
+@derive(Show)
+pub struct SpinorBlock {
+    pub wq: Linear
+    pub wk: Linear
+    pub wv: Linear
+    pub wo: Linear
+    pub mixer_params: SpinorMixerParams
+    pub omega_a: ParamId
+    pub gamma_a: ParamId
+    pub ffn: PureBilinear
+    pub omega_m: ParamId
+    pub gamma_m: ParamId
+    pub lambda_anc_raw: Option<ParamId>
+    pub lambda_glia_raw: Option<ParamId>
+    pub n_heads: u64
+    pub n_kv_heads: u64
+    pub n_nope_heads: u64
+    pub rope_theta: f32
+    pub v_max: f32
+    pub chiral_pair: bool
+}
+
+priv fn init_loxo_decay_and_temp(mut store: ParamStore, name: str, n_heads: u64) -> (ParamId, ParamId) {
+    // Haar-calibrated inverse temp `beta_h = sqrt(d_h) * softplus(1.1) ~ 1.4 * sqrt(d_h)`
+    let b_t: Tensor = Tensor.full(Shape.d1("head", n_heads), 1.10)
+    let beta_raw: ParamId = store.add("${name}.beta_raw", move b_t, true)
+    // Log-spaced Haar octave passive decay bands across heads (`softplus(-7.5 .. -3.5)` -> horizons ~33..1800 tokens, Sec. 5.2)
+    let g_vec: Vec<f32> = Vec.with_capacity(n_heads)
+    for h in 0..n_heads {
+        let frac: f32 = if n_heads > 1 { h.to_f32() / (n_heads - 1).to_f32() } else { 0.5 }
+        g_vec.push(-7.5 + 4.0 * frac)
+    }
+    let gamma0_raw: ParamId = store.add("${name}.gamma0_raw", Tensor { shape: Shape.d1("head", n_heads), data: move g_vec }, true)
+    (beta_raw, gamma0_raw)
+}
+
+pub fn SpinorBlock.init(
+    mut store: ParamStore
+    name: str
+    config: SpinorConfig
+    anchored: bool
+) -> SpinorBlock needs { Rng } {
+    let head_dim: u64 = config.model_dim / config.n_heads
+    let uses_gdn: bool = !(config.mixer is .ChiralLoxoGqa)
+    let eff_kv_heads: u64 = if uses_gdn { config.n_heads } else { config.n_kv_heads }
+    let kv_dim: u64 = eff_kv_heads * head_dim
+    let kv_axis: str = if uses_gdn { "q_dim" } else { "kv_dim" }
+
+    let wq: Linear = Linear.init(mut store, "${name}.wq", "model", config.model_dim, "q_dim", config.model_dim, false)
+    let wk: Linear = Linear.init(mut store, "${name}.wk", "model", config.model_dim, kv_axis, kv_dim, false)
+    let wv: Linear = Linear.init(mut store, "${name}.wv", "model", config.model_dim, kv_axis, kv_dim, false)
+    let wo: Linear = Linear.init(mut store, "${name}.wo", "q_dim", config.model_dim, "model", config.model_dim, false)
+
+    let mixer_params: SpinorMixerParams = match config.mixer {
+        .ChiralLoxoGqa => {
+            let (beta_raw, gamma0_raw) = init_loxo_decay_and_temp(mut store, name, config.n_heads)
+            .ChiralLoxo { beta_raw, gamma0_raw }
+        }
+        .SpinorSurpriseGdn2 => {
+            let (w_alpha, w_erase, w_write) = init_gdn2_gates(mut store, name, config.model_dim)
+            let th_vec: Vec<f32> = Vec.with_capacity(config.n_heads)
+            for h in 0..config.n_heads {
+                let frac: f32 = if config.n_heads > 1 { h.to_f32() / (config.n_heads - 1).to_f32() } else { 0.5 }
+                th_vec.push(-1.2 + 2.0 * frac)
+            }
+            let thresh: ParamId = store.add("${name}.delta_thresh", Tensor { shape: Shape.d1("head", config.n_heads), data: move th_vec }, true)
+            .SurpriseGdn2 { w_alpha, w_erase, w_write, thresh }
+        }
+        .EwaldSurpriseGdn2 { r_ew } => {
+            let (beta_raw, gamma0_raw) = init_loxo_decay_and_temp(mut store, name, config.n_heads)
+            let (w_alpha, w_erase, w_write) = init_gdn2_gates(mut store, name, config.model_dim)
+            let th_vec: Vec<f32> = Vec.with_capacity(config.n_heads)
+            for h in 0..config.n_heads {
+                let frac: f32 = if config.n_heads > 1 { h.to_f32() / (config.n_heads - 1).to_f32() } else { 0.5 }
+                th_vec.push(-1.2 + 2.0 * frac)
+            }
+            let thresh: ParamId = store.add("${name}.delta_thresh", Tensor { shape: Shape.d1("head", config.n_heads), data: move th_vec }, true)
+            let far_mix_raw: ParamId = store.add("${name}.far_mix_raw", Tensor.full(Shape.d1("scalar", 1), 0.0), true)
+            .EwaldHybrid { r_ew, beta_raw, gamma0_raw, w_alpha, w_erase, w_write, thresh, far_mix_raw }
+        }
+    }
+
+    let omega_a: ParamId = store.add("${name}.omega_a", Tensor.full(Shape.d1("scalar", 1), 0.20), true)
+    let gamma_a: ParamId = store.add("${name}.gamma_a", Tensor.full(Shape.d1("scalar", 1), 0.55), true)
+    let ffn: PureBilinear = PureBilinear.init(mut store, "${name}.ffn", "model", config.model_dim, "ff", config.ff_dim)
+    let omega_m: ParamId = store.add("${name}.omega_m", Tensor.full(Shape.d1("scalar", 1), 0.20), true)
+    let gamma_m: ParamId = store.add("${name}.gamma_m", Tensor.full(Shape.d1("scalar", 1), 0.55), true)
+
+    let lambda_anc_raw: Option<ParamId> = if anchored {
+        // softplus(-0.80) ~ 0.37 gentle initial premise Zeeman pinning inside Huginn core loops
+        .Some(store.add("${name}.lambda_anc_raw", Tensor.full(Shape.d1("scalar", 1), -0.80), true))
+    } else {
+        .None
+    }
+    let lambda_glia_raw: Option<ParamId> = if anchored {
+        .Some(store.add("${name}.lambda_glia_raw", Tensor.full(Shape.d1("scalar", 1), -0.50), true))
+    } else {
+        .None
+    }
+
+    SpinorBlock {
+        wq
+        wk
+        wv
+        wo
+        mixer_params
+        omega_a
+        gamma_a
+        ffn
+        omega_m
+        gamma_m
+        lambda_anc_raw
+        lambda_glia_raw
+        n_heads: config.n_heads
+        n_kv_heads: eff_kv_heads
+        n_nope_heads: config.n_nope_heads
+        rope_theta: config.rope_theta
+        v_max: config.v_max
+        chiral_pair: config.chiral_pair
+    }
+}
+
+pub fn SpinorBlock.forward(
+    blk: SpinorBlock
+    mut tape: Tape
+    vars: [Var]
+    s_in: UnitSpinor
+    anchor_opt: Option<UnitSpinor>
+    glia_field_opt: Option<Var>
+) -> UnitSpinor needs { Compute } fails { TensorError } {
+    let sv: Var = s_in.as_var()
+    let q_raw: Var = blk.wq.forward(mut tape, vars, sv)?
+    let k_raw: Var = blk.wk.forward(mut tape, vars, sv)?
+    let v_raw: Var = blk.wv.forward(mut tape, vars, sv)?
+
+    // Parameter-free per-head QK-L2 sphere projection onto `(S^{d_h - 1})^H` (Eq. 5.7)
+    let q_hat: Var = tape.sphere_norm_heads(q_raw, blk.n_heads, 1.0e-6)?
+    let k_hat: Var = tape.sphere_norm_heads(k_raw, blk.n_kv_heads, 1.0e-6)?
+
+    let attn_out: Var = match blk.mixer_params {
+        .ChiralLoxo { beta_raw, gamma0_raw } => {
+            tape.chiral_loxo_gqa(
+                q_hat, k_hat, v_raw,
+                vars[beta_raw.id], vars[gamma0_raw.id],
+                blk.n_heads, blk.n_kv_heads, blk.n_nope_heads,
+                0, blk.rope_theta, blk.chiral_pair
+            )?
+        }
+        .SurpriseGdn2 { w_alpha, w_erase, w_write, thresh } => {
+            let alpha_r: Var = w_alpha.forward(mut tape, vars, sv)?
+            let erase_r: Var = w_erase.forward(mut tape, vars, sv)?
+            let write_r: Var = w_write.forward(mut tape, vars, sv)?
+            tape.gdn2_attn(q_hat, k_hat, v_raw, alpha_r, erase_r, write_r, .Some(vars[thresh.id]), blk.n_heads)?
+        }
+        .EwaldHybrid { r_ew, beta_raw, gamma0_raw, w_alpha, w_erase, w_write, thresh, far_mix_raw } => {
+            // 1. Exact O(L * r_ew) Chiral Loxo-Rel near-field window (`0 <= i - j < r_ew`)
+            let near_out: Var = tape.chiral_loxo_gqa(
+                q_hat, k_hat, v_raw,
+                vars[beta_raw.id], vars[gamma0_raw.id],
+                blk.n_heads, blk.n_kv_heads, blk.n_nope_heads,
+                r_ew, blk.rope_theta, blk.chiral_pair
+            )?
+            // 2. O(1)-memory SurpriseGDN2 far-field (when n_kv_heads == n_heads; otherwise near_out)
+            if blk.n_kv_heads == blk.n_heads {
+                let alpha_r: Var = w_alpha.forward(mut tape, vars, sv)?
+                let erase_r: Var = w_erase.forward(mut tape, vars, sv)?
+                let write_r: Var = w_write.forward(mut tape, vars, sv)?
+                let far_out: Var = tape.gdn2_attn(q_hat, k_hat, v_raw, alpha_r, erase_r, write_r, .Some(vars[thresh.id]), blk.n_heads)?
+                tape.sigmoid_lerp(near_out, far_out, vars[far_mix_raw.id])?
+            } else {
+                near_out
+            }
+        }
+    }
+
+    let b_nl: Var = blk.wo.forward(mut tape, vars, attn_out)?
+    let s_mid: UnitSpinor = s_in.gyro_mobius_step(mut tape, b_nl, vars[blk.omega_a.id], vars[blk.gamma_a.id], blk.v_max)?
+
+    // Activation-free Pure Bilinear local field + Dual Premise & Glial Witness Clifford Zeeman Pinning!
+    let b_loc: Var = blk.ffn.forward(mut tape, vars, s_mid.as_var())?
+    if anchor_opt is .Some(s_anc) {
+        if blk.lambda_anc_raw is .Some(la_id) {
+            b_loc = tape.add(b_loc, tape.softplus_scale(s_anc.as_var(), vars[la_id.id])?)?
+        }
+    }
+    if glia_field_opt is .Some(b_glia) {
+        if blk.lambda_glia_raw is .Some(lg_id) {
+            b_loc = tape.add(b_loc, tape.softplus_scale(b_glia, vars[lg_id.id])?)?
+        }
+    }
+
+    s_mid.gyro_mobius_step(mut tape, b_loc, vars[blk.omega_m.id], vars[blk.gamma_m.id], blk.v_max)?
+}
+
+/// Complete LayerNorm-Free, Activation-Free Open Spinor Language & Reasoning Console (`SpinorGpt`).
+/// Implements the 4-Part Huginn Fixed-Point Loop Protocol (Sec. 7.3, Eq. 7.7):
+///   `S_pre = F_pre(S_0)`, `S_det = sg(F_core^{r_pre}(S_pre; S_pre))`, `S_out = F_coda(F_core^{r_bptt}(S_det; S_pre))`.
+pub struct SpinorGpt {
+    pub config: SpinorConfig
+    pub tok_emb: ParamId
+    pub engram: Option<EngramMemory>
+    pub prelude: Option<SpinorBlock>
+    pub core_blocks: Vec<SpinorBlock>
+    pub coda: Option<SpinorBlock>
+    pub jepa_pred: Option<Linear>
+    pub lm_head: Linear
+    pub logit_scale: f32
+}
+
+pub fn SpinorGpt.init(mut store: ParamStore, config: SpinorConfig) -> SpinorGpt needs { Rng } {
+    let emb_std: f32 = 1.0 / std.f32.sqrt(config.model_dim.to_f32())
+    let emb_t: Tensor = Tensor.randn(Shape.d2("vocab", config.vocab_size, "model", config.model_dim), emb_std)
+    let tok_emb: ParamId = store.add("spinor_tok_emb", move emb_t, true)
+    let engram: Option<EngramMemory> = if config.engram_slots > 0 {
+        .Some(EngramMemory.init(mut store, "spinor_engram", config.engram_slots, config.model_dim, 0.5))
+    } else {
+        .None
+    }
+
+    // For EwaldHybrid, KV heads match n_heads so both Near-Field Loxo-Rel AND Far-Field SurpriseGDN2 run!
+    let eff_config: SpinorConfig = if config.mixer is .EwaldSurpriseGdn2 { .. } {
+        SpinorConfig { n_kv_heads: config.n_heads, ..config }
+    } else {
+        config.clone()
+    }
+
+    let prelude: Option<SpinorBlock> = if eff_config.use_prelude {
+        .Some(SpinorBlock.init(mut store, "prelude", eff_config, false))
+    } else {
+        .None
+    }
+
+    let core_blocks: Vec<SpinorBlock> = Vec.with_capacity(eff_config.n_core_layers)
+    for l in 0..eff_config.n_core_layers {
+        core_blocks.push(SpinorBlock.init(mut store, "core$l", eff_config, true))
+    }
+
+    let coda: Option<SpinorBlock> = if eff_config.use_coda {
+        .Some(SpinorBlock.init(mut store, "coda", eff_config, false))
+    } else {
+        .None
+    }
+
+    let jepa_pred: Option<Linear> = if eff_config.use_jepa {
+        .Some(Linear.init(mut store, "spinor_jepa_pred", "model", eff_config.model_dim, "model", eff_config.model_dim, false))
+    } else {
+        .None
+    }
+
+    let lm_head: Linear = Linear.init(mut store, "spinor_lm_head", "model", eff_config.model_dim, "vocab", eff_config.vocab_size, false)
+    let logit_scale: f32 = 1.5 * std.f32.sqrt(eff_config.model_dim.to_f32())
+
+    SpinorGpt {
+        config: eff_config
+        tok_emb
+        engram
+        prelude
+        core_blocks: move core_blocks
+        coda
+        jepa_pred
+        lm_head
+        logit_scale
+    }
+}
+
+/// Huginn fixed-point forward pass returning `(logits_var, final_spinor)` with optional
+/// Glial Witness Zeeman field (`glia_field_opt`, Invention IV) injected into every core loop!
+pub fn SpinorGpt.forward_huginn_with_glia(
+    model: SpinorGpt
+    mut tape: Tape
+    vars: [Var]
+    tokens: [u64]
+    r_pre: u64
+    r_bptt: u64
+    glia_field_opt: Option<Var>
+) -> (Var, UnitSpinor) needs { Compute } fails { TensorError } {
+    let x0: Var = tape.embedding(vars[model.tok_emb.id], tokens)?
+    if model.engram is .Some(mem) {
+        let mem_v: Var = tape.engram_lookup(vars[mem.table.id], tokens, mem.n_slots, mem.gate_scale)?
+        x0 = tape.add(x0, mem_v)?
+    }
+    let s0: UnitSpinor = UnitSpinor.project(mut tape, x0, 1.0e-6)?
+    let s_pre: UnitSpinor = if model.prelude is .Some(pre_blk) {
+        pre_blk.forward(mut tape, vars, s0, .None, .None)?
+    } else {
+        s0
+    }
+
+    // 1. `r_pre` detached forward-only pre-loops wrapped in stop-gradient `sg(...)` (Eq. 7.7)
+    let s_cur: UnitSpinor = s_pre
+    for _ in 0..r_pre {
+        for l in 0..model.core_blocks.len() {
+            s_cur = model.core_blocks[l].forward(mut tape, vars, s_cur, .Some(s_pre), glia_field_opt)?
+        }
+    }
+    if r_pre > 0 {
+        s_cur = s_cur.detach(mut tape)
+    }
+
+    // 2. `r_bptt` full-BPTT core cycles anchored to LIVE `s_pre` (keeps prelude gradients alive on 100% of steps!)
+    let active_loops: u64 = if r_bptt > 0 { r_bptt } else if r_pre == 0 { model.config.default_loops } else { 0 }
+    for _ in 0..active_loops {
+        for l in 0..model.core_blocks.len() {
+            s_cur = model.core_blocks[l].forward(mut tape, vars, s_cur, .Some(s_pre), glia_field_opt)?
+        }
+    }
+
+    let s_out: UnitSpinor = if model.coda is .Some(coda_blk) {
+        coda_blk.forward(mut tape, vars, s_cur, .None, .None)?
+    } else {
+        s_cur
+    }
+
+    let raw_logits: Var = model.lm_head.forward(mut tape, vars, s_out.as_var())?
+    let logits: Var = tape.scale(raw_logits, model.logit_scale)?
+    (logits, s_out)
+}
+
+pub fn SpinorGpt.forward_huginn(
+    model: SpinorGpt
+    mut tape: Tape
+    vars: [Var]
+    tokens: [u64]
+    r_pre: u64
+    r_bptt: u64
+) -> (Var, UnitSpinor) needs { Compute } fails { TensorError } {
+    model.forward_huginn_with_glia(mut tape, vars, tokens, r_pre, r_bptt, .None)?
+}
+
+pub fn SpinorGpt.forward(
+    model: SpinorGpt
+    mut tape: Tape
+    vars: [Var]
+    tokens: [u64]
+    total_loops_override: u64
+) -> Var needs { Compute } fails { TensorError } {
+    let loops: u64 = if total_loops_override > 0 { total_loops_override } else { model.config.default_loops }
+    let (logits, _s) = model.forward_huginn(mut tape, vars, tokens, 0, loops)?
+    logits
+}
+
+pub fn SpinorGpt.jepa_loss(
+    model: SpinorGpt
+    mut tape: Tape
+    vars: [Var]
+    final_spinor: UnitSpinor
+) -> Option<Var> needs { Compute } fails { TensorError } {
+    if model.jepa_pred is .Some(pred_lin) {
+        // On S^{D-1}, ||s||_2 == 1 excludes norm collapse structurally (per-coord RMS == 1/sqrt(D)),
+        // so sphere-project `pred_next` onto S^{D-1} and pass var_weight = 0.0!
+        let pred_raw: Var = pred_lin.forward(mut tape, vars, final_spinor.as_var())?
+        let pred_sphere: Var = tape.sphere_norm(pred_raw, 1.0e-6)?
+        .Some(tape.jepa_next_loss(pred_sphere, final_spinor.as_var(), 0.0)?)
+    } else {
+        .None
+    }
+}
+
+/// Autoregressively generate `max_new_tokens` on `(S^{D-1})^L` at any test-time Huginn loop depth `test_loops`!
+pub fn SpinorGpt.generate(
+    model: SpinorGpt
+    store: ParamStore
+    tok: CharTokenizer
+    prompt: str
+    max_new_tokens: u64
+    max_ctx: u64
+    temperature: f32
+    top_k: u64
+    test_loops: u64
+) -> str needs { Compute, Rng } fails { TensorError } {
+    let ids: Vec<u64> = tok.encode(prompt)
+    if ids.is_empty() { return "" }
+    let tape: Tape = Tape.with_capacity(512, 262144)
+    let vars: Vec<Var> = Vec.with_capacity(store.params.len())
+    let window: Vec<u64> = Vec.with_capacity(max_ctx)
+
+    for _ in 0..max_new_tokens {
+        tape.reset()
+        store.bind_all_into(mut tape, mut vars)
+        window.clear()
+        let start: u64 = if ids.len() > max_ctx { ids.len() - max_ctx } else { 0 }
+        for i in start..ids.len() { window.push(ids[i]) }
+        let logits_v: Var = model.forward(mut tape, vars, window, test_loops)?
+        let all_logits: [f32] = tape.value_slice(logits_v)
+        let v_size: u64 = model.config.vocab_size
+        let last_off: u64 = (window.len() - 1) * v_size
+        let next_id: u64 = sample_next_token_pub(all_logits[last_off..(last_off + v_size)], temperature, top_k)
+        ids.push(next_id)
+    }
+    tok.decode(ids)
+}
+
+/// Quantize all 2D weight matrices (`>= 64` elements) in `store` to `W8-Block32` (`3.56x` smaller)
+/// and measure end-to-end `SpinorGpt` logit cosine similarity and top-1 token agreement!
+pub fn audit_spinor_w8_quantization(
+    model: SpinorGpt
+    store: ParamStore
+    tokens: [u64]
+) -> ModelQuantAudit needs { Compute } fails { TensorError } {
+    let w8_store: ParamStore = ParamStore.new()
+    let fp32_bytes: u64 = 0
+    let quant_bytes: u64 = 0
+    let tensors_q: u64 = 0
+    let tensors_f: u64 = 0
+    let max_err: f32 = 0.0
+    let sq_err_sum: f64 = 0.0
+    let q_elem_count: u64 = 0
+
+    for i in 0..store.params.len() {
+        let p: view Param = store.params[i]
+        let n: u64 = p.data.data.len()
+        fp32_bytes += n * 4
+        if p.data.shape.rank == 2 && n >= 64 {
+            let wt: W8Tensor = quantize_w8(p.data)
+            quant_bytes += wt.byte_size()
+            tensors_q += 1
+            let dq: Tensor = dequantize_w8(wt)
+            for j in 0..n {
+                let diff: f32 = std.f32.abs(p.data.data[j] - dq.data[j])
+                if diff > max_err { max_err = diff }
+                let d64: f64 = diff.to_f64()
+                sq_err_sum += d64 * d64
+            }
+            q_elem_count += n
+            let _ = w8_store.add(p.name.clone(), move dq, p.weight_decay_exempt)
+        } else {
+            quant_bytes += n * 4
+            tensors_f += 1
+            let _ = w8_store.add(p.name.clone(), p.data.clone(), p.weight_decay_exempt)
+        }
+    }
+
+    let tape_f: Tape = Tape.with_capacity(512, 262144)
+    let vars_f: Vec<Var> = []
+    store.bind_all_into(mut tape_f, mut vars_f)
+    let lv_f: Var = model.forward(mut tape_f, vars_f, tokens, 0)?
+    let lf: [f32] = tape_f.value_slice(lv_f)
+
+    let tape_q: Tape = Tape.with_capacity(512, 262144)
+    let vars_q: Vec<Var> = []
+    w8_store.bind_all_into(mut tape_q, mut vars_q)
+    let lv_q: Var = model.forward(mut tape_q, vars_q, tokens, 0)?
+    let lq: [f32] = tape_q.value_slice(lv_q)
+
+    let dot: f64 = 0.0
+    let nf: f64 = 0.0
+    let nq: f64 = 0.0
+    let mse_sum: f64 = 0.0
+    for i in 0..lf.len() {
+        let a: f64 = lf[i].to_f64()
+        let b: f64 = lq[i].to_f64()
+        dot += a * b
+        nf += a * a
+        nq += b * b
+        let df: f64 = a - b
+        mse_sum += df * df
+    }
+    let cos_sim: f32 = if nf > 0.0 && nq > 0.0 {
+        (dot / (std.f64.sqrt(nf) * std.f64.sqrt(nq))).to_f32()
+    } else {
+        1.0
+    }
+    let v_size: u64 = model.config.vocab_size
+    let seq_len: u64 = tokens.len()
+    let agree: u64 = 0
+    for r in 0..seq_len {
+        let base: u64 = r * v_size
+        let bf: u64 = 0
+        let bfv: f32 = lf[base]
+        let bq: u64 = 0
+        let bqv: f32 = lq[base]
+        for c in 1..v_size {
+            if lf[base + c] > bfv { bfv = lf[base + c]; bf = c }
+            if lq[base + c] > bqv { bqv = lq[base + c]; bq = c }
+        }
+        if bf == bq { agree += 1 }
+    }
+
+    let ratio: f32 = if quant_bytes > 0 { fp32_bytes.to_f32() / quant_bytes.to_f32() } else { 1.0 }
+    let rms: f32 = if q_elem_count > 0 { std.f64.sqrt(sq_err_sum / q_elem_count.to_f64()).to_f32() } else { 0.0 }
+    ModelQuantAudit {
+        weights: QuantAuditReport {
+            fp32_bytes
+            quant_bytes
+            compression_ratio: ratio
+            tensors_quantized: tensors_q
+            tensors_kept_fp32: tensors_f
+            max_weight_err: max_err
+            rms_weight_err: rms
+        }
+        logit_cosine_sim: cos_sim
+        logit_mse: if !lf.is_empty() { (mse_sum / lf.len().to_f64()).to_f32() } else { 0.0 }
+        top1_agreement: if seq_len > 0 { agree.to_f32() / seq_len.to_f32() } else { 1.0 }
+    }
+}

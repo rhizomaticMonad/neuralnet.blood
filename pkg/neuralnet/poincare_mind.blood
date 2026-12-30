@@ -1,0 +1,1279 @@
+namespace neuralnet
+
+// ============================================================================
+// PURE-BLOOD POINCARE-LLB HIPPOCAMPUS, CHIRAL SU(2) POVM BAR PLUGTA &
+// ROUNDTABLE, AND DIACHRONIC LOXODROMIC COGNITIVE COMPASS
+//
+// Zero Python, zero PyTorch/ONNX, zero `.Net` capability (`bsqlite` native!):
+//   1. `BloodSpinorLexicon`: loads `semantic_lexicon.sqlite` (`potion-base-8M`
+//      256d int8 subwords), runs greedy WordPiece matching, and computes BOTH
+//      unit direction `u_hat in S^255` AND Unbiased U-Statistic Multi-Spin
+//      Pair-Correlation Bloch Purity `q_unbiased in [0, 0.90]` (eliminating
+//      1/K short-header boundary artifacts!).
+//   2. Mixed-State Interior Poincare Ball `B_c^256` (`c = 0.45`) with Ganea
+//      Hyperbolic Entailment Cones (waking up universal aphoristic wisdom &
+//      `Genre.Kernel` axioms) + Conformal Boundary-Horizon Epistemic Abstention.
+//   3. Exact 2x2 Hermitian Born-Lowdin Chiral `SU(2)` POVM Matrix Softmax
+//      (`A = Z^{-1/2} W Z^{-1/2}`, `sum A == I_2` with Remark 3 `C^2` Pauli
+//      ceiling) powering Topic-Survival-Gated Dialectical Roundtable seat
+//      selection and solo *Bar Plugta* `(Thesis, Chiral Counter-Witness)` doublets.
+//   4. Diachronic Loxodromic Cognitive Compass (`||Omega||` precession vs.
+//      `eta` crystallization + Hyperbolic Geodesic Vision Anchor `(-x_1) (+)_c x_vis`).
+// ============================================================================
+
+pub const SPINOR_EMBED_DIM: u64 = 256
+pub const POINCARE_CURVATURE_DEFAULT: f64 = 0.45
+
+pub struct SpinorEncoding {
+    pub unit_dir: Vec<f64>
+    pub poincare_pt: Vec<f64>
+    pub raw_purity: f64
+    pub ball_purity: f64
+    pub token_count: u64
+}
+
+pub struct BloodSpinorLexicon {
+    pub token_to_id: Map<str, u64>
+    pub scales: Vec<f64>
+    pub vecs_i8: Vec<i64>
+    pub token_norms: Vec<f64>
+    pub dim: u64
+}
+
+pub struct PoincareWitnessHit {
+    pub urn: str
+    pub work_title: str
+    pub section: str
+    pub para_idx: u64
+    pub genre: Genre
+    pub created_at: str
+    pub text: str
+    pub poincare_dist: f64
+    pub cosine_sim: f64
+    pub entailment_bonus: f64
+    pub witness_purity: f64
+    pub combined_score: f64
+}
+
+pub struct PoincareQueryReport {
+    pub query_purity: f64
+    pub conformal_lambda: f64
+    pub abstain: bool
+    pub cockpit_state: str
+    pub hits: Vec<PoincareWitnessHit>
+}
+
+pub struct BarPlugtaDoublet {
+    pub thesis: PoincareWitnessHit
+    pub counter_witness: PoincareWitnessHit
+    pub topic_survival: f64
+    pub chiral_tension: f64
+    pub dialectical_score: f64
+}
+
+/// 2x2 Hermitian operator `[ [h11, re12 + i im12], [re12 - i im12, h22] ]`.
+@derive(Copy, Show)
+pub struct Herm2 {
+    pub h11: f64
+    pub h22: f64
+    pub re12: f64
+    pub im12: f64
+}
+
+pub struct ChiralRoundtablePair {
+    pub mind_a: str
+    pub mind_b: str
+    pub topic_a: f64
+    pub topic_b: f64
+    pub cosine_stance: f64
+    pub chiral_quadrature: f64
+    pub povm_trace: f64
+    pub povm_chiral_im: f64
+    pub dialectical_utility: f64
+}
+
+pub struct ChiralRoundtableReport {
+    pub individual_routes: Vec<PoincareMindRoute>
+    pub best_pair: ChiralRoundtablePair
+    pub all_pairs: Vec<ChiralRoundtablePair>
+}
+
+pub struct PoincareMindRoute {
+    pub mind_id: str
+    pub prob: f64
+    pub poincare_dist: f64
+    pub entailment_gain: f64
+    pub mind_purity: f64
+    pub lexical_sig: f64
+    pub combined: f64
+}
+
+pub struct LoxodromicCompassReport {
+    pub mind_id: str
+    pub passages_analyzed: u64
+    pub precession_omega: f64
+    pub purity_boost_eta: f64
+    pub loop_index: f64
+    pub rumination_detected: bool
+    pub vision_geodesic_dist: f64
+    pub vision_inward_pull: f64
+    pub status: str
+}
+
+// --- 1. Native Blood Spinor WordPiece Lexicon & Unbiased U-Statistic Bloch Purity ---
+
+/// Construct an in-memory `BloodSpinorLexicon` from explicit `(token, scale, i8_vec_256)` rows
+/// (enables fast deterministic unit testing with zero external disk dependencies!).
+pub fn BloodSpinorLexicon.from_entries(entries: [(str, f64, Vec<i64>)]) -> BloodSpinorLexicon {
+    let n: u64 = entries.len
+    let tmap: Map<str, u64> = Map.new()
+    let scales: Vec<f64> = Vec.with_capacity(n)
+    let vecs_i8: Vec<i64> = Vec.with_capacity(n * SPINOR_EMBED_DIM)
+    let tnorms: Vec<f64> = Vec.with_capacity(n)
+
+    for idx in 0..n {
+        let id: u64 = scales.len()
+        tmap.insert(entries[idx].0.clone(), id)
+        let sc: f64 = entries[idx].1
+        scales.push(sc)
+        let sq: f64 = 0.0
+        for d in 0..SPINOR_EMBED_DIM {
+            let v: i64 = if d < entries[idx].2.len() { entries[idx].2[d] } else { 0 }
+            vecs_i8.push(v)
+            let vf: f64 = v.to_f64() * sc
+            sq += vf * vf
+        }
+        let nrm: f64 = std.f64.sqrt(sq)
+        tnorms.push(if nrm > 1.0e-12 { nrm } else { 1.0 })
+    }
+
+    BloodSpinorLexicon {
+        token_to_id: move tmap
+        scales: move scales
+        vecs_i8: move vecs_i8
+        token_norms: move tnorms
+        dim: SPINOR_EMBED_DIM
+    }
+}
+
+/// Load `semantic_lexicon.sqlite` (`potion-base-8M` 29,523 x 256d `int8` subwords) natively via `bsqlite`!
+pub fn BloodSpinorLexicon.load_sqlite(lexicon_path: str) -> BloodSpinorLexicon needs { std.sys.Fs } fails { MindError } {
+    let db: bsqlite.Database = bsqlite.Database.open(lexicon_path) catch {
+        e => fail map_sql_err(e)
+    }
+    let res = try {
+        let rs: bsqlite.RowSet = db.query("SELECT token, scale, vec FROM tokens")?
+        let n: u64 = rs.len()
+        let tmap: Map<str, u64> = Map.new()
+        let scales: Vec<f64> = Vec.with_capacity(n)
+        let vecs_i8: Vec<i64> = Vec.with_capacity(n * SPINOR_EMBED_DIM)
+        let tnorms: Vec<f64> = Vec.with_capacity(n)
+
+        for r in 0..n {
+            let tok: str = cell_str(rs, r, 0)
+            let sc: f64 = cell_f64(rs, r, 1)
+            let blob: Vec<u8> = cell_blob(rs, r, 2)
+            if blob.len() < SPINOR_EMBED_DIM { continue }
+            let id: u64 = scales.len()
+            tmap.insert(move tok, id)
+            scales.push(sc)
+            let sq: f64 = 0.0
+            for d in 0..SPINOR_EMBED_DIM {
+                let b: u8 = blob[d]
+                let vi: i64 = if b >= 128u8 { b.to_i64() - 256 } else { b.to_i64() }
+                vecs_i8.push(vi)
+                let vf: f64 = vi.to_f64() * sc
+                sq += vf * vf
+            }
+            let nrm: f64 = std.f64.sqrt(sq)
+            tnorms.push(if nrm > 1.0e-12 { nrm } else { 1.0 })
+        }
+
+        BloodSpinorLexicon {
+            token_to_id: move tmap
+            scales: move scales
+            vecs_i8: move vecs_i8
+            token_norms: move tnorms
+            dim: SPINOR_EMBED_DIM
+        }
+    }
+    db.close()
+    match move res {
+        .Ok(v) => move v
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+priv fn split_wordpiece_words(text: str, max_words: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    let src: [u8] = text
+    for i in 0..src.len() {
+        if out.len() >= max_words { break }
+        let ch: u8 = src[i]
+        let lo: u8 = if ch >= 'A' && ch <= 'Z' { ch + 32u8 } else { ch }
+        let is_alnum: bool = (lo >= 'a' && lo <= 'z') || (lo >= '0' && lo <= '9')
+        if is_alnum {
+            cur.push_byte(lo)
+        } else {
+            if cur.len() > 0 {
+                let w: str = cur.to_str_range(0, cur.len()) ?? "_"
+                if w != "_" { out.push(move w) }
+                cur.clear()
+            }
+            let is_ws: bool = lo == ' ' || lo == '\n' || lo == '\r' || lo == '\t'
+            if !is_ws && lo > 32u8 && lo < 127u8 && out.len() < max_words {
+                let p_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1)
+                p_b.push_byte(lo)
+                out.push(p_b.into_str_lossy())
+            }
+        }
+    }
+    if cur.len() > 0 && out.len() < max_words {
+        let w: str = cur.to_str_range(0, cur.len()) ?? "_"
+        if w != "_" { out.push(move w) }
+    }
+    out
+}
+
+/// Greedy longest-subword WordPiece tokenization (`##` continuation) matching `kiln/semantic_index.py`!
+pub fn BloodSpinorLexicon.tokenize_ids(lex: BloodSpinorLexicon, text: str, max_words: u64) -> Vec<u64> {
+    let words: Vec<str> = split_wordpiece_words(text, max_words)
+    let ids: Vec<u64> = []
+    for wi in 0..words.len() {
+        let w: view str = words[wi]
+        if lex.token_to_id.lookup(w) is .Some(tid) {
+            ids.push(tid)
+            continue
+        }
+        let wlen: u64 = w.len()
+        if wlen > 40 { continue }
+        let start: u64 = 0
+        let sub_ids: Vec<u64> = []
+        let ok: bool = true
+        while start < wlen {
+            let end: u64 = wlen
+            let found: Option<u64> = .None
+            while end > start {
+                let piece: str = if start == 0 {
+                    w[start..end].clone()
+                } else {
+                    "##${w[start..end]}"
+                }
+                if lex.token_to_id.lookup(piece) is .Some(tid) {
+                    found = .Some(tid)
+                    break
+                }
+                end -= 1
+            }
+            if found is .Some(tid) {
+                sub_ids.push(tid)
+                start = end
+            } else {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            for sid in sub_ids { ids.push(sid) }
+        }
+    }
+    ids
+}
+
+/// Calibrate raw U-statistic Bloch pair-correlation purity `q_raw` + `Genre` into
+/// active interior Poincare ball squared purity `q_ball = c ||x||^2 in [0.08, 0.72]`.
+/// Smooth concave `tanh` calibration prevents taut 2-word high-correlation queries from
+/// slamming against the `q -> 1^-` conformal boundary wall while preserving crisp hierarchy!
+pub fn calibrate_poincare_purity(q_raw: f64, genre: Genre, is_query: bool) -> f64 {
+    let base: f64 = std.f64.clamp(0.12 + 0.56 * std.f64.tanh(3.2 * q_raw), 0.08, 0.72)
+    if is_query {
+        return base
+    }
+    match genre {
+        // Distilled Kernels & Sacred wisdom sit deeper in the interior stem so their
+        // Ganea entailment cones cover wide existential territory!
+        .Kernel => std.f64.min(base, 0.20)
+        .Sacred => std.f64.min(base * 0.85, 0.28)
+        .Essay => base
+        .Poetry => base * 0.92
+        .VoiceNote => std.f64.clamp(base * 1.08, 0.12, 0.74)
+        .Fiction => std.f64.clamp(base * 1.15, 0.20, 0.78)
+    }
+}
+
+/// Encode text into BOTH its boundary unit spinor `u_hat in S^255` AND its interior
+/// Poincare ball point `x in B_c^256` using **Unbiased U-Statistic Pair-Correlation Purity**:
+/// `q_unbiased = clamp_{[0, 0.90]}((||sum alpha_k s_k||^2 - sum alpha_k^2) / ((sum alpha_k)^2 - sum alpha_k^2))`.
+/// Eliminates the `1/K` finite-sample bias where `K=1` headers hit artificial `q = 1.000`!
+pub fn BloodSpinorLexicon.encode_poincare(
+    lex: BloodSpinorLexicon
+    text: str
+    genre: Genre
+    is_query: bool
+    c: f64
+) -> SpinorEncoding {
+    let ids: Vec<u64> = lex.tokenize_ids(text, 256)
+    let dim: u64 = lex.dim
+    let acc: Vec<f64> = Vec.filled(dim, 0.0)
+    if ids.is_empty() {
+        return SpinorEncoding {
+            unit_dir: Vec.filled(dim, 0.0)
+            poincare_pt: Vec.filled(dim, 0.0)
+            raw_purity: 0.0
+            ball_purity: 0.0
+            token_count: 0
+        }
+    }
+
+    let w1: f64 = 0.0
+    let w2: f64 = 0.0
+    for k in 0..ids.len() {
+        let tid: u64 = ids[k]
+        let sc: f64 = lex.scales[tid]
+        let alpha_k: f64 = lex.token_norms[tid]
+        w1 += alpha_k
+        w2 += alpha_k * alpha_k
+        let base: u64 = tid * dim
+        for d in 0..dim {
+            acc[d] += lex.vecs_i8[base + d].to_f64() * sc
+        }
+    }
+
+    let s_norm_sq: f64 = 0.0
+    for d in 0..dim {
+        s_norm_sq += acc[d] * acc[d]
+    }
+    let s_norm: f64 = std.f64.sqrt(s_norm_sq)
+    let unit_dir: Vec<f64> = Vec.with_capacity(dim)
+    if s_norm > 1.0e-12 {
+        let inv_s: f64 = 1.0 / s_norm
+        for d in 0..dim { unit_dir.push(acc[d] * inv_s) }
+    } else {
+        for _ in 0..dim { unit_dir.push(0.0) }
+    }
+
+    // Unbiased U-statistic multi-spin pair correlation (0 self-term bias!)
+    let denom_u: f64 = w1 * w1 - w2
+    let q_raw: f64 = if ids.len() >= 2 && denom_u > 1.0e-12 {
+        std.f64.clamp((s_norm_sq - w2) / denom_u, 0.005, POINCARE_QMAX)
+    } else {
+        0.06
+    }
+    let q_ball: f64 = calibrate_poincare_purity(q_raw, genre, is_query)
+    let radius: f64 = std.f64.sqrt(q_ball / c)
+    let poincare_pt: Vec<f64> = Vec.with_capacity(dim)
+    for d in 0..dim {
+        poincare_pt.push(unit_dir[d] * radius)
+    }
+
+    SpinorEncoding {
+        unit_dir: move unit_dir
+        poincare_pt: move poincare_pt
+        raw_purity: q_raw
+        ball_purity: q_ball
+        token_count: ids.len()
+    }
+}
+
+/// Quantize a unit direction `u_hat in S^255` into a 256-byte `int8` BLOB (100% compatible with `witness_embeddings`).
+pub fn quantize_spinor_int8_blob(unit_dir: [f64]) -> Vec<u8> {
+    let max_abs: f64 = 0.0
+    for i in 0..unit_dir.len {
+        let a: f64 = std.f64.abs(unit_dir[i])
+        if a > max_abs { max_abs = a }
+    }
+    if max_abs < 1.0e-12 {
+        return Vec.filled(unit_dir.len, 0u8)
+    }
+    let scale: f64 = 127.0 / max_abs
+    let out: Vec<u8> = Vec.with_capacity(unit_dir.len)
+    for i in 0..unit_dir.len {
+        let scaled: f64 = unit_dir[i] * scale
+        let r: i64 = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
+        let cl: i64 = if r < -127 { -127 } else if r > 127 { 127 } else { r }
+        let byte: u8 = if cl < 0 { (cl + 256).to_u8() } else { cl.to_u8() }
+        out.push(byte)
+    }
+    out
+}
+
+/// Decode a 256-byte `int8` BLOB from `witness_embeddings` back into a unit direction `u_hat in S^255`.
+pub fn decode_int8_blob_unit(blob: [u8]) -> Vec<f64> {
+    let n: u64 = blob.len
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let sq: f64 = 0.0
+    for i in 0..n {
+        let b: u8 = blob[i]
+        let v: f64 = (if b >= 128u8 { b.to_i64() - 256 } else { b.to_i64() }).to_f64()
+        out.push(v)
+        sq += v * v
+    }
+    let nrm: f64 = std.f64.sqrt(sq)
+    if nrm > 1.0e-12 {
+        let inv: f64 = 1.0 / nrm
+        for i in 0..n { out[i] *= inv }
+    }
+    out
+}
+
+/// Backfill `witness_embeddings` (256d `int8` BLOB, 100% backward-compatible with `studio_ui.py`)
+/// AND `witness_poincare` (`purity REAL` storing `q_unbiased`) into a `.mind` SQLite cartridge!
+pub fn index_cartridge_poincare_blood(
+    cartridge_path: str
+    lex: BloodSpinorLexicon
+) -> u64 needs { std.sys.Fs } fails { MindError } {
+    let db: bsqlite.Database = bsqlite.Database.open_rw(cartridge_path) catch {
+        e => fail map_sql_err(e)
+    }
+    let res: Result<u64, bsqlite.Error> = try {
+        let _ = db.exec(
+            "PRAGMA journal_mode = DELETE; PRAGMA synchronous = NORMAL; CREATE TABLE IF NOT EXISTS witness_embeddings (witness_id INTEGER PRIMARY KEY, vec BLOB NOT NULL); CREATE TABLE IF NOT EXISTS witness_poincare (witness_id INTEGER PRIMARY KEY, raw_purity REAL NOT NULL, ball_purity REAL NOT NULL)"
+        )?
+        let rs: bsqlite.RowSet = db.query("SELECT id, work_title, section, genre, text FROM witnesses ORDER BY id ASC")?
+        let _ = db.exec("BEGIN TRANSACTION")?
+        let written: u64 = 0
+        for r in 0..rs.len() {
+            let wid: i64 = cell_i64(rs, r, 0)
+            let work: str = cell_str(rs, r, 1)
+            let sec: str = cell_str(rs, r, 2)
+            let g: Genre = parse_genre_bytes(cell_bytes(rs, r, 3))
+            let txt: str = cell_str(rs, r, 4)
+            let full_txt: str = if !sec.is_empty() && sec != "Main" {
+                "${work} ${sec} ${txt}"
+            } else {
+                "${work} ${txt}"
+            }
+            let enc: SpinorEncoding = lex.encode_poincare(full_txt, g, false, POINCARE_CURVATURE_DEFAULT)
+            let blob: Vec<u8> = quantize_spinor_int8_blob(enc.unit_dir.view_of())
+            let p_emb: [bsqlite.OwnedVal; 2] = [
+                bsqlite.OwnedVal.Int(wid),
+                bsqlite.OwnedVal.Blob(move blob)
+            ]
+            let _ = db.exec_params("INSERT OR REPLACE INTO witness_embeddings (witness_id, vec) VALUES (?, ?)", p_emb)?
+            let p_poin: [bsqlite.OwnedVal; 3] = [
+                bsqlite.OwnedVal.Int(wid),
+                bsqlite.OwnedVal.Real(enc.raw_purity),
+                bsqlite.OwnedVal.Real(enc.ball_purity)
+            ]
+            let _ = db.exec_params("INSERT OR REPLACE INTO witness_poincare (witness_id, raw_purity, ball_purity) VALUES (?, ?, ?)", p_poin)?
+            written += 1
+        }
+        let _ = db.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('semantic_model', 'potion-base-8M-int8-256d')")?
+        let _ = db.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('poincare_schema', 'llb-v1')")?
+        let _ = db.exec("COMMIT")?
+        written
+    }
+    db.close()
+    match move res {
+        .Ok(n) => n
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+// --- 2. Hyperbolic Entailment Cone Scoring & Boundary-Horizon Abstention ---
+
+/// Ganea et al. (2018) Hyperbolic Entailment Cone Bonus `E_cone(x_parent |- x_child) >= 0`:
+/// An interior witness (`q_w < q_q`, e.g. universal wisdom / `Genre.Kernel` axiom) casts an outward
+/// entailment cone of half-aperture `psi(q_w) = arcsin(min(0.98, K_cone * (1 - q_w) / sqrt(q_w)))`.
+/// Queries falling inside or near this cone receive a smooth hierarchy-aware boost!
+pub fn hyperbolic_entailment_bonus(
+    u_parent: [f64]
+    q_parent: f64
+    u_child: [f64]
+    q_child: f64
+    cos_sim: f64
+) -> f64 {
+    let _ = u_parent
+    let _ = u_child
+    if cos_sim <= 0.05 { return 0.0 }
+    let qp: f64 = std.f64.clamp(q_parent, 0.04, 0.88)
+    let qc: f64 = std.f64.clamp(q_child, 0.04, 0.88)
+    // Interior depth advantage: universal axioms (low qp) subsume more specific queries (higher qc)
+    let depth_adv: f64 = std.f64.clamp(qc - qp + 0.08, 0.0, 0.65)
+    if depth_adv <= 0.0 { return 0.0 }
+
+    let k_cone: f64 = 0.24
+    let sin_psi: f64 = std.f64.clamp(k_cone * (1.0 - qp) / std.f64.sqrt(qp), 0.05, 0.98)
+    let cos_psi: f64 = std.f64.sqrt(1.0 - sin_psi * sin_psi)
+    if cos_sim >= cos_psi {
+        0.38 * depth_adv * ((cos_sim - cos_psi) / (1.0 - cos_psi + 1.0e-6) + 0.35)
+    } else {
+        0.0
+    }
+}
+
+priv struct LoadedCartridgeWitness {
+    urn: str
+    work_title: str
+    section: str
+    para_idx: u64
+    genre: Genre
+    created_at: str
+    text: str
+    unit_dir: Vec<f64>
+    ball_purity: f64
+    poincare_pt: Vec<f64>
+}
+
+/// Read-only loader (`ADR-06`: never mutates `.mind` during querying!):
+/// Uses stored `witness_embeddings` (+ `witness_poincare` if indexed) or encodes on-the-fly in RAM.
+priv fn load_cartridge_poincare_witnesses(
+    cartridge_path: str
+    lex: BloodSpinorLexicon
+    allow_fiction: bool
+    max_rows: u64
+    c: f64
+) -> Vec<LoadedCartridgeWitness> needs { std.sys.Fs } fails { MindError } {
+    let db: bsqlite.Database = bsqlite.Database.open(cartridge_path) catch {
+        e => fail map_sql_err(e)
+    }
+    let res: Result<Vec<LoadedCartridgeWitness>, bsqlite.Error> = try {
+        let has_emb_rs: bsqlite.RowSet = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='witness_embeddings'")?
+        let has_emb: bool = rs_count_gt0(has_emb_rs)
+        let has_poin_rs: bsqlite.RowSet = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='witness_poincare'")?
+        let has_poin: bool = rs_count_gt0(has_poin_rs)
+
+        let lim_clause: str = if max_rows > 0 { " LIMIT ${max_rows}" } else { "" }
+        let g_clause: str = if allow_fiction { "" } else { " WHERE w.genre != 'fiction'" }
+        let out: Vec<LoadedCartridgeWitness> = []
+
+        if has_emb && has_poin {
+            let sql: str = "SELECT w.urn, w.work_title, w.section, w.para_idx, w.genre, w.created_at, w.text, e.vec, p.ball_purity FROM witnesses w JOIN witness_embeddings e ON e.witness_id = w.id JOIN witness_poincare p ON p.witness_id = w.id${g_clause} ORDER BY w.id ASC${lim_clause}"
+            let rs: bsqlite.RowSet = db.query(sql)?
+            for r in 0..rs.len() {
+                let blob: Vec<u8> = cell_blob(rs, r, 7)
+                if blob.len() < SPINOR_EMBED_DIM { continue }
+                let u_dir: Vec<f64> = decode_int8_blob_unit(blob.view_of())
+                let qb: f64 = std.f64.clamp(cell_f64(rs, r, 8), 0.05, 0.88)
+                let rad: f64 = std.f64.sqrt(qb / c)
+                let pt: Vec<f64> = Vec.with_capacity(SPINOR_EMBED_DIM)
+                for d in 0..SPINOR_EMBED_DIM { pt.push(u_dir[d] * rad) }
+                out.push(LoadedCartridgeWitness {
+                    urn: cell_str(rs, r, 0)
+                    work_title: cell_str(rs, r, 1)
+                    section: cell_str(rs, r, 2)
+                    para_idx: cell_i64(rs, r, 3).to_u64()
+                    genre: parse_genre_bytes(cell_bytes(rs, r, 4))
+                    created_at: cell_str(rs, r, 5)
+                    text: cell_str(rs, r, 6)
+                    unit_dir: move u_dir
+                    ball_purity: qb
+                    poincare_pt: move pt
+                })
+            }
+        } else if has_emb {
+            let sql: str = "SELECT w.urn, w.work_title, w.section, w.para_idx, w.genre, w.created_at, w.text, e.vec FROM witnesses w JOIN witness_embeddings e ON e.witness_id = w.id${g_clause} ORDER BY w.id ASC${lim_clause}"
+            let rs: bsqlite.RowSet = db.query(sql)?
+            for r in 0..rs.len() {
+                let blob: Vec<u8> = cell_blob(rs, r, 7)
+                if blob.len() < SPINOR_EMBED_DIM { continue }
+                let g: Genre = parse_genre_bytes(cell_bytes(rs, r, 4))
+                let txt: str = cell_str(rs, r, 6)
+                let enc: SpinorEncoding = lex.encode_poincare(txt, g, false, c)
+                let u_dir: Vec<f64> = decode_int8_blob_unit(blob.view_of())
+                let qb: f64 = if enc.token_count > 0 { enc.ball_purity } else { calibrate_poincare_purity(0.05, g, false) }
+                let rad: f64 = std.f64.sqrt(qb / c)
+                let pt: Vec<f64> = Vec.with_capacity(SPINOR_EMBED_DIM)
+                for d in 0..SPINOR_EMBED_DIM { pt.push(u_dir[d] * rad) }
+                out.push(LoadedCartridgeWitness {
+                    urn: cell_str(rs, r, 0)
+                    work_title: cell_str(rs, r, 1)
+                    section: cell_str(rs, r, 2)
+                    para_idx: cell_i64(rs, r, 3).to_u64()
+                    genre: g
+                    created_at: cell_str(rs, r, 5)
+                    text: move txt
+                    unit_dir: move u_dir
+                    ball_purity: qb
+                    poincare_pt: move pt
+                })
+            }
+        } else {
+            let sql: str = "SELECT w.urn, w.work_title, w.section, w.para_idx, w.genre, w.created_at, w.text FROM witnesses w${g_clause} ORDER BY w.id ASC${lim_clause}"
+            let rs: bsqlite.RowSet = db.query(sql)?
+            for r in 0..rs.len() {
+                let g: Genre = parse_genre_bytes(cell_bytes(rs, r, 4))
+                let work: str = cell_str(rs, r, 1)
+                let sec: str = cell_str(rs, r, 2)
+                let txt: str = cell_str(rs, r, 6)
+                let full_t: str = if !sec.is_empty() && sec != "Main" { "${work} ${sec} ${txt}" } else { "${work} ${txt}" }
+                let enc: SpinorEncoding = lex.encode_poincare(full_t, g, false, c)
+                if enc.token_count == 0 { continue }
+                out.push(LoadedCartridgeWitness {
+                    urn: cell_str(rs, r, 0)
+                    work_title: move work
+                    section: move sec
+                    para_idx: cell_i64(rs, r, 3).to_u64()
+                    genre: g
+                    created_at: cell_str(rs, r, 5)
+                    text: move txt
+                    unit_dir: enc.unit_dir
+                    ball_purity: enc.ball_purity
+                    poincare_pt: enc.poincare_pt
+                })
+            }
+        }
+        out
+    }
+    db.close()
+    match move res {
+        .Ok(v) => move v
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+priv fn rs_count_gt0(rs: bsqlite.RowSet) -> bool {
+    rs.len() > 0 && cell_i64(rs, 0, 0) > 0
+}
+
+priv fn spinor_dot(a: [f64], b: [f64]) -> f64 {
+    let n: u64 = if a.len < b.len { a.len } else { b.len }
+    let acc: f64 = 0.0
+    for i in 0..n { acc += a[i] * b[i] }
+    acc
+}
+
+/// Canonical orthogonal complex structure `J = (+)_{r=1}^{128} [[0, -1], [1, 0]]`:
+/// Computes `<a | J | b> = sum_{p=0}^{127} (a_{2p} * (-b_{2p+1}) + a_{2p+1} * b_{2p})`.
+/// Antisymmetric (`<a | J | a> == 0`, `<a | J | b> == -<b | J | a>`), measuring 90-degree quadrature tension!
+pub fn spinor_chiral_j_inner(a: [f64], b: [f64]) -> f64 {
+    let pairs: u64 = (if a.len < b.len { a.len } else { b.len }) / 2
+    let acc: f64 = 0.0
+    for p in 0..pairs {
+        let i0: u64 = 2 * p
+        let i1: u64 = i0 + 1
+        acc += a[i0] * (-b[i1]) + a[i1] * b[i0]
+    }
+    acc
+}
+
+/// Query a `.mind` cartridge on the Mixed-State Interior Poincare Ball `B_c^256` with
+/// Hyperbolic Entailment Cones, RRF lexical fusion, and Intrinsic Boundary-Horizon Abstention!
+pub fn query_poincare_mind(
+    cartridge_path: str
+    query_text: str
+    lex: BloodSpinorLexicon
+    limit: u64
+    allow_fiction: bool
+) -> PoincareQueryReport needs { std.sys.Fs, std.sys.Clock } fails { MindError } {
+    let c: f64 = POINCARE_CURVATURE_DEFAULT
+    let q_enc: SpinorEncoding = lex.encode_poincare(query_text, .Essay, true, c)
+    let lambda_conf: f64 = 2.0 / std.f64.max(1.0e-6, 1.0 - q_enc.ball_purity)
+    if q_enc.token_count == 0 {
+        return PoincareQueryReport {
+            query_purity: 0.0
+            conformal_lambda: 2.0
+            abstain: true
+            cockpit_state: "ABSTAIN_EMPTY_QUERY"
+            hits: []
+        }
+    }
+
+    let cands: Vec<LoadedCartridgeWitness> = load_cartridge_poincare_witnesses(cartridge_path, lex, allow_fiction, 4000, c)?
+    let bm25_hits: Vec<WitnessHit> = retrieve_witnesses_mind(cartridge_path, query_text, 16, allow_fiction, 0.12)?
+    let bm25_rank: Map<str, u64> = Map.new()
+    for bi in 0..bm25_hits.len() {
+        bm25_rank.insert(bm25_hits[bi].urn.clone(), bi + 1)
+    }
+
+    let scored: Vec<PoincareWitnessHit> = []
+    let best_cos: f64 = -1.0
+    let best_dist: f64 = 999.0
+
+    for i in 0..cands.len() {
+        let cos_s: f64 = spinor_dot(q_enc.unit_dir.view_of(), cands[i].unit_dir.view_of())
+        let p_dist: f64 = poincare_distance(q_enc.poincare_pt.view_of(), cands[i].poincare_pt.view_of(), c)
+        if cos_s > best_cos { best_cos = cos_s }
+        if p_dist < best_dist { best_dist = p_dist }
+
+        let ent: f64 = hyperbolic_entailment_bonus(
+            cands[i].unit_dir.view_of(), cands[i].ball_purity,
+            q_enc.unit_dir.view_of(), q_enc.ball_purity,
+            cos_s
+        )
+        let lex_bonus: f64 = if bm25_rank.lookup(cands[i].urn) is .Some(rk) {
+            18.0 / (60.0 + rk.to_f64())
+        } else {
+            0.0
+        }
+        // Geodesic proximity + Ganea entailment cone + RRF lexical anchor
+        let geo_sim: f64 = std.f64.exp(-0.55 * p_dist) + 0.45 * cos_s + ent + lex_bonus
+        if cos_s > 0.08 || lex_bonus > 0.0 {
+            scored.push(PoincareWitnessHit {
+                urn: cands[i].urn.clone()
+                work_title: cands[i].work_title.clone()
+                section: cands[i].section.clone()
+                para_idx: cands[i].para_idx
+                genre: cands[i].genre
+                created_at: cands[i].created_at.clone()
+                text: cands[i].text.clone()
+                poincare_dist: p_dist
+                cosine_sim: cos_s
+                entailment_bonus: ent
+                witness_purity: cands[i].ball_purity
+                combined_score: geo_sim
+            })
+        }
+    }
+
+    scored.sort_by { a, b =>
+        if a.combined_score > b.combined_score { .Less }
+        else if a.combined_score < b.combined_score { .Greater }
+        else { .Equal }
+    }
+
+    // Boundary-Horizon Epistemic Abstention:
+    // As `q_enc.ball_purity` rises toward the boundary (`lambda_conf` stretches space),
+    // the admissible geodesic horizon tightens; if lexical BM25 found 0 exact anchors AND
+    // hyperbolic distance exceeds the horizon (or cosine < 0.18), abstain deterministically!
+    let horizon: f64 = 2.65 - 0.55 * q_enc.ball_purity
+    let should_abstain: bool = bm25_hits.is_empty() && (scored.is_empty() || best_dist > horizon || best_cos < 0.18)
+
+    if should_abstain {
+        return PoincareQueryReport {
+            query_purity: q_enc.ball_purity
+            conformal_lambda: lambda_conf
+            abstain: true
+            cockpit_state: "ABSTAIN_BOUNDARY_HORIZON"
+            hits: []
+        }
+    }
+
+    let keep: u64 = if scored.len() > limit { limit } else { scored.len() }
+    scored.truncate(keep)
+    PoincareQueryReport {
+        query_purity: q_enc.ball_purity
+        conformal_lambda: lambda_conf
+        abstain: false
+        cockpit_state: "DARK_NOMINAL"
+        hits: move scored
+    }
+}
+
+// --- 3. Exact 2x2 Chiral SU(2) POVM Born-Lowdin Matrix Softmax (Sec. 5.3, Eqs. 5.9-5.10) ---
+
+/// Remark 3 `C^2` flat-top Pauli-radius ceiling (`R_0 = 3.0, W = 1.0, R_max = 4.0`).
+/// Prevents `exp(H)` spectral condition number blow-up while acting as exact identity for `r <= 3.0`.
+pub fn pauli_radius_c2_ceiling(r: f64) -> f64 {
+    if r <= 3.0 {
+        r
+    } else {
+        3.0 + std.f64.tanh(r - 3.0)
+    }
+}
+
+/// Evaluate `W = K^{1/2} exp(H - m I_2) K^{1/2} in Herm_+(2)` (Eqs. 5.9-5.10) in closed-form FP64!
+pub fn chiral_su2_link_weight(
+    k1: f64
+    k2: f64
+    l11: f64
+    l22: f64
+    hx: f64
+    hy: f64
+    shift_m: f64
+) -> Herm2 {
+    let h0: f64 = 0.5 * (l11 + l22)
+    let hz: f64 = 0.5 * (l11 - l22)
+    let r_raw: f64 = std.f64.sqrt(hx * hx + hy * hy + hz * hz)
+    let r_cap: f64 = pauli_radius_c2_ceiling(r_raw)
+    let scale_p: f64 = if r_raw > 1.0e-12 { r_cap / r_raw } else { 1.0 }
+    let tx: f64 = hx * scale_p
+    let ty: f64 = hy * scale_p
+    let tz: f64 = hz * scale_p
+
+    let e0: f64 = std.f64.exp(h0 - shift_m)
+    let ch_r: f64 = 0.5 * (std.f64.exp(r_cap) + std.f64.exp(-r_cap))
+    let sh_over_r: f64 = if r_cap < 1.0e-7 {
+        1.0 + (r_cap * r_cap) / 6.0
+    } else {
+        0.5 * (std.f64.exp(r_cap) - std.f64.exp(-r_cap)) / r_cap
+    }
+    let sk1: f64 = std.f64.sqrt(std.f64.max(1.0e-12, k1))
+    let sk2: f64 = std.f64.sqrt(std.f64.max(1.0e-12, k2))
+    let sk12: f64 = sk1 * sk2
+
+    // Note Pauli sigma_2 = [[0, -i], [i, 0]], so (tx sigma_1 + ty sigma_2)_(1,2) = tx - i ty!
+    Herm2 {
+        h11: (sk1 * sk1) * e0 * (ch_r + sh_over_r * tz)
+        h22: (sk2 * sk2) * e0 * (ch_r - sh_over_r * tz)
+        re12: sk12 * e0 * sh_over_r * tx
+        im12: -sk12 * e0 * sh_over_r * ty
+    }
+}
+
+/// Exact non-iterative 2x2 Hermitian inverse square root `Z^{-1/2}` (Spinor Paper Sec. 5.3, p. 35):
+/// `d = sqrt(det Z) > 0`, `s = sqrt(Tr Z + 2 d) > 0`, `Z^{-1/2} = (d s)^{-1} [[Z_22 + d, -Z_12], [-Z_12^*, Z_11 + d]]`.
+pub fn herm2_inv_sqrt(z: Herm2) -> Herm2 {
+    let det_z: f64 = std.f64.max(1.0e-24, z.h11 * z.h22 - (z.re12 * z.re12 + z.im12 * z.im12))
+    let d: f64 = std.f64.sqrt(det_z)
+    let s: f64 = std.f64.sqrt(std.f64.max(1.0e-24, z.h11 + z.h22 + 2.0 * d))
+    let inv_ds: f64 = 1.0 / (d * s)
+    Herm2 {
+        h11: (z.h22 + d) * inv_ds
+        h22: (z.h11 + d) * inv_ds
+        re12: -z.re12 * inv_ds
+        im12: -z.im12 * inv_ds
+    }
+}
+
+/// Symmetric Born-Lowdin congruence `A = S W S` (`S == Z^{-1/2} in Herm_+(2)`).
+/// Guarantees `A in Herm_+(2)` and `sum_j A_j == I_2` identically to machine precision!
+pub fn herm2_congruence(s: Herm2, w: Herm2) -> Herm2 {
+    // Complex 2x2 multiplication M = S @ W, then A = M @ S
+    let m11_re: f64 = s.h11 * w.h11 + (s.re12 * w.re12 + s.im12 * w.im12)
+    let m11_im: f64 = s.im12 * w.re12 - s.re12 * w.im12
+    let m12_re: f64 = s.h11 * w.re12 + s.re12 * w.h22
+    let m12_im: f64 = s.h11 * w.im12 + s.im12 * w.h22
+    let m21_re: f64 = s.re12 * w.h11 + s.h22 * w.re12
+    let m21_im: f64 = -s.im12 * w.h11 - s.h22 * w.im12
+    let m22_re: f64 = (s.re12 * w.re12 + s.im12 * w.im12) + s.h22 * w.h22
+
+    let a11: f64 = m11_re * s.h11 + (m12_re * s.re12 + m12_im * s.im12)
+    let a22: f64 = (m21_re * s.re12 - m21_im * s.im12) + m22_re * s.h22
+    let a12_re: f64 = m11_re * s.re12 - m11_im * s.im12 + m12_re * s.h22
+    let a12_im: f64 = m11_re * s.im12 + m11_im * s.re12 + m12_im * s.h22
+    Herm2 { h11: a11, h22: a22, re12: a12_re, im12: a12_im }
+}
+
+/// Normalize a causal prefix of 2x2 link operators `W_0 .. W_{n-1}` into exact Born-Lowdin POVM
+/// operators `A_0 .. A_{n-1}` satisfying `sum_j A_j == I_2` (Proposition 2(i)-(ii))!
+pub fn born_lowdin_povm_normalize(weights: [Herm2]) -> Vec<Herm2> {
+    if weights.len == 0 { return [] }
+    let z: Herm2 = Herm2 { h11: 0.0, h22: 0.0, re12: 0.0, im12: 0.0 }
+    for i in 0..weights.len {
+        z.h11 += weights[i].h11
+        z.h22 += weights[i].h22
+        z.re12 += weights[i].re12
+        z.im12 += weights[i].im12
+    }
+    let z_inv_half: Herm2 = herm2_inv_sqrt(z)
+    let out: Vec<Herm2> = Vec.with_capacity(weights.len)
+    for i in 0..weights.len {
+        out.push(herm2_congruence(z_inv_half, weights[i]))
+    }
+    out
+}
+
+/// Solo *Bar Plugta* (*Challenge First*) Witness Doublet Retriever (Invention III):
+/// Retrieves top Thesis Witnesses AND pairs each with its sharpest **Chiral Counter-Witness**
+/// inside the same `.mind` cartridge (gated by query topic survival `sqrt(K_+ K_-)` so counter-witnesses
+/// stay tightly on-topic while maximizing `|<w_+ | J | w_->| + (1 - cos(w_+, w_-))` dialectical tension!).
+pub fn retrieve_bar_plugta_doublets_blood(
+    cartridge_path: str
+    query_text: str
+    lex: BloodSpinorLexicon
+    n_doublets: u64
+    allow_fiction: bool
+) -> Vec<BarPlugtaDoublet> needs { std.sys.Fs, std.sys.Clock } fails { MindError } {
+    let base_rep: PoincareQueryReport = query_poincare_mind(cartridge_path, query_text, lex, 24, allow_fiction)?
+    if base_rep.abstain || base_rep.hits.len() < 2 || n_doublets == 0 {
+        return []
+    }
+    let c: f64 = POINCARE_CURVATURE_DEFAULT
+    let cands: Vec<LoadedCartridgeWitness> = load_cartridge_poincare_witnesses(cartridge_path, lex, allow_fiction, 4000, c)?
+    let urn_to_idx: Map<str, u64> = Map.new()
+    for i in 0..cands.len() {
+        urn_to_idx.insert(cands[i].urn.clone(), i)
+    }
+
+    let doublets: Vec<BarPlugtaDoublet> = []
+    let used_urns: Set<str> = Set.new()
+    let pool_n: u64 = base_rep.hits.len()
+
+    for ti in 0..pool_n {
+        if doublets.len() >= n_doublets { break }
+        if used_urns.contains_str(base_rep.hits[ti].urn) { continue }
+        let .Some(idx_a) = urn_to_idx.lookup(base_rep.hits[ti].urn) else { continue }
+        let k_a: f64 = std.f64.clamp(std.f64.exp(-0.55 * base_rep.hits[ti].poincare_dist), 0.05, 1.0)
+
+        let best_ci: Option<u64> = .None
+        let best_dscore: f64 = -1.0
+        let best_chiral: f64 = 0.0
+        let best_surv: f64 = 0.0
+
+        for ci in 0..pool_n {
+            if ci == ti || used_urns.contains_str(base_rep.hits[ci].urn) { continue }
+            let .Some(idx_b) = urn_to_idx.lookup(base_rep.hits[ci].urn) else { continue }
+            let k_b: f64 = std.f64.clamp(std.f64.exp(-0.55 * base_rep.hits[ci].poincare_dist), 0.05, 1.0)
+            let cos_ab: f64 = spinor_dot(cands[idx_a].unit_dir.view_of(), cands[idx_b].unit_dir.view_of())
+            let j_ab: f64 = std.f64.abs(spinor_chiral_j_inner(cands[idx_a].unit_dir.view_of(), cands[idx_b].unit_dir.view_of()))
+
+            // Prefer distinct sections/dates and contrastive tension markers ("yet", "but", "however", "nevertheless", "not")
+            let diff_sec: f64 = if base_rep.hits[ci].section != base_rep.hits[ti].section
+                || base_rep.hits[ci].work_title != base_rep.hits[ti].work_title { 1.15 } else { 0.90 }
+            let tension_txt: f64 = if text_contains_fold(base_rep.hits[ci].text, "yet ")
+                || text_contains_fold(base_rep.hits[ci].text, "however")
+                || text_contains_fold(base_rep.hits[ci].text, "nevertheless")
+                || text_contains_fold(base_rep.hits[ci].text, "contrary")
+                || text_contains_fold(base_rep.hits[ci].text, "mistake") { 0.20 } else { 0.0 }
+
+            let w_op: Herm2 = chiral_su2_link_weight(
+                k_a, k_b,
+                base_rep.hits[ti].combined_score, base_rep.hits[ci].combined_score,
+                0.25 * cos_ab,
+                2.2 * (j_ab + 0.5 * (1.0 - cos_ab) + tension_txt),
+                0.0
+            )
+            let dscore: f64 = diff_sec * (std.f64.abs(w_op.im12) + 0.35 * (w_op.h11 + w_op.h22))
+            if dscore > best_dscore {
+                best_dscore = dscore
+                best_ci = .Some(ci)
+                best_chiral = j_ab + 0.5 * (1.0 - cos_ab)
+                best_surv = std.f64.sqrt(k_a * k_b)
+            }
+        }
+
+        if best_ci is .Some(ci) {
+            let _ = used_urns.insert(base_rep.hits[ti].urn.clone())
+            let _ = used_urns.insert(base_rep.hits[ci].urn.clone())
+            doublets.push(BarPlugtaDoublet {
+                thesis: clone_poincare_hit(base_rep.hits[ti])
+                counter_witness: clone_poincare_hit(base_rep.hits[ci])
+                topic_survival: best_surv
+                chiral_tension: best_chiral
+                dialectical_score: best_dscore
+            })
+        }
+    }
+    doublets
+}
+
+priv fn clone_poincare_hit(h: PoincareWitnessHit) -> PoincareWitnessHit {
+    PoincareWitnessHit {
+        urn: h.urn.clone()
+        work_title: h.work_title.clone()
+        section: h.section.clone()
+        para_idx: h.para_idx
+        genre: h.genre
+        created_at: h.created_at.clone()
+        text: h.text.clone()
+        poincare_dist: h.poincare_dist
+        cosine_sim: h.cosine_sim
+        entailment_bonus: h.entailment_bonus
+        witness_purity: h.witness_purity
+        combined_score: h.combined_score
+    }
+}
+
+/// Multi-Mind Poincare-Entailment Router + Topic-Survival-Gated Chiral `SU(2)` Dialectical Roundtable!
+/// Solves BOTH Track B v2 failures at once:
+///   1. Universal aphoristic minds (*Marcus Aurelius*, *Taoism*, *Dhammapada*) wake up via Ganea entailment cones.
+///   2. Roundtable seats high-relevance contrasting worldviews instead of colinear echo-chamber twins,
+///      while `K^{1/2}` topic gating blocks off-topic contrarians!
+pub fn route_chiral_roundtable_blood(
+    query_text: str
+    cartridge_paths: [str]
+    lex: BloodSpinorLexicon
+    temperature: f64
+) -> ChiralRoundtableReport needs { std.sys.Fs, std.sys.Clock } fails { MindError } {
+    let c: f64 = POINCARE_CURVATURE_DEFAULT
+    let q_enc: SpinorEncoding = lex.encode_poincare(query_text, .Essay, true, c)
+    let lex_routes: Vec<RouteResult> = route_across_cartridges(query_text, cartridge_paths, 0.55)?
+    let lex_by_id: Map<str, f64> = Map.new()
+    for lr in lex_routes {
+        lex_by_id.insert(lr.mind_id.clone(), lr.combined)
+    }
+
+    let mind_ids: Vec<str> = []
+    let mind_stances: Vec<Vec<f64>> = []
+    let mind_topics: Vec<f64> = []
+    let routes: Vec<PoincareMindRoute> = []
+
+    for ci in 0..cartridge_paths.len {
+        let cp: str = cartridge_paths[ci]
+        let sum: MindSummary = inspect_mind_cartridge(cp)?
+        let cands: Vec<LoadedCartridgeWitness> = load_cartridge_poincare_witnesses(cp, lex, false, 1500, c)?
+        if cands.is_empty() { continue }
+
+        // Compute mind's top-8 witness resonance + mean interior purity + query-conditioned stance spinor!
+        let top_scores: Vec<(f64, f64, f64, u64)> = [] // (geo_score, p_dist, ent_gain, idx)
+        let pur_sum: f64 = 0.0
+        for wi in 0..cands.len() {
+            pur_sum += cands[wi].ball_purity
+            let cos_s: f64 = spinor_dot(q_enc.unit_dir.view_of(), cands[wi].unit_dir.view_of())
+            let pd: f64 = poincare_distance(q_enc.poincare_pt.view_of(), cands[wi].poincare_pt.view_of(), c)
+            let ent: f64 = hyperbolic_entailment_bonus(
+                cands[wi].unit_dir.view_of(), cands[wi].ball_purity,
+                q_enc.unit_dir.view_of(), q_enc.ball_purity,
+                cos_s
+            )
+            let gs: f64 = std.f64.exp(-0.55 * pd) + 0.45 * cos_s + 1.35 * ent
+            top_scores.push((gs, pd, ent, wi))
+        }
+        top_scores.sort_by { a, b =>
+            if a.0 > b.0 { .Less }
+            else if a.0 < b.0 { .Greater }
+            else { .Equal }
+        }
+        let k_top: u64 = if top_scores.len() < 8 { top_scores.len() } else { 8 }
+        let g_acc: f64 = 0.0
+        let d_acc: f64 = 0.0
+        let e_acc: f64 = 0.0
+        let stance: Vec<f64> = Vec.filled(SPINOR_EMBED_DIM, 0.0)
+        for j in 0..k_top {
+            g_acc += top_scores[j].0
+            d_acc += top_scores[j].1
+            e_acc += top_scores[j].2
+            let w_idx: u64 = top_scores[j].3
+            for d in 0..SPINOR_EMBED_DIM {
+                stance[d] += cands[w_idx].unit_dir[d]
+            }
+        }
+        let inv_k: f64 = 1.0 / k_top.to_f64()
+        let mean_geo: f64 = g_acc * inv_k
+        let mean_dist: f64 = d_acc * inv_k
+        let mean_ent: f64 = e_acc * inv_k
+        let mean_pur: f64 = pur_sum / cands.len().to_f64()
+
+        // Project out shared query direction `q_hat` from `stance` so `stance_hat in S^255` captures
+        // the thinker's distinct worldview orientation transverse to the prompt!
+        let s_dot_q: f64 = spinor_dot(stance.view_of(), q_enc.unit_dir.view_of())
+        let st_sq: f64 = 0.0
+        for d in 0..SPINOR_EMBED_DIM {
+            stance[d] -= s_dot_q * q_enc.unit_dir[d]
+            st_sq += stance[d] * stance[d]
+        }
+        let st_norm: f64 = std.f64.sqrt(st_sq)
+        if st_norm > 1.0e-12 {
+            for d in 0..SPINOR_EMBED_DIM { stance[d] /= st_norm }
+        }
+
+        let lex_s: f64 = lex_by_id.lookup(sum.mind_id) ?? 0.0
+        let comb: f64 = 0.72 * mean_geo + 0.28 * lex_s
+        let topic_k: f64 = std.f64.clamp(std.f64.exp(-0.60 * mean_dist) + 0.35 * lex_s, 0.02, 1.0)
+
+        mind_ids.push(sum.mind_id.clone())
+        mind_stances.push(move stance)
+        mind_topics.push(topic_k)
+        routes.push(PoincareMindRoute {
+            mind_id: sum.mind_id
+            prob: 0.0
+            poincare_dist: mean_dist
+            entailment_gain: mean_ent
+            mind_purity: mean_pur
+            lexical_sig: lex_s
+            combined: comb
+        })
+    }
+
+    // Softmax probabilities across individual minds
+    if !routes.is_empty() {
+        let nf: f64 = routes.len().to_f64()
+        let mean_c: f64 = 0.0
+        for r in routes { mean_c += r.combined }
+        mean_c /= nf
+        let var_c: f64 = 0.0
+        for r in routes {
+            let df: f64 = r.combined - mean_c
+            var_c += df * df
+        }
+        let sd_c: f64 = std.f64.sqrt(var_c / nf)
+        if sd_c < 1.0e-6 {
+            for r in mut routes { r.prob = 1.0 / nf }
+        } else {
+            let tau: f64 = if temperature > 0.08 { temperature } else { 0.08 }
+            let max_l: f64 = -1.0e9
+            for r in mut routes {
+                let l: f64 = ((r.combined - mean_c) / sd_c) / tau
+                r.prob = l
+                if l > max_l { max_l = l }
+            }
+            let sum_e: f64 = 0.0
+            for r in mut routes {
+                let ev: f64 = std.f64.exp(r.prob - max_l)
+                r.prob = ev
+                sum_e += ev
+            }
+            for r in mut routes { r.prob /= sum_e }
+        }
+    }
+
+    // Evaluate all `(a, b)` pairs via Topic-Survival-Gated Chiral SU(2) POVM Hamiltonian (Eq. 5.10)!
+    let pairs: Vec<ChiralRoundtablePair> = []
+    let n_m: u64 = mind_ids.len()
+    for a in 0..n_m {
+        for b in (a + 1)..n_m {
+            let ka: f64 = mind_topics[a]
+            let kb: f64 = mind_topics[b]
+            let cos_st: f64 = spinor_dot(mind_stances[a].view_of(), mind_stances[b].view_of())
+            let j_st: f64 = std.f64.abs(spinor_chiral_j_inner(mind_stances[a].view_of(), mind_stances[b].view_of()))
+            let anti_bonus: f64 = 0.5 * std.f64.max(0.0, -cos_st)
+            let hy: f64 = 2.4 * (j_st + anti_bonus)
+            let hx: f64 = 0.20 * cos_st
+
+            let w_ab: Herm2 = chiral_su2_link_weight(
+                ka, kb,
+                routes[a].combined, routes[b].combined,
+                hx, hy,
+                0.0
+            )
+            let tr_w: f64 = w_ab.h11 + w_ab.h22
+            let im_w: f64 = std.f64.abs(w_ab.im12)
+            // Penalize colinear echo-chamber twins (cos_st > 0.70) while rewarding topic-gated chiral quadrature!
+            let echo_pen: f64 = if cos_st > 0.70 { 0.45 * (cos_st - 0.70) * tr_w } else { 0.0 }
+            let util: f64 = 0.45 * tr_w + 1.35 * im_w - echo_pen
+
+            pairs.push(ChiralRoundtablePair {
+                mind_a: mind_ids[a].clone()
+                mind_b: mind_ids[b].clone()
+                topic_a: ka
+                topic_b: kb
+                cosine_stance: cos_st
+                chiral_quadrature: j_st
+                povm_trace: tr_w
+                povm_chiral_im: im_w
+                dialectical_utility: util
+            })
+        }
+    }
+
+    routes.sort_by { a, b =>
+        if a.prob > b.prob { .Less }
+        else if a.prob < b.prob { .Greater }
+        else { .Equal }
+    }
+    pairs.sort_by { a, b =>
+        if a.dialectical_utility > b.dialectical_utility { .Less }
+        else if a.dialectical_utility < b.dialectical_utility { .Greater }
+        else { .Equal }
+    }
+
+    let best_p: ChiralRoundtablePair = if !pairs.is_empty() {
+        ChiralRoundtablePair {
+            mind_a: pairs[0].mind_a.clone()
+            mind_b: pairs[0].mind_b.clone()
+            topic_a: pairs[0].topic_a
+            topic_b: pairs[0].topic_b
+            cosine_stance: pairs[0].cosine_stance
+            chiral_quadrature: pairs[0].chiral_quadrature
+            povm_trace: pairs[0].povm_trace
+            povm_chiral_im: pairs[0].povm_chiral_im
+            dialectical_utility: pairs[0].dialectical_utility
+        }
+    } else {
+        ChiralRoundtablePair {
+            mind_a: if !routes.is_empty() { routes[0].mind_id.clone() } else { "none" }
+            mind_b: "none"
+            topic_a: 0.0
+            topic_b: 0.0
+            cosine_stance: 0.0
+            chiral_quadrature: 0.0
+            povm_trace: 0.0
+            povm_chiral_im: 0.0
+            dialectical_utility: 0.0
+        }
+    }
+
+    ChiralRoundtableReport {
+        individual_routes: move routes
+        best_pair: best_p
+        all_pairs: move pairs
+    }
+}
+
+// --- 4. Diachronic Loxodromic Cognitive Compass (Rumination Loops & Vision Anchor) ---
+
+/// Fit Loxo-Rel precession vs. purity boost across chronological `.mind` passages (`VISION.md` Sight vs. Vision!):
+/// - High `precession_omega` with near-zero net geodesic displacement & flat purity `eta` flags a **Rumination Loop**.
+/// - Computes Proposition 1(ii)'s exact Hyperbolic Geodesic Vision Anchor `u_anc = (-x_recent) (+)_c x_vision`!
+pub fn analyze_loxodromic_compass_blood(
+    cartridge_path: str
+    lex: BloodSpinorLexicon
+    vision_override: str
+) -> LoxodromicCompassReport needs { std.sys.Fs } fails { MindError } {
+    let c: f64 = POINCARE_CURVATURE_DEFAULT
+    let sum: MindSummary = inspect_mind_cartridge(cartridge_path)?
+    let db: bsqlite.Database = bsqlite.Database.open(cartridge_path) catch {
+        e => fail map_sql_err(e)
+    }
+    let rows_res: Result<Vec<(Genre, str)>, bsqlite.Error> = try {
+        let rs: bsqlite.RowSet = db.query(
+            "SELECT genre, text FROM witnesses WHERE genre != 'fiction' ORDER BY CASE WHEN created_at = '' THEN '9999' ELSE created_at END ASC, para_idx ASC LIMIT 256"
+        )?
+        let out: Vec<(Genre, str)> = Vec.with_capacity(rs.len())
+        for r in 0..rs.len() {
+            out.push((parse_genre_bytes(cell_bytes(rs, r, 0)), cell_str(rs, r, 1)))
+        }
+        out
+    }
+    db.close()
+    let rows: Vec<(Genre, str)> = match move rows_res {
+        .Ok(v) => move v
+        .Err(e) => fail map_sql_err(e)
+    }
+
+    let pts: Vec<SpinorEncoding> = []
+    let kernel_pt: Vec<f64> = Vec.filled(SPINOR_EMBED_DIM, 0.0)
+    let kernel_cnt: u64 = 0
+
+    for i in 0..rows.len() {
+        let enc: SpinorEncoding = lex.encode_poincare(rows[i].1, rows[i].0, false, c)
+        if enc.token_count == 0 { continue }
+        if rows[i].0 is .Kernel {
+            for d in 0..SPINOR_EMBED_DIM { kernel_pt[d] += enc.poincare_pt[d] }
+            kernel_cnt += 1
+        }
+        pts.push(move enc)
+    }
+
+    if pts.len() < 2 {
+        return LoxodromicCompassReport {
+            mind_id: sum.mind_id
+            passages_analyzed: pts.len()
+            precession_omega: 0.0
+            purity_boost_eta: 0.0
+            loop_index: 0.0
+            rumination_detected: false
+            vision_geodesic_dist: 0.0
+            vision_inward_pull: 0.0
+            status: "INSUFFICIENT_TRAJECTORY"
+        }
+    }
+
+    let n: u64 = pts.len()
+    let path_len: f64 = 0.0
+    for i in 1..n {
+        path_len += poincare_distance(pts[i - 1].poincare_pt.view_of(), pts[i].poincare_pt.view_of(), c)
+    }
+    let net_disp: f64 = poincare_distance(pts[0].poincare_pt.view_of(), pts[n - 1].poincare_pt.view_of(), c)
+    let omega_rate: f64 = path_len / (n - 1).to_f64()
+
+    let q_early: f64 = 0.5 * (pts[0].raw_purity + pts[1].raw_purity)
+    let q_late: f64 = 0.5 * (pts[n - 2].raw_purity + pts[n - 1].raw_purity)
+    let eta_boost: f64 = q_late - q_early
+
+    // Loop index: total hyperbolic arc traversed divided by net geodesic progress (`>> 1` = orbiting in circles!)
+    let loop_idx: f64 = path_len / (net_disp + 0.15)
+    let is_rumination: bool = n >= 4 && loop_idx > 4.2 && std.f64.abs(eta_boost) < 0.04
+
+    // Vision anchor `x_vision`: explicit override text -> distilled `Genre.Kernel` barycenter -> earliest premise
+    let x_vis: Vec<f64> = if !vision_override.is_empty() {
+        lex.encode_poincare(vision_override, .Kernel, false, c).poincare_pt
+    } else if kernel_cnt > 0 {
+        let inv_kc: f64 = 1.0 / kernel_cnt.to_f64()
+        for d in 0..SPINOR_EMBED_DIM { kernel_pt[d] *= inv_kc }
+        move kernel_pt
+    } else {
+        [v for v in pts[0].poincare_pt]
+    }
+
+    let x_rec: [f64] = pts[n - 1].poincare_pt.view_of()
+    let u_anc: Vec<f64> = Vec.filled(SPINOR_EMBED_DIM, 0.0)
+    poincare_geodesic_anchor_into(x_rec, x_vis.view_of(), c, mut u_anc.slice_mut(0, SPINOR_EMBED_DIM))
+    let v_dist: f64 = poincare_distance(x_rec, x_vis.view_of(), c)
+    let v_pull: f64 = spinor_dot(x_rec, u_anc.view_of())
+
+    let st: str = if is_rumination { "AMBER_RUMINATION_LOOP" } else { "LOXODROMIC_ADVANCE" }
+    LoxodromicCompassReport {
+        mind_id: sum.mind_id
+        passages_analyzed: n
+        precession_omega: omega_rate
+        purity_boost_eta: eta_boost
+        loop_index: loop_idx
+        rumination_detected: is_rumination
+        vision_geodesic_dist: v_dist
+        vision_inward_pull: v_pull
+        status: st
+    }
+}

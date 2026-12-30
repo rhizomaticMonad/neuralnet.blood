@@ -540,15 +540,52 @@ priv fn parse_opt_u64(args: [str], idx: u64, fallback: u64) -> u64 fails { std.M
     if args.len() > idx { std.num.parse_u64(args[idx])? } else { fallback }
 }
 
-priv fn run_mind_cli(args: [str]) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, MindError, PeftMlxError, std.Malformed, std.Overflow } {
+priv fn default_lexicon_path() -> str needs { std.sys.Env } {
+    let home: str = std.sys.Env.var("HOME") ?? "."
+    std.path.join(home, ".chronomancer/models/semantic_lexicon.sqlite")
+}
+
+priv fn run_spinor_bench(opt_steps: u64) needs { std.sys.Stdio } fails { std.sys.IoError, TensorError } {
+    std.sys.Stdio.write_out("=== neuralnet.blood v1.0 :: Open Spin+(D,1) Huginn-Ewald vs. Euclidean Championship ===\n")?
+    std.sys.Stdio.write_out("Protocol: 3 seeds | $opt_steps opt steps | Held-Out Test-Time Loop Scaling R_test = 1 -> 2 -> 4 -> 6 | chance=16.7%\n\n")?
+    provide { Compute.Simd } {
+        let tasks: [DiagTask; 2] = [.MqarBoilerplate, .RulerVt]
+        for ti in 0..2 {
+            let tname: str = if ti == 0 {
+                "Task 1) MQAR-Boilerplate (3 Bindings + 32-Token Repetitive Haystack):"
+            } else {
+                "Task 2) RULER-VT (Dynamic Variable Tracking with Surgical Overwrites):"
+            }
+            std.sys.Stdio.write_out("$tname\n")?
+            std.sys.Stdio.write_out("  architecture                                | params |  R=1   |  R=2   |  R=4   |  R=6   | quant cos |  wall_ms\n")?
+            std.sys.Stdio.write_out("  --------------------------------------------+--------+--------+--------+--------+--------+-----------+---------\n")?
+            let rows: Vec<DepthScalingRow> = run_spinor_vs_euclidean_experiment(tasks[ti], opt_steps, BENCH_SEEDS)?
+            for i in 0..rows.len() {
+                let r: view DepthScalingRow = rows[i]
+                std.sys.Stdio.write_out(
+                    "  ${r.arch_label} |  ${r.params} | ${fmt_pct(r.acc_r1)} | ${fmt_pct(r.acc_r2)} | ${fmt_pct(r.acc_r4)} | ${fmt_pct(r.acc_r6)} |   ${fmt_fixed4(r.w8_or_q4_cos)}  | ${fmt_fixed2(r.wall_ms)} ms\n"
+                )?
+            }
+            std.sys.Stdio.write_out("\n")?
+        }
+    }
+}
+
+priv fn run_mind_cli(args: [str]) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, MindError, PeftMlxError, SpinorLoraError, TensorError, std.Malformed, std.Overflow } {
     if args.len < 2 {
         std.sys.Stdio.write_out(
             """
-neuralnet.blood — Native Mind Cartridge CLI (`caps`: NO .Net!)
+neuralnet.blood — Native Spinor-Chronomancer Mind CLI (`caps`: NO .Net!)
   mind pack <mind_dir> <out.mind> [adapter_dir] [base_model]
   mind inspect <cartridge.mind>
   mind extract-adapter <cartridge.mind> <gguf|mlx|peft> <out_dir>
   mind route <query> <c1.mind> <c2.mind> [...]
+  mind index-poincare <cartridge.mind> [lexicon.sqlite]
+  mind poincare-route <query> <c1.mind> <c2.mind> [...]
+  mind bar-plugta <cartridge.mind> <query> [lexicon.sqlite]
+  mind compass <cartridge.mind> [vision_text] [lexicon.sqlite]
+  mind spinor-council <out.gguf> [layers]
+  mind thalamus <cartridge.mind> [steps] [out.safetensors]
   mind query <cartridge.mind> <query>
   mind audit <mind_dir>
   mind personal <mind_id> <input_dir> <out_dir>
@@ -677,6 +714,128 @@ neuralnet.blood — Native Mind Cartridge CLI (`caps`: NO .Net!)
         std.sys.Stdio.write_out("16 GB MacBook Governor (${b.expert_count} experts @ ${fmt_fixed2(avg_mb)} MB | 10.5 GB usable):\n")?
         std.sys.Stdio.write_out("  Preload-All    : ${fmt_fixed2(b.preload_all_gb)} GB (safe=${b.preload_all_safe})\n")?
         std.sys.Stdio.write_out("  On-Demand Top-2: ${fmt_fixed2(b.ondemand_topk_gb)} GB (headroom=${fmt_fixed2(b.ondemand_headroom_gb)} GB, state=${b.cockpit_state})\n")?
+    } else if verb == "index-poincare" && args.len >= 3 {
+        let lex_p: str = if args.len >= 4 { args[3].clone() } else { default_lexicon_path() }
+        let t0: u64 = std.perf.now_ns()
+        let lex: BloodSpinorLexicon = BloodSpinorLexicon.load_sqlite(lex_p)?
+        let n_idx: u64 = index_cartridge_poincare_blood(args[2], lex)?
+        let dt_ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        std.sys.Stdio.write_out("[OK] Indexed $n_idx Poincare-LLB witnesses (unbiased U-stat purity + 256d int8) -> ${args[2]} in ${fmt_fixed2(dt_ms)} ms\n")?
+    } else if verb == "poincare-route" && args.len >= 4 {
+        let q: str = args[2]
+        let paths: Vec<str> = []
+        for i in 3..args.len { paths.push(args[i].clone()) }
+        let t0: u64 = std.perf.now_ns()
+        let lex: BloodSpinorLexicon = BloodSpinorLexicon.load_sqlite(default_lexicon_path())?
+        let rep: ChiralRoundtableReport = route_chiral_roundtable_blood(q, paths.view_of(), lex, 0.45)?
+        let dt_ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        std.sys.Stdio.write_out("=== Pure-Blood Poincare-LLB Entailment Router + Chiral SU(2) POVM Roundtable (${fmt_fixed2(dt_ms)} ms) ===\n")?
+        for r in rep.individual_routes {
+            std.sys.Stdio.write_out(
+                "  ${r.mind_id} : ${fmt_pct(r.prob.to_f32())} | d_c=${fmt_fixed2(r.poincare_dist)} | entail=+${fmt_fixed4(r.entailment_gain.to_f32())} | purity=${fmt_fixed4(r.mind_purity.to_f32())}\n"
+            )?
+        }
+        std.sys.Stdio.write_out(
+            "  => Chiral SU(2) Dialectical Roundtable Winner: (${rep.best_pair.mind_a} <-> ${rep.best_pair.mind_b}) | utility=${fmt_fixed4(rep.best_pair.dialectical_utility.to_f32())} | chiral_Im=${fmt_fixed4(rep.best_pair.povm_chiral_im.to_f32())} | topic=(${fmt_fixed2(rep.best_pair.topic_a)}, ${fmt_fixed2(rep.best_pair.topic_b)})\n"
+        )?
+    } else if verb == "bar-plugta" && args.len >= 4 {
+        let lex_p: str = if args.len >= 5 { args[4].clone() } else { default_lexicon_path() }
+        let lex: BloodSpinorLexicon = BloodSpinorLexicon.load_sqlite(lex_p)?
+        let qrep: PoincareQueryReport = query_poincare_mind(args[2], args[3], lex, 6, false)?
+        if qrep.abstain {
+            std.sys.Stdio.write_out("[${qrep.cockpit_state}] query_purity=${fmt_fixed4(qrep.query_purity.to_f32())} (lambda_c=${fmt_fixed2(qrep.conformal_lambda)}x) -> Deterministic Epistemic Abstention!\n")?
+        } else {
+            let doublets: Vec<BarPlugtaDoublet> = retrieve_bar_plugta_doublets_blood(args[2], args[3], lex, 2, false)?
+            std.sys.Stdio.write_out("=== Pure-Blood Chiral SU(2) *Bar Plugta* Witness Doublets (q_query=${fmt_fixed4(qrep.query_purity.to_f32())}, lambda_c=${fmt_fixed2(qrep.conformal_lambda)}x) ===\n")?
+            for d in doublets {
+                let t_end: u64 = if d.thesis.text.len() > 170 { d.thesis.text.floor_char_boundary(170) } else { d.thesis.text.len() }
+                let c_end: u64 = if d.counter_witness.text.len() > 170 { d.counter_witness.text.floor_char_boundary(170) } else { d.counter_witness.text.len() }
+                std.sys.Stdio.write_out(
+                    "  [THESIS ] ${d.thesis.urn} (${d.thesis.section}, d_c=${fmt_fixed2(d.thesis.poincare_dist)}): ${d.thesis.text[0..t_end]}...\n  [CHIRAL ] ${d.counter_witness.urn} (${d.counter_witness.section}, tension=${fmt_fixed4(d.chiral_tension.to_f32())}, surv=${fmt_fixed2(d.topic_survival)}): ${d.counter_witness.text[0..c_end]}...\n\n"
+                )?
+            }
+        }
+    } else if verb == "compass" && args.len >= 3 {
+        let vis: str = if args.len >= 4 && args[3] != "-" { args[3].clone() } else { "" }
+        let lex_p: str = if args.len >= 5 { args[4].clone() } else { default_lexicon_path() }
+        let lex: BloodSpinorLexicon = BloodSpinorLexicon.load_sqlite(lex_p)?
+        let rep: LoxodromicCompassReport = analyze_loxodromic_compass_blood(args[2], lex, vis)?
+        std.sys.Stdio.write_out("=== Diachronic Loxodromic Cognitive Compass (`${rep.mind_id}`, n=${rep.passages_analyzed} passages) ===\n")?
+        std.sys.Stdio.write_out("  Status          : ${rep.status} (rumination=${rep.rumination_detected})\n")?
+        std.sys.Stdio.write_out("  Precession ||W||: ${fmt_fixed4(rep.precession_omega.to_f32())} | Purity Boost eta: ${fmt_fixed4(rep.purity_boost_eta.to_f32())} | Loop Index: ${fmt_fixed2(rep.loop_index)}\n")?
+        std.sys.Stdio.write_out("  Vision Anchor   : geodesic d_c=${fmt_fixed4(rep.vision_geodesic_dist.to_f32())} | inward pull <x, u_anc>=${fmt_fixed4(rep.vision_inward_pull.to_f32())}\n")?
+    } else if verb == "spinor-council" && args.len >= 3 {
+        let n_l: u64 = if args.len >= 4 { std.num.parse_u64(args[3])? } else { 36 }
+        let d_out: u64 = 128
+        let d_in: u64 = 128
+        let r: u64 = 8
+        let x_e: Vec<f64> = Vec.with_capacity(d_out)
+        let x_s: Vec<f64> = Vec.with_capacity(d_out)
+        let sq: f64 = 0.0
+        for i in 0..d_out {
+            let v: f64 = std.f64.sin((i + 1).to_f64() * 0.61)
+            sq += v * v
+            x_e.push(v)
+            x_s.push(v)
+        }
+        let inv: f64 = 1.0 / std.f64.sqrt(sq)
+        for i in 0..d_out { x_e[i] *= inv; x_s[i] *= inv }
+        let t1: Vec<f64> = Vec.filled(d_out, 0.0)
+        let t2: Vec<f64> = Vec.filled(d_out, 0.0)
+        let ns: Vec<f64> = Vec.filled(d_out, 0.0)
+        let layers_gguf: Vec<FoldedLoraLayer> = []
+        let w0: Vec<f32> = Vec.with_capacity(d_out * d_in)
+        for k in 0..(d_out * d_in) { w0.push((0.08 * std.f64.cos((k + 1).to_f64() * 0.31)).to_f32()) }
+        let scale_g: f64 = 0.85 / std.f64.sqrt(d_out.to_f64())
+        provide { Rng.Seeded(42) } {
+            for l in 0..n_l {
+                let b1: Vec<f64> = Vec.with_capacity(d_out * r)
+                let a1: Vec<f64> = Vec.with_capacity(d_out * r)
+                let b2: Vec<f64> = Vec.with_capacity(d_out * r)
+                let a2: Vec<f64> = Vec.with_capacity(d_out * r)
+                for _ in 0..(d_out * r) {
+                    b1.push(Rng.normal() * scale_g)
+                    a1.push(Rng.normal() * scale_g)
+                    b2.push(Rng.normal() * scale_g)
+                    a2.push(Rng.normal() * scale_g)
+                }
+                let g1: SpinorGenerator = SpinorGenerator.from_ba(d_out, r, b1.view_of(), a1.view_of())?
+                let g2: SpinorGenerator = SpinorGenerator.from_ba(d_out, r, b2.view_of(), a2.view_of())?
+                let c1: SolvedCayley = solve_woodbury_cayley(g1)?
+                let c2: SolvedCayley = solve_woodbury_cayley(g2)?
+                c1.apply_vec(x_e.view_of(), mut t1.slice_mut(0, d_out))
+                c2.apply_vec(x_e.view_of(), mut t2.slice_mut(0, d_out))
+                let w_eq: f64 = 0.50
+                for i in 0..d_out { x_e[i] = x_e[i] + w_eq * (t1[i] - x_e[i]) + w_eq * (t2[i] - x_e[i]) }
+                let gc: SpinorGenerator = compose_spinor_generators([g1, g2], [w_eq, w_eq])?
+                let cc: SolvedCayley = solve_woodbury_cayley(gc)?
+                cc.apply_vec(x_s.view_of(), mut ns.slice_mut(0, d_out))
+                for i in 0..d_out { x_s[i] = ns[i] }
+                layers_gguf.push(fold_spinor_lora_against_base("blk.${l}.attn_q.weight", cc, w0.view_of(), d_in)?)
+            }
+        }
+        let ne_sq: f64 = 0.0
+        let ns_sq: f64 = 0.0
+        for i in 0..d_out { ne_sq += x_e[i] * x_e[i]; ns_sq += x_s[i] * x_s[i] }
+        let gguf_raw: Vec<u8> = encode_gguf_v3_lora(layers_gguf.view_of(), "qwen3", (4 * r).to_f32())?
+        std.sys.Fs.write_atomic(args[2], gguf_raw.view_of())?
+        std.sys.Stdio.write_out(
+            "[OK] Baked $n_l-Layer Lie-Algebraic Spinor-LoRA Council -> ${args[2]} (${gguf_raw.len()} B GGUF v3, 0 Python!)\n  36-Layer Euclidean Additive Norm : ${fmt_fixed4(std.f64.sqrt(ne_sq).to_f32())}\n  36-Layer Spinor-LoRA Council Norm: ${fmt_fixed4(std.f64.sqrt(ns_sq).to_f32())} (exact SO(D) preservation!)\n"
+        )?
+    } else if verb == "thalamus" && args.len >= 3 {
+        let steps: u64 = if args.len >= 4 { std.num.parse_u64(args[3])? } else { 90 }
+        let out_st: str = if args.len >= 5 { args[4].clone() } else { "-" }
+        let rep: ThalamusSleepReport = provide { Compute.Simd } {
+            run_spinor_thalamus_sleep_consolidation(args[2], steps, 48, out_st)?
+        }
+        std.sys.Stdio.write_out("=== Sovereign Pure-Blood System 0 `SpinorMind` Thalamus (`${rep.mind_id}`, 0 `.Net` cap!) ===\n")?
+        std.sys.Stdio.write_out("  Consolidated : ${rep.passages_consolidated} human passages (${rep.corpus_bytes} B) | ${rep.params} params | ${fmt_fixed2(rep.wall_ms)} ms\n")?
+        std.sys.Stdio.write_out("  MP-2S Huginn : NLL ${fmt_fixed4(rep.loss_first)} -> ${fmt_fixed4(rep.loss_final)} | W8-Block32 ${fmt_fixed2(rep.w8_compression.to_f64())}x (cos=${fmt_fixed4(rep.w8_cosine_sim)}) | Q4_0 ${fmt_fixed2(rep.q4_compression.to_f64())}x\n")?
+        std.sys.Stdio.write_out("  R=4 Sample   : \"${rep.generated_sample}\"\n")?
+        std.sys.Stdio.write_out("  Top Sleep-Consolidated `Genre.Kernel` Candidates (Predictive-Coding Surprise):\n")?
+        for kc in rep.kernel_candidates {
+            std.sys.Stdio.write_out("    - [${kc.urn}] (${kc.section}, salience=${fmt_fixed4(kc.combined_salience)}): \"${kc.preview}...\"\n")?
+        }
     } else {
         std.sys.Stdio.eprintln("unknown or incomplete `mind` subcommand: $verb")
     }
@@ -688,6 +847,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Proc
         try {
             if args.len() >= 1 && args[0] == "bench" {
                 run_championship_bench(parse_opt_u64(args, 1, 300)?)?
+            } else if args.len() >= 1 && args[0] == "spinor-bench" {
+                run_spinor_bench(parse_opt_u64(args, 1, 220)?)?
             } else if args.len() >= 1 && args[0] == "ablate" {
                 run_factorial_ablation(parse_opt_u64(args, 1, 600)?)?
             } else if args.len() >= 2 && args[0] == "train" {
@@ -746,6 +907,19 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Proc
             }
             PeftMlxError.UnsupportedDtype { dtype } => {
                 std.sys.Stdio.eprintln("peft->mlx unsupported dtype: $dtype")
+                1
+            }
+            SpinorLoraError.SingularWoodbury { dim } => {
+                std.sys.Stdio.eprintln("spinor-lora singular woodbury matrix (dim=$dim)")
+                1
+            }
+            SpinorLoraError.DimensionMismatch { msg }
+            | SpinorLoraError.Io { msg } => {
+                std.sys.Stdio.eprintln("spinor-lora error: $msg")
+                1
+            }
+            SpinorLoraError.UnsupportedKey { key } => {
+                std.sys.Stdio.eprintln("spinor-lora unsupported key: $key")
                 1
             }
             e => {

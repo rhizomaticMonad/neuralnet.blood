@@ -1,0 +1,394 @@
+namespace neuralnet
+
+// ============================================================================
+// NATIVE PURE-BLOOD PROOF SUITE FOR THE SPIN+(D,1) / POINCARE-LLB ENGINE
+//
+// Proves:
+//   1. Exact sphere preservation (`||s||_2 == 1` to ~1e-6 FP32), axis invariance
+//      (`b^T (R s) == b^T s`), and central finite-difference `gradcheck` for
+//      `sphere_norm`, `spinor_gyro`, `spinor_mobius`, `poincare_log0`, and `chiral_loxo_gqa`.
+//   2. Full end-to-end parameter `gradcheck` across `SpinorGpt` (Prelude + Huginn Core +
+//      Pure Bilinear + Chiral 2:1 Loxo-Rel & Ewald-SurpriseGDN2 + Zeeman `lambda_anc`).
+//   3. Zero-heap-allocation `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` proof
+//      for steady-state Huginn `SpinorGpt` (`r_pre` detached + `r_bptt`) training!
+//   4. Proposition 1 True LLB Poincare Ball guarantees (`u_anc == 0 <=> x_1 == x_0`,
+//      strict inward pull `x_1^T u_anc < 0`, strict trapping `c ||x_out||^2 < 0.90`).
+//   5. Higham Coupled Newton-Schulz `A^{-1/2}`, Riemannian `SO(d)` retraction (`det == +1`),
+//      Two-Sided `MP-2S(p=1/2)` convergence, and outlier-free `W8A8-Block32` fidelity!
+// ============================================================================
+
+priv fn assert_spinor_close(a: f32, b: f32, tol: f32) {
+    let diff: f32 = std.f32.abs(a - b)
+    let scale: f32 = std.f32.max(1.0, std.f32.max(std.f32.abs(a), std.f32.abs(b)))
+    assert diff <= tol * scale
+}
+
+test "Spin+(D,1) Mobius & Rodrigues-Cayley preserve S^{D-1} unit norm, axis dot, and pass FD gradcheck" {
+    provide { Compute.Simd, Compute.NanGuard, Rng.Seeded(2026) } {
+        let raw_s: Tensor = Tensor.randn(Shape.d2("seq", 3, "model", 6), 0.8)
+        let field: Tensor = Tensor.randn(Shape.d2("seq", 3, "model", 6), 1.4)
+        let omega_t: Tensor = Tensor.full(Shape.d1("scalar", 1), 0.75)
+        let gamma_t: Tensor = Tensor.full(Shape.d1("scalar", 1), 0.45)
+        let target: Tensor = Tensor.randn(Shape.d2("seq", 3, "model", 6), 0.6)
+
+        // 1. Algebraic manifold invariants: ||s_gyro||_2 == 1, b^T s_gyro == b^T s, ||s_mob||_2 == 1!
+        let tape: Tape = Tape.new()
+        let vx: Var = tape.param_from(raw_s.shape, raw_s.data)
+        let vf: Var = tape.param_from(field.shape, field.data)
+        let vw: Var = tape.param_from(omega_t.shape, omega_t.data)
+        let vg: Var = tape.param_from(gamma_t.shape, gamma_t.data)
+        let vy: Var = tape.input_from(target.shape, target.data)
+
+        let vs: Var = tape.sphere_norm(vx, 1.0e-8)?
+        let v_gyro: Var = tape.spinor_gyro(vs, vf, vw, 1.0e-3)?
+        let v_mob: Var = tape.spinor_mobius(v_gyro, vf, vg, 0.40)?
+        let loss_v: Var = tape.mse_loss(v_mob, vy)?
+        tape.backward(loss_v)?
+
+        let s_sl: [f32] = tape.value_slice(vs)
+        let gy_sl: [f32] = tape.value_slice(v_gyro)
+        let mb_sl: [f32] = tape.value_slice(v_mob)
+        for r in 0..3 {
+            let base: u64 = r * 6
+            let n_gy: f64 = slice_l2_norm(gy_sl[base..(base + 6)])
+            let n_mb: f64 = slice_l2_norm(mb_sl[base..(base + 6)])
+            assert std.f64.abs(n_gy - 1.0) < 1.0e-5
+            assert std.f64.abs(n_mb - 1.0) < 1.0e-5
+
+            // Theorem 3(i) axis invariance: b^T (R(b) s) == b^T s
+            let dot_before: f32 = 0.0
+            let dot_after: f32 = 0.0
+            for d in 0..6 {
+                dot_before += field.data[base + d] * s_sl[base + d]
+                dot_after += field.data[base + d] * gy_sl[base + d]
+            }
+            assert_spinor_close(dot_before, dot_after, 1.0e-4)
+        }
+
+        // 2. Central finite-difference gradcheck across raw_s, field, omega, AND gamma!
+        let eps: f32 = 1.5e-3
+        let gx: [f32] = tape.grad_slice(vx)
+        let gf: [f32] = tape.grad_slice(vf)
+        let gw: f32 = tape.grad_slice(vw)[0]
+        let gg: f32 = tape.grad_slice(vg)[0]
+
+        for i in 0..raw_s.data.len() {
+            let ox: f32 = raw_s.data[i]
+            raw_s.data[i] = ox + eps
+            let tp: Tape = Tape.new()
+            let lp: f32 = tp.scalar_val(tp.mse_loss(tp.spinor_mobius(tp.spinor_gyro(tp.sphere_norm(tp.param_from(raw_s.shape, raw_s.data), 1.0e-8)?, tp.param_from(field.shape, field.data), tp.param_from(omega_t.shape, omega_t.data), 1.0e-3)?, tp.param_from(field.shape, field.data), tp.param_from(gamma_t.shape, gamma_t.data), 0.40)?, tp.input_from(target.shape, target.data))?)?
+            raw_s.data[i] = ox - eps
+            let tm: Tape = Tape.new()
+            let lm: f32 = tm.scalar_val(tm.mse_loss(tm.spinor_mobius(tm.spinor_gyro(tm.sphere_norm(tm.param_from(raw_s.shape, raw_s.data), 1.0e-8)?, tm.param_from(field.shape, field.data), tm.param_from(omega_t.shape, omega_t.data), 1.0e-3)?, tm.param_from(field.shape, field.data), tm.param_from(gamma_t.shape, gamma_t.data), 0.40)?, tm.input_from(target.shape, target.data))?)?
+            raw_s.data[i] = ox
+            assert_spinor_close(gx[i], (lp - lm) / (2.0 * eps), 6.0e-3)
+
+            let of_: f32 = field.data[i]
+            field.data[i] = of_ + eps
+            let tp2: Tape = Tape.new()
+            let lp2: f32 = tp2.scalar_val(tp2.mse_loss(tp2.spinor_mobius(tp2.spinor_gyro(tp2.sphere_norm(tp2.param_from(raw_s.shape, raw_s.data), 1.0e-8)?, tp2.param_from(field.shape, field.data), tp2.param_from(omega_t.shape, omega_t.data), 1.0e-3)?, tp2.param_from(field.shape, field.data), tp2.param_from(gamma_t.shape, gamma_t.data), 0.40)?, tp2.input_from(target.shape, target.data))?)?
+            field.data[i] = of_ - eps
+            let tm2: Tape = Tape.new()
+            let lm2: f32 = tm2.scalar_val(tm2.mse_loss(tm2.spinor_mobius(tm2.spinor_gyro(tm2.sphere_norm(tm2.param_from(raw_s.shape, raw_s.data), 1.0e-8)?, tm2.param_from(field.shape, field.data), tm2.param_from(omega_t.shape, omega_t.data), 1.0e-3)?, tm2.param_from(field.shape, field.data), tm2.param_from(gamma_t.shape, gamma_t.data), 0.40)?, tm2.input_from(target.shape, target.data))?)?
+            field.data[i] = of_
+            assert_spinor_close(gf[i], (lp2 - lm2) / (2.0 * eps), 6.0e-3)
+        }
+
+        // Scalar omega & gamma gradcheck
+        let ow: f32 = omega_t.data[0]
+        omega_t.data[0] = ow + eps
+        let tpw: Tape = Tape.new()
+        let lpw: f32 = tpw.scalar_val(tpw.mse_loss(tpw.spinor_mobius(tpw.spinor_gyro(tpw.sphere_norm(tpw.param_from(raw_s.shape, raw_s.data), 1.0e-8)?, tpw.param_from(field.shape, field.data), tpw.param_from(omega_t.shape, omega_t.data), 1.0e-3)?, tpw.param_from(field.shape, field.data), tpw.param_from(gamma_t.shape, gamma_t.data), 0.40)?, tpw.input_from(target.shape, target.data))?)?
+        omega_t.data[0] = ow - eps
+        let tmw: Tape = Tape.new()
+        let lmw: f32 = tmw.scalar_val(tmw.mse_loss(tmw.spinor_mobius(tmw.spinor_gyro(tmw.sphere_norm(tmw.param_from(raw_s.shape, raw_s.data), 1.0e-8)?, tmw.param_from(field.shape, field.data), tmw.param_from(omega_t.shape, omega_t.data), 1.0e-3)?, tmw.param_from(field.shape, field.data), tmw.param_from(gamma_t.shape, gamma_t.data), 0.40)?, tmw.input_from(target.shape, target.data))?)?
+        omega_t.data[0] = ow
+        assert_spinor_close(gw, (lpw - lmw) / (2.0 * eps), 6.0e-3)
+
+        let og: f32 = gamma_t.data[0]
+        gamma_t.data[0] = og + eps
+        let tpg: Tape = Tape.new()
+        let lpg: f32 = tpg.scalar_val(tpg.mse_loss(tpg.spinor_mobius(tpg.spinor_gyro(tpg.sphere_norm(tpg.param_from(raw_s.shape, raw_s.data), 1.0e-8)?, tpg.param_from(field.shape, field.data), tpg.param_from(omega_t.shape, omega_t.data), 1.0e-3)?, tpg.param_from(field.shape, field.data), tpg.param_from(gamma_t.shape, gamma_t.data), 0.40)?, tpg.input_from(target.shape, target.data))?)?
+        gamma_t.data[0] = og - eps
+        let tmg: Tape = Tape.new()
+        let lmg: f32 = tmg.scalar_val(tmg.mse_loss(tmg.spinor_mobius(tmg.spinor_gyro(tmg.sphere_norm(tmg.param_from(raw_s.shape, raw_s.data), 1.0e-8)?, tmg.param_from(field.shape, field.data), tmg.param_from(omega_t.shape, omega_t.data), 1.0e-3)?, tmg.param_from(field.shape, field.data), tmg.param_from(gamma_t.shape, gamma_t.data), 0.40)?, tmg.input_from(target.shape, target.data))?)?
+        gamma_t.data[0] = og
+        assert_spinor_close(gg, (lpg - lmg) / (2.0 * eps), 6.0e-3)
+    }
+}
+
+test "Poincare log_0^c readout + True LLB 4-stage integrator satisfy Proposition 1 guarantees and FD gradcheck" {
+    // 1. Proposition 1(i)-(ii): u_anc == 0 at x1 == x0, x1^T u_anc < 0 when ||x1|| > ||x0||, and c ||x_out||^2 < 0.90!
+    let c: f64 = 0.45
+    let x0: [f64; 4] = [0.30, -0.20, 0.15, 0.10]
+    let u_zero: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    poincare_geodesic_anchor_into(x0, x0, c, mut u_zero)
+    for i in 0..4 {
+        assert std.f64.abs(u_zero[i]) < 1.0e-15
+    }
+
+    let x1_outer: [f64; 4] = [-0.65, 0.55, -0.40, 0.35] // ||x1||^2 = 1.01 > ||x0||^2 = 0.1625
+    let u_pull: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    poincare_geodesic_anchor_into(x1_outer, x0, c, mut u_pull)
+    let inward_dot: f64 = 0.0
+    for i in 0..4 { inward_dot += x1_outer[i] * u_pull[i] }
+    assert inward_dot < -0.05
+
+    // Extreme field stress test: LLB safety trap strictly confines c ||x_out||^2 < q_max = 0.90!
+    let huge_f: [f64; 4] = [50.0, -40.0, 30.0, -25.0]
+    let x_out: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let t_out: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    poincare_llb_step_into(x0, x0, huge_f, c, 0.8, 0.5, 2.5, 0.3, 0.45, mut x_out, mut t_out)
+    let out_sq: f64 = 0.0
+    for i in 0..4 { out_sq += x_out[i] * x_out[i] }
+    assert c * out_sq < 0.90
+    assert c * out_sq > 0.10
+
+    // 2. FD gradcheck for `Tape.poincare_log0` across both Taylor (< 0.05) and exact artanh (>= 0.05) regimes!
+    provide { Compute.Simd, Rng.Seeded(404) } {
+        let x: Tensor = Tensor.from_vec(
+            Shape.d2("seq", 2, "model", 4),
+            [0.01, -0.015, 0.45, -0.35, -0.50, 0.30, 0.005, 0.012]
+        )?
+        let c_raw: Tensor = Tensor.from_vec(Shape.d1("head", 2), [-0.4, 0.7])?
+        let target: Tensor = Tensor.randn(Shape.d2("seq", 2, "model", 4), 0.6)
+
+        let tape: Tape = Tape.new()
+        let vx: Var = tape.param_from(x.shape, x.data)
+        let vc: Var = tape.param_from(c_raw.shape, c_raw.data)
+        let p_st: PoincareState = PoincareState.from_trapped_var(vx, 2)
+        let t_st: TangentState = p_st.log_map0(mut tape, vc)?
+        let lv: Var = tape.mse_loss(t_st.var, tape.input_from(target.shape, target.data))?
+        tape.backward(lv)?
+
+        let eps: f32 = 1.5e-3
+        let gx: [f32] = tape.grad_slice(vx)
+        let gc: [f32] = tape.grad_slice(vc)
+        for i in 0..x.data.len() {
+            let ox: f32 = x.data[i]
+            x.data[i] = ox + eps
+            let tp: Tape = Tape.new()
+            let lp: f32 = tp.scalar_val(tp.mse_loss(tp.poincare_log0(tp.param_from(x.shape, x.data), tp.param_from(c_raw.shape, c_raw.data), 2)?, tp.input_from(target.shape, target.data))?)?
+            x.data[i] = ox - eps
+            let tm: Tape = Tape.new()
+            let lm: f32 = tm.scalar_val(tm.mse_loss(tm.poincare_log0(tm.param_from(x.shape, x.data), tm.param_from(c_raw.shape, c_raw.data), 2)?, tm.input_from(target.shape, target.data))?)?
+            x.data[i] = ox
+            assert_spinor_close(gx[i], (lp - lm) / (2.0 * eps), 6.0e-3)
+        }
+        for h in 0..2 {
+            let oc: f32 = c_raw.data[h]
+            c_raw.data[h] = oc + eps
+            let tp: Tape = Tape.new()
+            let lp: f32 = tp.scalar_val(tp.mse_loss(tp.poincare_log0(tp.param_from(x.shape, x.data), tp.param_from(c_raw.shape, c_raw.data), 2)?, tp.input_from(target.shape, target.data))?)?
+            c_raw.data[h] = oc - eps
+            let tm: Tape = Tape.new()
+            let lm: f32 = tm.scalar_val(tm.mse_loss(tm.poincare_log0(tm.param_from(x.shape, x.data), tm.param_from(c_raw.shape, c_raw.data), 2)?, tm.input_from(target.shape, target.data))?)?
+            c_raw.data[h] = oc
+            assert_spinor_close(gc[h], (lp - lm) / (2.0 * eps), 6.0e-3)
+        }
+    }
+}
+
+test "FD gradcheck passes for full SpinorGpt across Chiral 2:1 Loxo-Rel + NoPE AND Ewald-SurpriseGDN2" {
+    provide { Compute.Simd, Compute.NanGuard, Rng.Seeded(515) } {
+        for arm in 0..2 {
+            let cfg: SpinorConfig = if arm == 0 {
+                SpinorConfig {
+                    vocab_size: 6
+                    model_dim: 8
+                    n_heads: 4
+                    n_kv_heads: 2
+                    n_nope_heads: 2
+                    ff_dim: 12
+                    n_core_layers: 1
+                    use_prelude: true
+                    default_loops: 2
+                    mixer: .ChiralLoxoGqa
+                    chiral_pair: true
+                }
+            } else {
+                SpinorConfig {
+                    vocab_size: 6
+                    model_dim: 8
+                    n_heads: 2
+                    n_kv_heads: 2
+                    n_nope_heads: 0
+                    ff_dim: 12
+                    n_core_layers: 1
+                    use_prelude: false
+                    default_loops: 2
+                    mixer: .EwaldSurpriseGdn2 { r_ew: 2 }
+                    chiral_pair: true
+                }
+            }
+            let store: ParamStore = ParamStore.new()
+            let model: SpinorGpt = SpinorGpt.init(mut store, cfg)
+            let inp: Vec<u64> = [1, 4, 2, 5]
+            let tgt: Vec<u64> = [4, 2, 5, 0]
+
+            let tape: Tape = Tape.with_capacity(512, 65536)
+            let vars: Vec<Var> = []
+            store.bind_all_into(mut tape, mut vars)
+            let logits_v: Var = model.forward(mut tape, vars, inp, 0)?
+            let loss_v: Var = tape.cross_entropy(logits_v, tgt)?
+            tape.backward(loss_v)?
+
+            let eps: f32 = 1.5e-3
+            for p_idx in 0..store.params.len() {
+                // Unused optional glia scalar has 0 grad when glia_field_opt == .None
+                if store.params[p_idx].name.ends_with("lambda_glia_raw") { continue }
+                let g: [f32] = tape.grad_slice(vars[p_idx])
+                let n: u64 = store.params[p_idx].data.data.len()
+                let step: u64 = if n > 12 { n / 4 } else { 1 }
+                let j: u64 = 0
+                while j < n {
+                    let orig: f32 = store.params[p_idx].data.data[j]
+                    store.params[p_idx].data.data[j] = orig + eps
+                    let tp: Tape = Tape.with_capacity(512, 65536)
+                    let vp: Vec<Var> = []
+                    store.bind_all_into(mut tp, mut vp)
+                    let lp: f32 = tp.scalar_val(tp.cross_entropy(model.forward(mut tp, vp, inp, 0)?, tgt)?)?
+
+                    store.params[p_idx].data.data[j] = orig - eps
+                    let tm: Tape = Tape.with_capacity(512, 65536)
+                    let vm: Vec<Var> = []
+                    store.bind_all_into(mut tm, mut vm)
+                    let lm: f32 = tm.scalar_val(tm.cross_entropy(model.forward(mut tm, vm, inp, 0)?, tgt)?)?
+
+                    store.params[p_idx].data.data[j] = orig
+                    let num_g: f32 = (lp - lm) / (2.0 * eps)
+                    assert_spinor_close(g[j], num_g, 9.0e-3)
+                    j += step
+                }
+            }
+        }
+    }
+}
+
+/// Zero-heap-allocation proof wrapper for steady-state Huginn `SpinorGpt` (`r_pre=2` detached + `r_bptt=2`) + `MP-2S`!
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_spinor_huginn_step(
+    model: SpinorGpt
+    mut store: ParamStore
+    mut tape: Tape
+    mut vars: Vec<Var>
+    inp: [u64]
+    tgt: [u64]
+    config: AdamWConfig
+) -> f32 needs { Compute } fails { TensorError } {
+    tape.reset()
+    store.bind_all_into(mut tape, mut vars)
+    let (lv, s_fin) = model.forward_huginn(mut tape, vars, inp, 2, 2)?
+    let ce: Var = tape.cross_entropy(lv, tgt)?
+    let tot: Var = if model.jepa_loss(mut tape, vars, s_fin)? is .Some(jl) {
+        tape.add(ce, tape.scale(jl, 0.1)?)?
+    } else {
+        ce
+    }
+    tape.backward(tot)?
+    let _ = adamw_step(mut store, tape, vars, config)
+    tape.scalar_val(ce)?
+}
+
+test "steady-state Huginn SpinorGpt step proves 0 heap allocs, MP-2S converges, and W8A8 is outlier-free" {
+    provide { Compute.Simd, Compute.NanGuard, Rng.Seeded(2026) } {
+        // 1. Higham coupled Newton-Schulz inverse square root accuracy check (`P A P ~ I` to < 1e-4)
+        let spd: [f32; 9] = [
+            2.4, 0.5, -0.2,
+            0.5, 1.7, 0.3,
+            -0.2, 0.3, 1.1
+        ]
+        let p_inv: [f32; 9] = [0.0; 9]
+        coupled_newton_schulz_inv_sqrt(spd, 3, 12, mut p_inv)?
+        // Check (P @ A @ P) == I_3
+        for r in 0..3 {
+            for c in 0..3 {
+                let pap: f64 = 0.0
+                for k1 in 0..3 {
+                    for k2 in 0..3 {
+                        pap += p_inv[r * 3 + k1].to_f64() * spd[k1 * 3 + k2].to_f64() * p_inv[k2 * 3 + c].to_f64()
+                    }
+                }
+                let want: f64 = if r == c { 1.0 } else { 0.0 }
+                assert std.f64.abs(pap - want) < 1.0e-4
+            }
+        }
+
+        // 2. Riemannian SO(4) retraction preserves Q^T Q == I_4 to < 1e-5!
+        let q_so: [f32; 16] = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0
+        ]
+        let g_so: Tensor = Tensor.randn(Shape.d2("r", 4, "c", 4), 0.8)
+        let sc: MuonScratch = MuonScratch.new()
+        retract_so_step(mut q_so, g_so.data, 4, 0.15, mut sc)?
+        for r in 0..4 {
+            for c in 0..4 {
+                let dot: f32 = 0.0
+                for k in 0..4 { dot += q_so[k * 4 + r] * q_so[k * 4 + c] }
+                assert_spinor_close(dot, if r == c { 1.0 } else { 0.0 }, 2.0e-4)
+            }
+        }
+
+        // 3. Zero-heap-alloc Huginn SpinorGpt step (`@budget(max_heap_allocs: 0, max_buffer_copies: 0)`)
+        let corpus: str = "monad: 1->2. monad: 3->4. monad: 1->2. monad: 3->4."
+        let tok: CharTokenizer = CharTokenizer.from_text(corpus)
+        let ids: Vec<u64> = tok.encode(corpus)
+        let slen: u64 = ids.len() - 1
+        let inp: Vec<u64> = Vec.with_capacity(slen)
+        let tgt: Vec<u64> = Vec.with_capacity(slen)
+        for i in 0..slen {
+            inp.push(ids[i])
+            tgt.push(ids[i + 1])
+        }
+        let cfg: SpinorConfig = SpinorConfig {
+            vocab_size: tok.vocab_size
+            model_dim: 16
+            n_heads: 4
+            n_kv_heads: 2
+            n_nope_heads: 2
+            ff_dim: 32
+            n_core_layers: 1
+            use_prelude: true
+            default_loops: 2
+            engram_slots: 16
+            mixer: .ChiralLoxoGqa
+            chiral_pair: true
+            use_jepa: true
+        }
+        let store: ParamStore = ParamStore.new()
+        let model: SpinorGpt = SpinorGpt.init(mut store, cfg)
+        let tape: Tape = Tape.with_capacity(512, 262144)
+        let vars: Vec<Var> = Vec.with_capacity(store.params.len())
+        let opt_adam: AdamWConfig = AdamWConfig { lr: 0.005 }
+        let l_w1: f32 = zero_alloc_spinor_huginn_step(model, mut store, mut tape, mut vars, inp, tgt, opt_adam)?
+        let l_w2: f32 = zero_alloc_spinor_huginn_step(model, mut store, mut tape, mut vars, inp, tgt, opt_adam)?
+        assert std.f32.is_finite(l_w1) && std.f32.is_finite(l_w2)
+
+        // 4. Train with Two-Sided MP-2S(p=1/2) + Huginn stochastic detached pre-loops (`r_pre in 0..=3`)!
+        let mp_state: Mp2sState = Mp2sState.new(store, 64)
+        let mp_cfg: Mp2sConfig = Mp2sConfig { lr: 0.015, c_rms: 0.45 }
+        let final_loss: f32 = l_w2
+        for _ in 0..55 {
+            let r_pre: u64 = Rng.below(4)
+            tape.reset()
+            store.bind_all_into(mut tape, mut vars)
+            let (lv, _sf) = model.forward_huginn(mut tape, vars, inp, r_pre, 2)?
+            let loss_v: Var = tape.cross_entropy(lv, tgt)?
+            tape.backward(loss_v)?
+            let _ = mp2s_step(mut store, tape, vars, mp_cfg, mut mp_state)?
+            final_loss = tape.scalar_val(loss_v)?
+        }
+        assert final_loss < 0.35
+        let gen: str = model.generate(store, tok, "monad: 3->", 2, slen, 0.0, 1, 4)?
+        assert gen.starts_with("monad: 3->4.")
+
+        // 5. Outlier-free W8-Block32 & W8A8 quantization audit on trained LayerNorm-free SpinorGpt!
+        let w8_audit: ModelQuantAudit = audit_spinor_w8_quantization(model, store, inp)?
+        assert w8_audit.weights.compression_ratio > 3.2
+        assert w8_audit.logit_cosine_sim > 0.999
+        assert w8_audit.top1_agreement > 0.95
+    }
+}

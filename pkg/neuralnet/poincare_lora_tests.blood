@@ -1,0 +1,336 @@
+namespace neuralnet
+
+// ============================================================================
+// NATIVE PURE-BLOOD PROOF SUITE FOR:
+//   1. Poincare-LLB Hippocampus (`BloodSpinorLexicon`, Unbiased Bloch Purity,
+//      Ganea Entailment Cones, Boundary-Horizon Abstention)
+//   2. Chiral SU(2) POVM Born-Lowdin Matrix Softmax (`sum A_j == I_2` to 1e-14),
+//      *Bar Plugta* `(Thesis, Chiral Counter-Witness)` Doublets, & Dialectical Roundtable
+//   3. Diachronic Loxodromic Cognitive Compass (Rumination Loop vs. Vision Anchor)
+//   4. Cayley-Woodbury `SO(D)` Spinor-LoRA (`0.0000000000%` 36-Layer Norm Drift vs.
+//      Euclidean `-10.12%` Collapse) + Native Binary GGUF v3 LoRA Writer!
+// ============================================================================
+
+priv fn make_synthetic_spinor_lexicon() -> BloodSpinorLexicon {
+    // Construct orthogonal semantic axes + subwords on R^256 so tests are 100% deterministic & offline!
+    let entries: Vec<(str, f64, Vec<i64>)> = []
+
+    // Axis 0..7: stillness / meditation / inner governance (shared Stoic/Buddhist/personal theme)
+    // Axis 8..15: duty / empire / civic reason (Marcus stance: even index 8 = +100)
+    // Axis 16..23: emptiness / non-attachment / paradox (Taoism quadrature stance: odd index 9 = +100!)
+    // Axis 24..31: industrial education / economic craft (Washington stance: even index 24 = +100)
+    // Axis 32..39: political suffrage / higher learning / veil (Du Bois quadrature stance: odd index 25 = +100, Douglass colinear even/odd match!)
+    // Axis 40..47: dandyism / epigrams / theatre (Wilde off-topic axis!)
+    // Axis 60..67: specific unknown entity "marcus vance tuesday" (high boundary purity!)
+
+    let words: [(str, u64, i64, u64, i64); 24] = [
+        ("still", 0, 110, 1, 40),
+        ("##ness", 0, 105, 1, 35),
+        ("attention", 0, 100, 2, 50),
+        ("noise", 0, 95, 3, 45),
+        ("reclaim", 0, 90, 2, 40),
+        ("mind", 0, 85, 1, 30),
+        ("calm", 0, 105, 2, 35),
+        ("duty", 8, 115, 0, 45),
+        ("citizen", 8, 110, 2, 30),
+        ("reason", 8, 105, 0, 50),
+        ("emptiness", 9, 115, 0, 45),
+        ("tao", 9, 120, 1, 40),
+        ("yielding", 9, 110, 0, 35),
+        ("freedom", 24, 90, 26, 90),
+        ("education", 24, 85, 26, 95),
+        ("suffrage", 25, 120, 26, 80),
+        ("veil", 25, 115, 26, 75),
+        ("rights", 25, 118, 26, 82),
+        ("industry", 24, 120, 26, 70),
+        ("agriculture", 24, 115, 26, 65),
+        ("theatre", 40, 120, 41, 60),
+        ("epigram", 40, 115, 42, 55),
+        ("vance", 60, 125, 61, 90),
+        ("tuesday", 60, 120, 61, 88)
+    ]
+
+    for i in 0..words.len {
+        let v: Vec<i64> = Vec.filled(256, 0)
+        v[words[i].1] = words[i].2
+        v[words[i].3] = words[i].4
+        entries.push((words[i].0.clone(), 0.01, move v))
+    }
+    BloodSpinorLexicon.from_entries(entries.view_of())
+}
+
+test "Born-Lowdin Chiral SU(2) POVM resolves identity I_2 to 1e-14 and obeys shift invariance & Abelian collapse" {
+    let w1: Herm2 = chiral_su2_link_weight(0.92, 0.85, 1.4, 0.9, 0.35, -0.80, 0.0)
+    let w2: Herm2 = chiral_su2_link_weight(0.75, 0.88, 0.6, 1.7, -0.20, 0.65, 0.0)
+    let w3: Herm2 = chiral_su2_link_weight(0.60, 0.40, -0.3, 0.2, 0.15, 0.25, 0.0)
+    let povm: Vec<Herm2> = born_lowdin_povm_normalize([w1, w2, w3])
+    assert povm.len() == 3
+
+    // Proposition 2(i)-(ii): Every A_j is positive definite (det > 0) and sum_j A_j == I_2!
+    let s11: f64 = 0.0
+    let s22: f64 = 0.0
+    let sre: f64 = 0.0
+    let sim: f64 = 0.0
+    for j in 0..3 {
+        let det_a: f64 = povm[j].h11 * povm[j].h22 - (povm[j].re12 * povm[j].re12 + povm[j].im12 * povm[j].im12)
+        assert povm[j].h11 > 0.0 && povm[j].h22 > 0.0 && det_a > 0.0
+        s11 += povm[j].h11
+        s22 += povm[j].h22
+        sre += povm[j].re12
+        sim += povm[j].im12
+    }
+    assert std.f64.abs(s11 - 1.0) < 1.0e-13
+    assert std.f64.abs(s22 - 1.0) < 1.0e-13
+    assert std.f64.abs(sre) < 1.0e-13
+    assert std.f64.abs(sim) < 1.0e-13
+
+    // Proposition 2(ii) scalar shift invariance: shifting all logits by m = +2.75 changes A_j by 0!
+    let w1s: Herm2 = chiral_su2_link_weight(0.92, 0.85, 1.4, 0.9, 0.35, -0.80, 2.75)
+    let w2s: Herm2 = chiral_su2_link_weight(0.75, 0.88, 0.6, 1.7, -0.20, 0.65, 2.75)
+    let w3s: Herm2 = chiral_su2_link_weight(0.60, 0.40, -0.3, 0.2, 0.15, 0.25, 2.75)
+    let povm_s: Vec<Herm2> = born_lowdin_povm_normalize([w1s, w2s, w3s])
+    for j in 0..3 {
+        assert std.f64.abs(povm[j].h11 - povm_s[j].h11) < 1.0e-13
+        assert std.f64.abs(povm[j].im12 - povm_s[j].im12) < 1.0e-13
+    }
+
+    // Proposition 2(iii) Abelian collapse at hx = hy = 0 (within Pauli ceiling |l11 - l22| <= 6.0)
+    let a1: Herm2 = chiral_su2_link_weight(1.0, 1.0, 1.0, 2.0, 0.0, 0.0, 0.0)
+    let a2: Herm2 = chiral_su2_link_weight(1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0)
+    let ab: Vec<Herm2> = born_lowdin_povm_normalize([a1, a2])
+    assert std.f64.abs(ab[0].re12) < 1.0e-15 && std.f64.abs(ab[0].im12) < 1.0e-15
+    let want_p0: f64 = std.f64.exp(1.0) / (std.f64.exp(1.0) + 1.0)
+    assert std.f64.abs(ab[0].h11 - want_p0) < 1.0e-13
+}
+
+test "Poincare-LLB Hippocampus eliminates K=1 purity bias, abstains on unknown boundary entities, de-crushes Chiral Roundtable, and detects rumination loops" {
+    let lex: BloodSpinorLexicon = make_synthetic_spinor_lexicon()
+
+    // 1. WordPiece `still` + `##ness` tokenization & K=1 header immunity (`q_raw != 1.000`!)
+    let ids_wp: Vec<u64> = lex.tokenize_ids("Stillness", 16)
+    assert ids_wp.len() == 2
+    let enc_k1: SpinorEncoding = lex.encode_poincare("Mind", .Essay, false, 0.45)
+    assert enc_k1.token_count == 1
+    assert enc_k1.raw_purity < 0.20 // NO artificial K=1 -> 1.000 boundary spike!
+
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("nn_poincare_mind_")?
+        let root: str = td.path().clone()
+        let ok: Option<()> = try {
+            // Build 4 cartridges to test Dialectical Roundtable de-crushing + off-topic rejection:
+            //   - dubois: education + suffrage + veil
+            //   - douglass: education + rights + suffrage (colinear ally of dubois!)
+            //   - washington: education + industry + agriculture (on-topic dialectical counterpart!)
+            //   - wilde: theatre + epigram (off-topic contrarian!)
+            let p_dubois: str = std.path.join(root, "dubois.mind")
+            let p_douglass: str = std.path.join(root, "douglass.mind")
+            let p_wash: str = std.path.join(root, "washington.mind")
+            let p_wilde: str = std.path.join(root, "wilde.mind")
+
+            let _ = write_mind_cartridge(p_dubois, MindMeta {
+                mind_id: "dubois", display_name: "Du Bois", tradition: "Liberation",
+                voice_notes: "education freedom suffrage veil", trust_domain: .Public, corpus_sha256: "s1", base_model: "b"
+            }, [
+                Witness { urn: "urn:dubois:1", work_title: "Souls", section: "Ch 1", para_idx: 1, genre: .Kernel, created_at: "1903", word_count: 8, sha256: "h1", source_url: "", license: "PD", text: "Freedom and higher education demand suffrage beyond the veil." }
+                Witness { urn: "urn:dubois:2", work_title: "Souls", section: "Ch 3", para_idx: 2, genre: .Essay, created_at: "1903", word_count: 9, sha256: "h2", source_url: "", license: "PD", text: "Yet industry alone without civil rights and suffrage cannot secure freedom." }
+            ], .None)?
+
+            let _ = write_mind_cartridge(p_douglass, MindMeta {
+                mind_id: "douglass", display_name: "Douglass", tradition: "Abolition",
+                voice_notes: "education freedom rights suffrage", trust_domain: .Public, corpus_sha256: "s2", base_model: "b"
+            }, [
+                Witness { urn: "urn:douglass:1", work_title: "Orations", section: "I", para_idx: 1, genre: .Essay, created_at: "1852", word_count: 7, sha256: "h3", source_url: "", license: "PD", text: "Freedom and education demand equal rights and suffrage." }
+            ], .None)?
+
+            let _ = write_mind_cartridge(p_wash, MindMeta {
+                mind_id: "washington", display_name: "Washington", tradition: "Tuskegee",
+                voice_notes: "education freedom industry agriculture", trust_domain: .Public, corpus_sha256: "s3", base_model: "b"
+            }, [
+                Witness { urn: "urn:wash:1", work_title: "Up From Slavery", section: "Ch 14", para_idx: 1, genre: .Essay, created_at: "1901", word_count: 8, sha256: "h4", source_url: "", license: "PD", text: "Education in industry and agriculture builds the foundation of freedom." }
+            ], .None)?
+
+            let _ = write_mind_cartridge(p_wilde, MindMeta {
+                mind_id: "wilde", display_name: "Wilde", tradition: "Aestheticism",
+                voice_notes: "theatre epigram", trust_domain: .Public, corpus_sha256: "s4", base_model: "b"
+            }, [
+                Witness { urn: "urn:wilde:1", work_title: "Intentions", section: "I", para_idx: 1, genre: .Essay, created_at: "1891", word_count: 5, sha256: "h5", source_url: "", license: "PD", text: "Theatre lives by witty epigram." }
+            ], .None)?
+
+            assert index_cartridge_poincare_blood(p_dubois, lex)? == 2
+            assert index_cartridge_poincare_blood(p_douglass, lex)? == 1
+            assert index_cartridge_poincare_blood(p_wash, lex)? == 1
+            assert index_cartridge_poincare_blood(p_wilde, lex)? == 1
+
+            // 2. Boundary-Horizon Epistemic Abstention on unknown entity "vance tuesday"!
+            let abst_rep: PoincareQueryReport = query_poincare_mind(p_dubois, "vance tuesday", lex, 3, false)?
+            assert abst_rep.abstain && abst_rep.cockpit_state == "ABSTAIN_BOUNDARY_HORIZON"
+
+            // Known on-topic query succeeds with `Genre.Kernel` entailment bonus > 0!
+            let hit_rep: PoincareQueryReport = query_poincare_mind(p_dubois, "education freedom suffrage", lex, 3, false)?
+            assert !hit_rep.abstain && hit_rep.hits.len() == 2
+            assert hit_rep.hits[0].entailment_bonus > 0.0
+
+            // 3. Bar Plugta Doublet retrieves `(Thesis, Chiral Counter-Witness)` pair from distinct sections!
+            let doublets: Vec<BarPlugtaDoublet> = retrieve_bar_plugta_doublets_blood(p_dubois, "education freedom", lex, 1, false)?
+            assert doublets.len() == 1
+            assert doublets[0].thesis.urn != doublets[0].counter_witness.urn
+            assert doublets[0].topic_survival > 0.15
+
+            // 4. Topic-Survival-Gated Chiral SU(2) Roundtable seats `(dubois/douglass, washington)`
+            //    instead of colinear `(dubois, douglass)` AND blocks off-topic `wilde`!
+            let rt: ChiralRoundtableReport = route_chiral_roundtable_blood(
+                "How does education build freedom?",
+                [p_dubois.clone(), p_douglass.clone(), p_wash.clone(), p_wilde.clone()],
+                lex,
+                0.45
+            )?
+            let bp_a: str = rt.best_pair.mind_a
+            let bp_b: str = rt.best_pair.mind_b
+            assert bp_a != "wilde" && bp_b != "wilde"
+            let has_wash: bool = bp_a == "washington" || bp_b == "washington"
+            let has_lib: bool = bp_a == "dubois" || bp_b == "dubois" || bp_a == "douglass" || bp_b == "douglass"
+            assert has_wash && has_lib
+
+            // 5. Diachronic Loxodromic Compass detects a closed oscillating rumination loop!
+            let p_loop: str = std.path.join(root, "rumination.mind")
+            let _ = write_mind_cartridge(p_loop, MindMeta {
+                mind_id: "me_loop", display_name: "Loop", tradition: "Personal",
+                voice_notes: "", trust_domain: .Public, corpus_sha256: "s5", base_model: "b"
+            }, [
+                Witness { urn: "urn:l:1", work_title: "Walk", section: "1", para_idx: 1, genre: .VoiceNote, created_at: "2026-01-01", word_count: 4, sha256: "l1", source_url: "", license: "P", text: "stillness reclaim calm duty" }
+                Witness { urn: "urn:l:2", work_title: "Walk", section: "2", para_idx: 2, genre: .VoiceNote, created_at: "2026-02-01", word_count: 4, sha256: "l2", source_url: "", license: "P", text: "theatre epigram noise industry" }
+                Witness { urn: "urn:l:3", work_title: "Walk", section: "3", para_idx: 3, genre: .VoiceNote, created_at: "2026-03-01", word_count: 4, sha256: "l3", source_url: "", license: "P", text: "stillness reclaim calm duty" }
+                Witness { urn: "urn:l:4", work_title: "Walk", section: "4", para_idx: 4, genre: .VoiceNote, created_at: "2026-04-01", word_count: 4, sha256: "l4", source_url: "", license: "P", text: "theatre epigram noise industry" }
+                Witness { urn: "urn:l:5", work_title: "Walk", section: "5", para_idx: 5, genre: .VoiceNote, created_at: "2026-05-01", word_count: 4, sha256: "l5", source_url: "", license: "P", text: "stillness reclaim calm duty" }
+            ], .None)?
+            let comp: LoxodromicCompassReport = analyze_loxodromic_compass_blood(p_loop, lex, "tao emptiness stillness")?
+            assert comp.passages_analyzed == 5
+            assert comp.rumination_detected && comp.status == "AMBER_RUMINATION_LOOP"
+            assert comp.vision_geodesic_dist > 0.1
+            ()
+        }
+        td.close()?
+        assert ok.is_some()
+    }
+}
+
+test "Cayley-Woodbury Spinor-LoRA achieves 0.0000000000% 36-layer norm drift, folds bit-exact against base W0, and writes valid GGUF v3" {
+    let d: u64 = 32
+    let r: u64 = 4
+    let n_layers: u64 = 36
+
+    // Initial unit activation vector x_0 in S^{31}
+    let x_euclid: Vec<f64> = Vec.with_capacity(d)
+    let x_spinor: Vec<f64> = Vec.with_capacity(d)
+    let x_sq: f64 = 0.0
+    for i in 0..d {
+        let v: f64 = std.f64.sin((i + 1).to_f64() * 0.73)
+        x_sq += v * v
+        x_euclid.push(v)
+        x_spinor.push(v)
+    }
+    let inv_x: f64 = 1.0 / std.f64.sqrt(x_sq)
+    for i in 0..d {
+        x_euclid[i] *= inv_x
+        x_spinor[i] *= inv_x
+    }
+
+    // Softmax router probabilities `w_1 = 0.5, w_2 = 0.5` (`w_1 + w_2 == 1.0`) across 36 stacked layers!
+    let w1: f64 = 0.5
+    let w2: f64 = 0.5
+    let tmp1: Vec<f64> = Vec.filled(d, 0.0)
+    let tmp2: Vec<f64> = Vec.filled(d, 0.0)
+    let next_s: Vec<f64> = Vec.filled(d, 0.0)
+    let scale_g: f64 = 0.85 / std.f64.sqrt(d.to_f64())
+
+    provide { Rng.Seeded(42) } {
+        for l in 0..n_layers {
+            let b1: Vec<f64> = Vec.with_capacity(d * r)
+            let a1: Vec<f64> = Vec.with_capacity(d * r)
+            let b2: Vec<f64> = Vec.with_capacity(d * r)
+            let a2: Vec<f64> = Vec.with_capacity(d * r)
+            for _ in 0..(d * r) {
+                b1.push(Rng.normal() * scale_g)
+                a1.push(Rng.normal() * scale_g)
+                b2.push(Rng.normal() * scale_g)
+                a2.push(Rng.normal() * scale_g)
+            }
+            let g1: SpinorGenerator = SpinorGenerator.from_ba(d, r, b1.view_of(), a1.view_of())?
+            let g2: SpinorGenerator = SpinorGenerator.from_ba(d, r, b2.view_of(), a2.view_of())?
+            let c1: SolvedCayley = solve_woodbury_cayley(g1)?
+            let c2: SolvedCayley = solve_woodbury_cayley(g2)?
+
+            // 1. Euclidean additive merge (`w1 + w2 = 1.0`): midpoint of chord `0.5 R1 x + 0.5 R2 x`!
+            c1.apply_vec(x_euclid.view_of(), mut tmp1.slice_mut(0, d))
+            c2.apply_vec(x_euclid.view_of(), mut tmp2.slice_mut(0, d))
+            for i in 0..d {
+                let d1: f64 = tmp1[i] - x_euclid[i]
+                let d2: f64 = tmp2[i] - x_euclid[i]
+                x_euclid[i] = x_euclid[i] + w1 * d1 + w2 * d2
+            }
+
+            // 2. Lie-Algebraic Spinor-LoRA merge: Omega_council = w1*Omega_1 + w2*Omega_2 in so(d)!
+            let g_council: SpinorGenerator = compose_spinor_generators([g1, g2], [w1, w2])?
+            let c_council: SolvedCayley = solve_woodbury_cayley(g_council)?
+            c_council.apply_vec(x_spinor.view_of(), mut next_s.slice_mut(0, d))
+            for i in 0..d { x_spinor[i] = next_s[i] }
+
+            // On layer 0, verify folded LoRA `(W_0 + B_tilde A_tilde) z == R(Omega) (W_0 z)` AND GGUF v3 binary output!
+            if l == 0 {
+                let d_in: u64 = 24
+                let w0: Vec<f32> = Vec.with_capacity(d * d_in)
+                for k in 0..(d * d_in) {
+                    w0.push((0.15 * std.f64.sin((k + 3).to_f64() * 0.29)).to_f32())
+                }
+                let gguf_stem: str = map_proj_stem_to_gguf("model.layers.0.self_attn.q_proj") ?? ""
+                assert gguf_stem == "blk.0.attn_q.weight"
+                let folded: FoldedLoraLayer = fold_spinor_lora_against_base(gguf_stem, c_council, w0.view_of(), d_in)?
+                assert folded.rank == 4 * r // 2 minds * 2r = 16
+
+                let z: Vec<f64> = Vec.with_capacity(d_in)
+                for col in 0..d_in { z.push(std.f64.cos((col + 1).to_f64() * 0.43)) }
+                let w0_z: Vec<f64> = Vec.filled(d, 0.0)
+                for row in 0..d {
+                    for col in 0..d_in { w0_z[row] += w0[row * d_in + col].to_f64() * z[col] }
+                }
+                let want_y: Vec<f64> = Vec.filled(d, 0.0)
+                c_council.apply_vec(w0_z.view_of(), mut want_y.slice_mut(0, d))
+
+                // Evaluate standard unpatched GGUF LoRA equation: W_0 z + lora_b @ (lora_a @ z)
+                let az: Vec<f64> = Vec.filled(folded.rank, 0.0)
+                for k in 0..folded.rank {
+                    for col in 0..d_in { az[k] += folded.lora_a[k * d_in + col].to_f64() * z[col] }
+                }
+                for row in 0..d {
+                    let baz: f64 = 0.0
+                    for k in 0..folded.rank { baz += folded.lora_b[row * folded.rank + k].to_f64() * az[k] }
+                    let got_y: f64 = w0_z[row] + baz
+                    assert std.f64.abs(got_y - want_y[row]) < 1.0e-5
+                }
+
+                // Encode binary GGUF v3 adapter and verify header magic, version, alignment, and size!
+                let gguf_bytes: Vec<u8> = encode_gguf_v3_lora([folded], "qwen3", (4 * r).to_f32())?
+                assert gguf_bytes.len() > 256
+                assert gguf_bytes[0] == 'G' && gguf_bytes[1] == 'G' && gguf_bytes[2] == 'U' && gguf_bytes[3] == 'F'
+                assert std.bytes.load_u32_le(gguf_bytes.view_of(), 4) == 3u32
+                assert std.bytes.load_u64_le(gguf_bytes.view_of(), 8) == 2 // 2 tensors: lora_a, lora_b
+                assert std.bytes.load_u64_le(gguf_bytes.view_of(), 16) == 4 // 4 metadata KVs
+                assert gguf_bytes.len() % 32 == 0
+            }
+        }
+    }
+
+    let euclid_sq: f64 = 0.0
+    let spinor_sq: f64 = 0.0
+    for i in 0..d {
+        euclid_sq += x_euclid[i] * x_euclid[i]
+        spinor_sq += x_spinor[i] * x_spinor[i]
+    }
+    let euclid_norm: f64 = std.f64.sqrt(euclid_sq)
+    let spinor_norm: f64 = std.f64.sqrt(spinor_sq)
+
+    // Euclidean chordal merging collapses significantly below 1.0 across 36 layers,
+    // while Lie-Algebraic Spinor-LoRA preserves 1.00000000000000 to machine precision!
+    assert euclid_norm < 0.96
+    assert std.f64.abs(spinor_norm - 1.0) < 1.0e-13
+}

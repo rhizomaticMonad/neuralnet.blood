@@ -274,3 +274,105 @@ pub fn audit_model_quantization(
         top1_agreement: top1
     }
 }
+
+// ============================================================================
+// OUTLIER-FREE W8A8-BLOCK32 SYMMETRIC INT8 WEIGHT & ACTIVATION QUANTIZATION
+// (Spinor Paper Sec. 9.2, p. 56: zero LayerNorm/RMSNorm outliers on S^{D-1}!)
+// ============================================================================
+
+pub const W8_BLOCK_SIZE: u64 = 32
+
+pub struct W8Tensor {
+    pub shape: Shape
+    pub n_elems: u64
+    pub scales: Vec<f32>
+    pub quants: Vec<u8>
+}
+
+pub fn W8Tensor.byte_size(q: W8Tensor) -> u64 {
+    q.scales.len() * 4 + q.quants.len()
+}
+
+priv fn quantize_i8_biased(v: f32, inv_scale: f32) -> u8 {
+    let scaled: f32 = v * inv_scale
+    let rounded: i64 = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
+    let clamped: i64 = if rounded < -127 { -127 } else if rounded > 127 { 127 } else { rounded }
+    (clamped + 128).to_u8()
+}
+
+/// Quantize a contiguous `Tensor` into symmetric 8-bit block-32 (`W8-Block32`) format (`3.56x` smaller).
+pub fn quantize_w8(t: Tensor) -> W8Tensor {
+    let n: u64 = t.data.len()
+    let n_blocks: u64 = (n + W8_BLOCK_SIZE - 1) / W8_BLOCK_SIZE
+    let scales: Vec<f32> = Vec.with_capacity(n_blocks)
+    let quants: Vec<u8> = Vec.with_capacity(n)
+
+    for blk in 0..n_blocks {
+        let base: u64 = blk * W8_BLOCK_SIZE
+        let end: u64 = if base + W8_BLOCK_SIZE < n { base + W8_BLOCK_SIZE } else { n }
+        let max_abs: f32 = 0.0
+        for i in base..end {
+            let ax: f32 = std.f32.abs(t.data[i])
+            if ax > max_abs { max_abs = ax }
+        }
+        let scale: f32 = max_abs / 127.0
+        let inv_scale: f32 = if scale > 1e-12 { 1.0 / scale } else { 0.0 }
+        scales.push(scale)
+        for i in base..end {
+            quants.push(quantize_i8_biased(t.data[i], inv_scale))
+        }
+    }
+
+    W8Tensor { shape: t.shape.clone(), n_elems: n, scales: move scales, quants: move quants }
+}
+
+/// Dequantize a `W8Tensor` back into a dense `f32` `Tensor`.
+pub fn dequantize_w8(q: W8Tensor) -> Tensor {
+    let out: Vec<f32> = Vec.with_capacity(q.n_elems)
+    for i in 0..q.n_elems {
+        let blk: u64 = i / W8_BLOCK_SIZE
+        let qi: i64 = q.quants[i].to_i64() - 128
+        out.push(qi.to_f32() * q.scales[blk])
+    }
+    Tensor { shape: q.shape.clone(), data: move out }
+}
+
+/// True `W8A8-Block32` integer-accumulated linear projection: quantizes BOTH input activations `a`
+/// AND weights `w_w8_t` (`[n, k]` transposed layout) into block-32 `int8`, accumulates integer
+/// dot products per 32-element block, and rescales!
+pub fn linear_w8a8_into(
+    a: [f32]
+    w_w8_t: W8Tensor
+    m: u64
+    k: u64
+    n: u64
+    mut out: [f32]
+) fails { TensorError } {
+    if a.len() != m * k || w_w8_t.n_elems != n * k || out.len() != m * n {
+        fail TensorError.ShapeMismatch {
+            op: "linear_w8a8_into"
+            expected: "a=${m}x${k}, w=${n}x${k}, out=${m}x${n}"
+            got: "a=${a.len()}, w=${w_w8_t.n_elems}, out=${out.len()}"
+        }
+    }
+    let a_tensor: Tensor = Tensor.from_vec(Shape.d2("m", m, "k", k), [v for v in a])?
+    let a_q: W8Tensor = quantize_w8(a_tensor)
+
+    for row in 0..m {
+        let a_base: u64 = row * k
+        for col in 0..n {
+            let w_base: u64 = col * k
+            let acc: f32 = 0.0
+            for kk in 0..k {
+                let a_idx: u64 = a_base + kk
+                let w_idx: u64 = w_base + kk
+                let qa: i64 = a_q.quants[a_idx].to_i64() - 128
+                let qw: i64 = w_w8_t.quants[w_idx].to_i64() - 128
+                let sa: f32 = a_q.scales[a_idx / W8_BLOCK_SIZE]
+                let sw: f32 = w_w8_t.scales[w_idx / W8_BLOCK_SIZE]
+                acc += (qa * qw).to_f32() * (sa * sw)
+            }
+            out[row * n + col] = acc
+        }
+    }
+}

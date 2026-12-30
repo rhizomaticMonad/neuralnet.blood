@@ -66,6 +66,26 @@ priv enum TapeOp {
         n_heads: u64
     }
     JepaNextLoss { pred: Var, hidden: Var, var_weight: f32 }
+    Detach { a: Var }
+    SphereNorm { x: Var, n_groups: u64, eps: f32 }
+    SpinorGyro { s: Var, field: Var, omega_raw: Var, eps: f32 }
+    SpinorMobius { s: Var, field: Var, gamma_raw: Var, v_max: f32 }
+    PoincareLog0 { x: Var, c_raw: Var, n_heads: u64 }
+    ChiralLoxoGqa {
+        q: Var
+        k: Var
+        v: Var
+        beta_raw: Var
+        gamma0_raw: Var
+        n_heads: u64
+        n_kv_heads: u64
+        n_nope_heads: u64
+        window: u64
+        base_theta: f32
+        chiral_pair: bool
+    }
+    SoftplusScale { x: Var, raw_scalar: Var }
+    SigmoidLerp { a: Var, b: Var, raw_gate: Var }
 }
 
 priv struct TapeNode {
@@ -791,7 +811,490 @@ pub fn Tape.weighted_cross_entropy(
 }
 
 priv fn sig_f32(x: f32) -> f32 {
-    1.0 / (1.0 + std.f32.exp(-x))
+    if x >= 0.0 {
+        let z: f32 = std.f32.exp(-x)
+        1.0 / (1.0 + z)
+    } else {
+        let z: f32 = std.f32.exp(x)
+        z / (1.0 + z)
+    }
+}
+
+pub fn softplus_f32(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else if x < -20.0 {
+        std.f32.exp(x)
+    } else {
+        std.f64.ln(1.0 + std.f64.exp(x.to_f64())).to_f32()
+    }
+}
+
+/// Stop-gradient barrier (`sg(a)`): copies `a` onto a detached node (`requires_grad = false`).
+/// Essential for Huginn stochastic detached pre-loops (`S_det = sg(F_core^{r_pre}(S_pre))`, Eq. 7.7).
+pub fn Tape.detach(mut t: Tape, a: Var) -> Var {
+    let a_off: u64 = t.nodes[a.id].offset
+    let len: u64 = t.nodes[a.id].len
+    let out_shape: Shape = t.nodes[a.id].shape.clone()
+    let out_off: u64 = slab_alloc(mut t, len)
+    for i in 0..len {
+        t.values[out_off + i] = t.values[a_off + i]
+    }
+    tape_add_node(mut t, out_off, len, move out_shape, false, .Detach { a })
+}
+
+/// Differentiable scalar-softplus multiplication `y = softplus(raw_scalar) * x` (for Clifford Zeeman `lambda_anc`).
+pub fn Tape.softplus_scale(mut t: Tape, x: Var, raw_scalar: Var) -> Var needs { Compute } fails { TensorError } {
+    if t.nodes[raw_scalar.id].len != 1 {
+        fail TensorError.ShapeMismatch {
+            op: "softplus_scale"
+            expected: "1 scalar element"
+            got: "len=${t.nodes[raw_scalar.id].len}"
+        }
+    }
+    let xo: u64 = t.nodes[x.id].offset
+    let len: u64 = t.nodes[x.id].len
+    let s_val: f32 = softplus_f32(t.values[t.nodes[raw_scalar.id].offset])
+    let req: bool = t.nodes[x.id].requires_grad || t.nodes[raw_scalar.id].requires_grad
+    let out_shape: Shape = t.nodes[x.id].shape.clone()
+    let out_off: u64 = alloc_out(mut t, len)
+    Compute.scale_into(
+        t.values.view_of()[xo..(xo + len)],
+        s_val,
+        mut t.scratch.slice_mut(0, len)
+    )?
+    finish_out(mut t, out_off, len, move out_shape, req, .SoftplusScale { x, raw_scalar })
+}
+
+/// Differentiable convex gate interpolation `y = (1 - sig(raw_gate)) * a + sig(raw_gate) * b` (for Ewald near/far blend).
+pub fn Tape.sigmoid_lerp(mut t: Tape, a: Var, b: Var, raw_gate: Var) -> Var fails { TensorError } {
+    require_same_shape("sigmoid_lerp", t.nodes[a.id].shape, t.nodes[b.id].shape)?
+    if t.nodes[raw_gate.id].len != 1 {
+        fail TensorError.ShapeMismatch {
+            op: "sigmoid_lerp"
+            expected: "1 scalar element"
+            got: "len=${t.nodes[raw_gate.id].len}"
+        }
+    }
+    let ao: u64 = t.nodes[a.id].offset
+    let bo: u64 = t.nodes[b.id].offset
+    let len: u64 = t.nodes[a.id].len
+    let g: f32 = sig_f32(t.values[t.nodes[raw_gate.id].offset])
+    let om_g: f32 = 1.0 - g
+    let req: bool = t.nodes[a.id].requires_grad || t.nodes[b.id].requires_grad || t.nodes[raw_gate.id].requires_grad
+    let out_shape: Shape = t.nodes[a.id].shape.clone()
+    let out_off: u64 = slab_alloc(mut t, len)
+    for i in 0..len {
+        t.values[out_off + i] = om_g * t.values[ao + i] + g * t.values[bo + i]
+    }
+    tape_add_node(mut t, out_off, len, move out_shape, req, .SigmoidLerp { a, b, raw_gate })
+}
+
+/// Parameter-free unit-sphere projection onto `S^{D-1}`: `s = x / sqrt(||x||_2^2 + eps)`.
+/// Eliminates RMSNorm scale vectors and guarantees `||s||_2 == 1` up to `eps`.
+pub fn Tape.sphere_norm(mut t: Tape, x: Var, eps: f32) -> Var fails { TensorError } {
+    if t.nodes[x.id].shape.rank != 2 {
+        fail TensorError.InvalidRank { op: "sphere_norm", expected: 2, got: t.nodes[x.id].shape.rank_u64() }
+    }
+    t.sphere_norm_heads(x, 1, eps)?
+}
+
+/// Per-head unit-sphere projection onto `(S^{d_h - 1})^H` (Eq. 5.7 QK-L2 sphere projection).
+pub fn Tape.sphere_norm_heads(mut t: Tape, x: Var, n_groups: u64, eps: f32) -> Var fails { TensorError } {
+    if t.nodes[x.id].shape.rank != 2 {
+        fail TensorError.InvalidRank { op: "sphere_norm_heads", expected: 2, got: t.nodes[x.id].shape.rank_u64() }
+    }
+    let rows: u64 = t.nodes[x.id].shape.ax0_size
+    let total_dim: u64 = t.nodes[x.id].shape.ax1_size
+    if n_groups == 0 || total_dim == 0 || total_dim % n_groups != 0 {
+        fail TensorError.ShapeMismatch {
+            op: "sphere_norm_heads"
+            expected: "dim divisible by n_groups ($n_groups)"
+            got: "dim=$total_dim"
+        }
+    }
+    let cols: u64 = total_dim / n_groups
+    let eff_rows: u64 = rows * n_groups
+    let len: u64 = rows * total_dim
+    let xo: u64 = t.nodes[x.id].offset
+    let req: bool = t.nodes[x.id].requires_grad
+    let out_shape: Shape = t.nodes[x.id].shape.clone()
+    let out_off: u64 = slab_alloc(mut t, len)
+    for r in 0..eff_rows {
+        let base: u64 = r * cols
+        let sq: f64 = 0.0
+        for c in 0..cols {
+            let v: f64 = t.values[xo + base + c].to_f64()
+            sq += v * v
+        }
+        let inv_n: f32 = (1.0 / std.f64.sqrt(sq + eps.to_f64())).to_f32()
+        for c in 0..cols {
+            t.values[out_off + base + c] = t.values[xo + base + c] * inv_n
+        }
+    }
+    tape_add_node(mut t, out_off, len, move out_shape, req, .SphereNorm { x, n_groups, eps })
+}
+
+/// Commuting field-aligned Rodrigues-Cayley gyroscopic precession on `S^{D-1}` (Theorem 3, Eq. 3.6):
+/// `R(b, r_omega) s = s + (2 / (1 + r_omega^2)) (w_1 + w_2) in S^{D-1}`.
+/// Preserves `||s||_2 == 1` AND `b^T (R s) == b^T s` identically in `O(D)` with zero output `sqrt`!
+pub fn Tape.spinor_gyro(
+    mut t: Tape
+    s: Var
+    field: Var
+    omega_raw: Var
+    eps: f32
+) -> Var fails { TensorError } {
+    require_same_shape("spinor_gyro", t.nodes[s.id].shape, t.nodes[field.id].shape)?
+    if t.nodes[s.id].shape.rank != 2 {
+        fail TensorError.InvalidRank { op: "spinor_gyro", expected: 2, got: t.nodes[s.id].shape.rank_u64() }
+    }
+    let rows: u64 = t.nodes[s.id].shape.ax0_size
+    let dim: u64 = t.nodes[s.id].shape.ax1_size
+    if dim == 0 || dim % 2 != 0 {
+        fail TensorError.ShapeMismatch {
+            op: "spinor_gyro.dim"
+            expected: "positive even ambient dimension D = 2m"
+            got: "D=$dim"
+        }
+    }
+    if t.nodes[omega_raw.id].len != 1 {
+        fail TensorError.ShapeMismatch {
+            op: "spinor_gyro.omega"
+            expected: "1 scalar element"
+            got: "len=${t.nodes[omega_raw.id].len}"
+        }
+    }
+    let pairs: u64 = dim / 2
+    let len: u64 = rows * dim
+    let so: u64 = t.nodes[s.id].offset
+    let bo: u64 = t.nodes[field.id].offset
+    let wo: u64 = t.nodes[omega_raw.id].offset
+    let omega: f64 = t.values[wo].to_f64()
+    let eps2: f64 = (eps * eps).to_f64()
+    let req: bool = t.nodes[s.id].requires_grad || t.nodes[field.id].requires_grad || t.nodes[omega_raw.id].requires_grad
+    let out_shape: Shape = t.nodes[s.id].shape.clone()
+    let out_off: u64 = slab_alloc(mut t, len)
+
+    for r in 0..rows {
+        let base: u64 = r * dim
+        let b2: f64 = 0.0
+        let alpha1: f64 = 0.0
+        let beta1: f64 = 0.0
+        for p in 0..pairs {
+            let i0: u64 = base + 2 * p
+            let i1: u64 = i0 + 1
+            let s0: f64 = t.values[so + i0].to_f64()
+            let s1: f64 = t.values[so + i1].to_f64()
+            let b0: f64 = t.values[bo + i0].to_f64()
+            let b1: f64 = t.values[bo + i1].to_f64()
+            b2 += b0 * b0 + b1 * b1
+            alpha1 += -b1 * s0 + b0 * s1
+            beta1 += b0 * s0 + b1 * s1
+        }
+        let d_eps: f64 = std.f64.sqrt(b2 + eps2)
+        let c: f64 = 0.5 * omega / d_eps
+        let r_om: f64 = c * b2
+        let q: f64 = 1.0 / (1.0 + r_om * r_om)
+        let k0: f64 = (1.0 - r_om * r_om) * q
+        let k1: f64 = 2.0 * r_om * q
+        let k2: f64 = 2.0 * c * q
+        let u_b: f64 = k2 * (alpha1 + r_om * beta1)
+        let u_jb: f64 = k2 * (r_om * alpha1 - beta1)
+
+        for p in 0..pairs {
+            let i0: u64 = base + 2 * p
+            let i1: u64 = i0 + 1
+            let s0: f64 = t.values[so + i0].to_f64()
+            let s1: f64 = t.values[so + i1].to_f64()
+            let b0: f64 = t.values[bo + i0].to_f64()
+            let b1: f64 = t.values[bo + i1].to_f64()
+            let y0: f64 = k0 * s0 - k1 * s1 + u_b * b0 - u_jb * b1
+            let y1: f64 = k0 * s1 + k1 * s0 + u_b * b1 + u_jb * b0
+            t.values[out_off + i0] = y0.to_f32()
+            t.values[out_off + i1] = y1.to_f32()
+        }
+    }
+    tape_add_node(mut t, out_off, len, move out_shape, req, .SpinorGyro { s, field, omega_raw, eps })
+}
+
+/// Zero-output-square-root Conformal `Spin^+(D, 1)` Mobius Boost on `S^{D-1}` (Theorem 3, Sec. 3.3):
+/// `M_p(s) = ((1 - ||p||^2) s + 2(1 + p^T s) p) / (1 + 2 p^T s + ||p||^2)`
+/// with safe rapidity ceiling `v_max = 0.40` (`kappa_conf = (1.4/0.6)^2 = 5.44x`).
+pub fn Tape.spinor_mobius(
+    mut t: Tape
+    s: Var
+    field: Var
+    gamma_raw: Var
+    v_max: f32
+) -> Var fails { TensorError } {
+    require_same_shape("spinor_mobius", t.nodes[s.id].shape, t.nodes[field.id].shape)?
+    if t.nodes[s.id].shape.rank != 2 {
+        fail TensorError.InvalidRank { op: "spinor_mobius", expected: 2, got: t.nodes[s.id].shape.rank_u64() }
+    }
+    if t.nodes[gamma_raw.id].len != 1 {
+        fail TensorError.ShapeMismatch {
+            op: "spinor_mobius.gamma"
+            expected: "1 scalar element"
+            got: "len=${t.nodes[gamma_raw.id].len}"
+        }
+    }
+    let rows: u64 = t.nodes[s.id].shape.ax0_size
+    let dim: u64 = t.nodes[s.id].shape.ax1_size
+    let len: u64 = rows * dim
+    let so: u64 = t.nodes[s.id].offset
+    let fo: u64 = t.nodes[field.id].offset
+    let go: u64 = t.nodes[gamma_raw.id].offset
+    let gamma: f64 = softplus_f32(t.values[go]).to_f64()
+    let vm: f64 = v_max.to_f64()
+    let eps_f2: f64 = 1.0e-12
+    let req: bool = t.nodes[s.id].requires_grad || t.nodes[field.id].requires_grad || t.nodes[gamma_raw.id].requires_grad
+    let out_shape: Shape = t.nodes[s.id].shape.clone()
+    let out_off: u64 = slab_alloc(mut t, len)
+
+    for r in 0..rows {
+        let base: u64 = r * dim
+        let f2: f64 = eps_f2
+        let fs_dot: f64 = 0.0
+        for d in 0..dim {
+            let fv: f64 = t.values[fo + base + d].to_f64()
+            let sv: f64 = t.values[so + base + d].to_f64()
+            f2 += fv * fv
+            fs_dot += fv * sv
+        }
+        let f_norm: f64 = std.f64.sqrt(f2)
+        let u: f64 = (gamma * f_norm) / (2.0 * vm)
+        let alpha: f64 = (vm * std.f64.tanh(u)) / f_norm
+        let p2: f64 = alpha * alpha * (f2 - eps_f2)
+        let tau: f64 = alpha * fs_dot
+        let denom: f64 = 1.0 + 2.0 * tau + p2
+        let inv_d: f64 = 1.0 / denom
+        let c_s: f64 = (1.0 - p2) * inv_d
+        let c_p: f64 = (2.0 * (1.0 + tau) * alpha) * inv_d
+        for d in 0..dim {
+            let sv: f64 = t.values[so + base + d].to_f64()
+            let fv: f64 = t.values[fo + base + d].to_f64()
+            t.values[out_off + base + d] = (c_s * sv + c_p * fv).to_f32()
+        }
+    }
+    tape_add_node(mut t, out_off, len, move out_shape, req, .SpinorMobius { s, field, gamma_raw, v_max })
+}
+
+/// Exact hyperbolic origin logarithm `log_0^{c_h}(x)` mapping interior Poincare ball `(B_{c_h}^{d_h})^H`
+/// cleanly into flat tangent space `T_0 B_{c_h}^{d_h}` before Euclidean linear layers (Sec. 4.1, Eq. 4.4).
+/// Uses 4-term Taylor series for `u = sqrt(c_h) ||x_h||_2 < 0.05` (zero `0/0` cancellation!).
+pub fn Tape.poincare_log0(mut t: Tape, x: Var, c_raw: Var, n_heads: u64) -> Var fails { TensorError } {
+    if t.nodes[x.id].shape.rank != 2 {
+        fail TensorError.InvalidRank { op: "poincare_log0", expected: 2, got: t.nodes[x.id].shape.rank_u64() }
+    }
+    let rows: u64 = t.nodes[x.id].shape.ax0_size
+    let dim: u64 = t.nodes[x.id].shape.ax1_size
+    if n_heads == 0 || dim % n_heads != 0 || t.nodes[c_raw.id].len != n_heads {
+        fail TensorError.ShapeMismatch {
+            op: "poincare_log0"
+            expected: "dim divisible by n_heads ($n_heads) and c_raw len=$n_heads"
+            got: "dim=$dim, c_raw=${t.nodes[c_raw.id].len}"
+        }
+    }
+    let hd: u64 = dim / n_heads
+    let len: u64 = rows * dim
+    let xo: u64 = t.nodes[x.id].offset
+    let co: u64 = t.nodes[c_raw.id].offset
+    let req: bool = t.nodes[x.id].requires_grad || t.nodes[c_raw.id].requires_grad
+    let out_shape: Shape = t.nodes[x.id].shape.clone()
+    let out_off: u64 = slab_alloc(mut t, len)
+
+    for r in 0..rows {
+        for h in 0..n_heads {
+            let base: u64 = r * dim + h * hd
+            let ch: f64 = (0.15 + 0.60 * sig_f32(t.values[co + h])).to_f64()
+            let x2: f64 = 0.0
+            for d in 0..hd {
+                let xv: f64 = t.values[xo + base + d].to_f64()
+                x2 += xv * xv
+            }
+            let u2: f64 = std.f64.clamp(ch * x2, 0.0, 0.98)
+            let phi: f64 = if u2 < 0.0025 {
+                1.0 + u2 * ((1.0 / 3.0) + u2 * ((1.0 / 5.0) + u2 * (1.0 / 7.0)))
+            } else {
+                let u: f64 = std.f64.sqrt(u2)
+                (0.5 * std.f64.ln((1.0 + u) / (1.0 - u))) / u
+            }
+            for d in 0..hd {
+                t.values[out_off + base + d] = (phi * t.values[xo + base + d].to_f64()).to_f32()
+            }
+        }
+    }
+    tape_add_node(mut t, out_off, len, move out_shape, req, .PoincareLog0 { x, c_raw, n_heads })
+}
+
+/// Passive Loxo-Rel + Chiral-Pair 2:1 GQA + Zero-Frequency NoPE Doublets + Ewald Near-Field Window
+/// (Sections 5.1-5.3, Proposition 3 Eq. 5.12, and Section 9.1):
+/// - `q`: `[seq, n_heads * d_h]`, `k, v`: `[seq, n_kv_heads * d_h]` (baseband `v` unrotated!).
+/// - `chiral_pair == true` with 2:1 GQA (`n_heads == 2 * n_kv_heads`) pairs `(k_d, J k_d)` and
+///   `(v_d, J v_d)` for exact `sigma_2 / sigma_1 == 1` quadrature de-crushing at `0.5x` KV memory!
+/// - `n_nope_heads` disables rotary winding on the final heads for zero-shot context extrapolation.
+/// - `window == 0` runs full causal attention; `window == r_ew` runs exact `O(L * r_ew)` Ewald near-field!
+pub fn Tape.chiral_loxo_gqa(
+    mut t: Tape
+    q: Var
+    k: Var
+    v: Var
+    beta_raw: Var
+    gamma0_raw: Var
+    n_heads: u64
+    n_kv_heads: u64
+    n_nope_heads: u64
+    window: u64
+    base_theta: f32
+    chiral_pair: bool
+) -> Var fails { TensorError } {
+    if t.nodes[q.id].shape.rank != 2 || t.nodes[k.id].shape.rank != 2 || t.nodes[v.id].shape.rank != 2 {
+        fail TensorError.InvalidRank { op: "chiral_loxo_gqa", expected: 2, got: t.nodes[q.id].shape.rank_u64() }
+    }
+    require_same_shape("chiral_loxo_gqa.kv", t.nodes[k.id].shape, t.nodes[v.id].shape)?
+    let seq_len: u64 = t.nodes[q.id].shape.ax0_size
+    let q_dim: u64 = t.nodes[q.id].shape.ax1_size
+    let kv_dim: u64 = t.nodes[k.id].shape.ax1_size
+    if seq_len != t.nodes[k.id].shape.ax0_size
+        || n_heads == 0
+        || n_kv_heads == 0
+        || n_heads % n_kv_heads != 0
+        || q_dim % n_heads != 0 {
+        fail TensorError.ShapeMismatch {
+            op: "chiral_loxo_gqa.heads"
+            expected: "valid GQA dimensions"
+            got: "seq=$seq_len, q_dim=$q_dim, kv_dim=$kv_dim, H=$n_heads, H_kv=$n_kv_heads"
+        }
+    }
+    let hd: u64 = q_dim / n_heads
+    if hd % 2 != 0 || kv_dim != n_kv_heads * hd {
+        fail TensorError.ShapeMismatch {
+            op: "chiral_loxo_gqa.hd"
+            expected: "even head_dim and kv_dim == n_kv_heads * head_dim"
+            got: "hd=$hd, kv_dim=$kv_dim"
+        }
+    }
+    if t.nodes[beta_raw.id].len != n_heads || t.nodes[gamma0_raw.id].len != n_heads {
+        fail TensorError.ShapeMismatch {
+            op: "chiral_loxo_gqa.params"
+            expected: "beta_raw and gamma0_raw len=$n_heads"
+            got: "beta=${t.nodes[beta_raw.id].len}, gamma0=${t.nodes[gamma0_raw.id].len}"
+        }
+    }
+
+    let half: u64 = hd / 2
+    let group_size: u64 = n_heads / n_kv_heads
+    let sqrt_hd: f32 = std.f32.sqrt(hd.to_f32())
+    let qo: u64 = t.nodes[q.id].offset
+    let ko: u64 = t.nodes[k.id].offset
+    let vo: u64 = t.nodes[v.id].offset
+    let bo: u64 = t.nodes[beta_raw.id].offset
+    let go_lam: u64 = t.nodes[gamma0_raw.id].offset
+    let req: bool = t.nodes[q.id].requires_grad
+        || t.nodes[k.id].requires_grad
+        || t.nodes[v.id].requires_grad
+        || t.nodes[beta_raw.id].requires_grad
+        || t.nodes[gamma0_raw.id].requires_grad
+
+    let out_shape: Shape = t.nodes[q.id].shape.clone()
+    let out_len: u64 = seq_len * q_dim
+    let out_off: u64 = slab_alloc(mut t, out_len)
+
+    let sh_len: u64 = seq_len * hd
+    let o_qrot: u64 = 0
+    let o_krot: u64 = sh_len
+    let o_veff: u64 = 2 * sh_len
+    let o_freq: u64 = 3 * sh_len
+    ensure_len(mut t.work, o_freq + half)
+    ensure_len(mut t.aux, seq_len)
+
+    let base_f64: f64 = base_theta.to_f64()
+    let hd_f64: f64 = hd.to_f64()
+    for p in 0..half {
+        t.work[o_freq + p] = (1.0 / std.f64.pow(base_f64, (2 * p).to_f64() / hd_f64)).to_f32()
+    }
+
+    for h in 0..n_heads {
+        let kvh: u64 = h / group_size
+        let use_j: bool = chiral_pair && group_size == 2 && (h % 2 == 1)
+        let use_rope: bool = (h + n_nope_heads) < n_heads
+        let beta_h: f32 = sqrt_hd * softplus_f32(t.values[bo + h])
+        let lam_h: f32 = softplus_f32(t.values[go_lam + h])
+        let qh_off: u64 = h * hd
+        let kvh_off: u64 = kvh * hd
+
+        // Stage q_rot, k_rot, v_eff once per head in O(L * hd)
+        for pos in 0..seq_len {
+            let q_src: u64 = qo + pos * q_dim + qh_off
+            let k_src: u64 = ko + pos * kv_dim + kvh_off
+            let v_src: u64 = vo + pos * kv_dim + kvh_off
+            let dst: u64 = pos * hd
+            let pos_f: f64 = pos.to_f64()
+            for p in 0..half {
+                let p2: u64 = 2 * p
+                let q0: f32 = t.values[q_src + p2]
+                let q1: f32 = t.values[q_src + p2 + 1]
+                let kr0: f32 = t.values[k_src + p2]
+                let kr1: f32 = t.values[k_src + p2 + 1]
+                let vr0: f32 = t.values[v_src + p2]
+                let vr1: f32 = t.values[v_src + p2 + 1]
+                let ke0: f32 = if use_j { -kr1 } else { kr0 }
+                let ke1: f32 = if use_j { kr0 } else { kr1 }
+                t.work[o_veff + dst + p2] = if use_j { -vr1 } else { vr0 }
+                t.work[o_veff + dst + p2 + 1] = if use_j { vr0 } else { vr1 }
+                if use_rope {
+                    let ang: f64 = pos_f * t.work[o_freq + p].to_f64()
+                    let c: f32 = std.f64.cos(ang).to_f32()
+                    let s: f32 = std.f64.sin(ang).to_f32()
+                    t.work[o_qrot + dst + p2] = q0 * c - q1 * s
+                    t.work[o_qrot + dst + p2 + 1] = q0 * s + q1 * c
+                    t.work[o_krot + dst + p2] = ke0 * c - ke1 * s
+                    t.work[o_krot + dst + p2 + 1] = ke0 * s + ke1 * c
+                } else {
+                    t.work[o_qrot + dst + p2] = q0
+                    t.work[o_qrot + dst + p2 + 1] = q1
+                    t.work[o_krot + dst + p2] = ke0
+                    t.work[o_krot + dst + p2 + 1] = ke1
+                }
+            }
+        }
+
+        for i in 0..seq_len {
+            let j_start: u64 = if window > 0 && i + 1 > window { i + 1 - window } else { 0 }
+            let qi: u64 = o_qrot + i * hd
+            let max_s: f32 = std.f32.NEG_INFINITY
+            for j in j_start..=i {
+                let kj: u64 = o_krot + j * hd
+                let dot: f32 = 0.0
+                for d in 0..hd {
+                    dot += t.work[qi + d] * t.work[kj + d]
+                }
+                let sc: f32 = beta_h * dot - lam_h * (i - j).to_f32()
+                t.aux[j] = sc
+                if sc > max_s { max_s = sc }
+            }
+            let sum_exp: f64 = 0.0
+            for j in j_start..=i {
+                let e: f64 = std.f64.exp((t.aux[j] - max_s).to_f64())
+                t.aux[j] = e.to_f32()
+                sum_exp += e
+            }
+            let inv_sum: f32 = (1.0 / sum_exp).to_f32()
+            let oi: u64 = out_off + i * q_dim + qh_off
+            for j in j_start..=i {
+                let p: f32 = t.aux[j] * inv_sum
+                let vj: u64 = o_veff + j * hd
+                for d in 0..hd {
+                    t.values[oi + d] += p * t.work[vj + d]
+                }
+            }
+        }
+    }
+
+    tape_add_node(mut t, out_off, out_len, move out_shape, req, .ChiralLoxoGqa {
+        q, k, v, beta_raw, gamma0_raw, n_heads, n_kv_heads, n_nope_heads, window, base_theta, chiral_pair
+    })
 }
 
 /// End-to-end differentiable O(T)-time, O(1)-memory sequence mixer:
@@ -1758,6 +2261,468 @@ priv fn jepa_next_loss_backward(mut t: Tape, g_off: u64, pred: Var, hidden: Var,
     }
 }
 
+priv fn sphere_norm_backward_into(mut t: Tape, g_off: u64, x: Var, n_groups: u64, eps: f32) {
+    if !t.nodes[x.id].requires_grad { return }
+    let rows: u64 = t.nodes[x.id].shape.ax0_size * n_groups
+    let cols: u64 = t.nodes[x.id].shape.ax1_size / n_groups
+    let xo: u64 = t.nodes[x.id].offset
+    for r in 0..rows {
+        let base: u64 = r * cols
+        let sq: f64 = 0.0
+        let dot: f64 = 0.0
+        for c in 0..cols {
+            let xv: f64 = t.values[xo + base + c].to_f64()
+            let yv: f64 = t.values[g_off + base + c].to_f64()
+            let gv: f64 = t.grads[g_off + base + c].to_f64()
+            sq += xv * xv
+            dot += gv * yv
+        }
+        let inv_n: f64 = 1.0 / std.f64.sqrt(sq + eps.to_f64())
+        for c in 0..cols {
+            let yv: f64 = t.values[g_off + base + c].to_f64()
+            let gv: f64 = t.grads[g_off + base + c].to_f64()
+            t.grads[xo + base + c] += (inv_n * (gv - yv * dot)).to_f32()
+        }
+    }
+}
+
+priv fn spinor_gyro_backward(mut t: Tape, g_off: u64, s: Var, field: Var, omega_raw: Var, eps: f32) {
+    let rows: u64 = t.nodes[s.id].shape.ax0_size
+    let dim: u64 = t.nodes[s.id].shape.ax1_size
+    let pairs: u64 = dim / 2
+    let so: u64 = t.nodes[s.id].offset
+    let bo: u64 = t.nodes[field.id].offset
+    let wo: u64 = t.nodes[omega_raw.id].offset
+    let need_s: bool = t.nodes[s.id].requires_grad
+    let need_b: bool = t.nodes[field.id].requires_grad
+    let need_w: bool = t.nodes[omega_raw.id].requires_grad
+    let omega: f64 = t.values[wo].to_f64()
+    let eps2: f64 = (eps * eps).to_f64()
+    let d_omega_acc: f64 = 0.0
+
+    for r in 0..rows {
+        let base: u64 = r * dim
+        let b2: f64 = 0.0
+        let alpha1: f64 = 0.0
+        let beta1: f64 = 0.0
+        let g_s: f64 = 0.0
+        let g_js: f64 = 0.0
+        let g_b: f64 = 0.0
+        let g_jb: f64 = 0.0
+        for p in 0..pairs {
+            let i0: u64 = base + 2 * p
+            let i1: u64 = i0 + 1
+            let s0: f64 = t.values[so + i0].to_f64()
+            let s1: f64 = t.values[so + i1].to_f64()
+            let b0: f64 = t.values[bo + i0].to_f64()
+            let b1: f64 = t.values[bo + i1].to_f64()
+            let g0: f64 = t.grads[g_off + i0].to_f64()
+            let g1: f64 = t.grads[g_off + i1].to_f64()
+            b2 += b0 * b0 + b1 * b1
+            alpha1 += -b1 * s0 + b0 * s1
+            beta1 += b0 * s0 + b1 * s1
+            g_s += g0 * s0 + g1 * s1
+            g_js += g0 * (-s1) + g1 * s0
+            g_b += g0 * b0 + g1 * b1
+            g_jb += g0 * (-b1) + g1 * b0
+        }
+        let d_eps: f64 = std.f64.sqrt(b2 + eps2)
+        let c: f64 = 0.5 * omega / d_eps
+        let r_om: f64 = c * b2
+        let q: f64 = 1.0 / (1.0 + r_om * r_om)
+        let q2: f64 = q * q
+        let k0: f64 = (1.0 - r_om * r_om) * q
+        let k1: f64 = 2.0 * r_om * q
+        let k2: f64 = 2.0 * c * q
+        let u_b: f64 = k2 * (alpha1 + r_om * beta1)
+        let u_jb: f64 = k2 * (r_om * alpha1 - beta1)
+
+        let d_alpha1: f64 = k2 * (g_b + r_om * g_jb)
+        let d_beta1: f64 = k2 * (r_om * g_b - g_jb)
+        let d_k2: f64 = (alpha1 + r_om * beta1) * g_b + (r_om * alpha1 - beta1) * g_jb
+        let d_c: f64 = 2.0 * q * d_k2
+        let d_rom: f64 = (-4.0 * r_om * q2) * g_s
+            + (2.0 * (1.0 - r_om * r_om) * q2) * g_js
+            + (-4.0 * c * r_om * q2) * d_k2
+            + k2 * (beta1 * g_b + alpha1 * g_jb)
+        let d_c_tot: f64 = d_c + b2 * d_rom
+        let d_b2: f64 = c * d_rom - (0.5 * c / (b2 + eps2)) * d_c_tot
+        d_omega_acc += 0.5 * d_c_tot / d_eps
+
+        for p in 0..pairs {
+            let i0: u64 = base + 2 * p
+            let i1: u64 = i0 + 1
+            let s0: f64 = t.values[so + i0].to_f64()
+            let s1: f64 = t.values[so + i1].to_f64()
+            let b0: f64 = t.values[bo + i0].to_f64()
+            let b1: f64 = t.values[bo + i1].to_f64()
+            let g0: f64 = t.grads[g_off + i0].to_f64()
+            let g1: f64 = t.grads[g_off + i1].to_f64()
+            if need_s {
+                let ds0: f64 = k0 * g0 + k1 * g1 + d_alpha1 * (-b1) + d_beta1 * b0
+                let ds1: f64 = k0 * g1 - k1 * g0 + d_alpha1 * b0 + d_beta1 * b1
+                t.grads[so + i0] += ds0.to_f32()
+                t.grads[so + i1] += ds1.to_f32()
+            }
+            if need_b {
+                let db0: f64 = u_b * g0 + u_jb * g1 - d_alpha1 * (-s1) + d_beta1 * s0 + 2.0 * d_b2 * b0
+                let db1: f64 = u_b * g1 - u_jb * g0 - d_alpha1 * s0 + d_beta1 * s1 + 2.0 * d_b2 * b1
+                t.grads[bo + i0] += db0.to_f32()
+                t.grads[bo + i1] += db1.to_f32()
+            }
+        }
+    }
+    if need_w {
+        t.grads[wo] += d_omega_acc.to_f32()
+    }
+}
+
+priv fn spinor_mobius_backward(mut t: Tape, g_off: u64, s: Var, field: Var, gamma_raw: Var, v_max: f32) {
+    let rows: u64 = t.nodes[s.id].shape.ax0_size
+    let dim: u64 = t.nodes[s.id].shape.ax1_size
+    let so: u64 = t.nodes[s.id].offset
+    let fo: u64 = t.nodes[field.id].offset
+    let go: u64 = t.nodes[gamma_raw.id].offset
+    let need_s: bool = t.nodes[s.id].requires_grad
+    let need_f: bool = t.nodes[field.id].requires_grad
+    let need_g: bool = t.nodes[gamma_raw.id].requires_grad
+    let g_raw_val: f32 = t.values[go]
+    let gamma: f64 = softplus_f32(g_raw_val).to_f64()
+    let vm: f64 = v_max.to_f64()
+    let eps_f2: f64 = 1.0e-12
+    let d_gamma_acc: f64 = 0.0
+
+    for r in 0..rows {
+        let base: u64 = r * dim
+        let f2: f64 = eps_f2
+        let fs_dot: f64 = 0.0
+        for d in 0..dim {
+            let fv: f64 = t.values[fo + base + d].to_f64()
+            let sv: f64 = t.values[so + base + d].to_f64()
+            f2 += fv * fv
+            fs_dot += fv * sv
+        }
+        let f_norm: f64 = std.f64.sqrt(f2)
+        let u: f64 = (gamma * f_norm) / (2.0 * vm)
+        let tu: f64 = std.f64.tanh(u)
+        let sech2: f64 = 1.0 - tu * tu
+        let alpha: f64 = (vm * tu) / f_norm
+        let p2: f64 = alpha * alpha * (f2 - eps_f2)
+        let tau: f64 = alpha * fs_dot
+        let denom: f64 = 1.0 + 2.0 * tau + p2
+        let inv_d: f64 = 1.0 / denom
+
+        let g_dot_y: f64 = 0.0
+        let g_dot_s: f64 = 0.0
+        let g_dot_f: f64 = 0.0
+        for d in 0..dim {
+            let gt: f64 = t.grads[g_off + base + d].to_f64() * inv_d
+            g_dot_y += gt * t.values[g_off + base + d].to_f64()
+            g_dot_s += gt * t.values[so + base + d].to_f64()
+            g_dot_f += gt * t.values[fo + base + d].to_f64()
+        }
+        let c_p: f64 = alpha * g_dot_f
+        let c_s: f64 = g_dot_s
+
+        if need_s {
+            let k_g: f64 = 1.0 - p2
+            let k_p: f64 = 2.0 * (c_p - g_dot_y) * alpha
+            for d in 0..dim {
+                let gt: f64 = t.grads[g_off + base + d].to_f64() * inv_d
+                let fv: f64 = t.values[fo + base + d].to_f64()
+                t.grads[so + base + d] += (k_g * gt + k_p * fv).to_f32()
+            }
+        }
+
+        if need_f || need_g {
+            // phi = g_p^T F where g_p = 2(1+tau) g_tilde + 2(c_p - g_dot_y) s - 2(c_s + g_dot_y) p
+            let phi: f64 = 2.0 * (1.0 + tau) * g_dot_f
+                + 2.0 * (c_p - g_dot_y) * fs_dot
+                - 2.0 * (c_s + g_dot_y) * alpha * (f2 - eps_f2)
+            d_gamma_acc += 0.5 * sech2 * phi
+            if need_f {
+                let beta_f: f64 = (0.5 * gamma * sech2 - alpha) / f2
+                let k_gp_g: f64 = 2.0 * (1.0 + tau) * alpha
+                let k_gp_s: f64 = 2.0 * (c_p - g_dot_y) * alpha
+                let k_gp_f: f64 = -2.0 * (c_s + g_dot_y) * alpha * alpha + beta_f * phi
+                for d in 0..dim {
+                    let gt: f64 = t.grads[g_off + base + d].to_f64() * inv_d
+                    let sv: f64 = t.values[so + base + d].to_f64()
+                    let fv: f64 = t.values[fo + base + d].to_f64()
+                    t.grads[fo + base + d] += (k_gp_g * gt + k_gp_s * sv + k_gp_f * fv).to_f32()
+                }
+            }
+        }
+    }
+    if need_g {
+        t.grads[go] += (d_gamma_acc * sig_f32(g_raw_val).to_f64()).to_f32()
+    }
+}
+
+priv fn poincare_log0_backward(mut t: Tape, g_off: u64, x: Var, c_raw: Var, n_heads: u64) {
+    let rows: u64 = t.nodes[x.id].shape.ax0_size
+    let dim: u64 = t.nodes[x.id].shape.ax1_size
+    let hd: u64 = dim / n_heads
+    let xo: u64 = t.nodes[x.id].offset
+    let co: u64 = t.nodes[c_raw.id].offset
+    let need_x: bool = t.nodes[x.id].requires_grad
+    let need_c: bool = t.nodes[c_raw.id].requires_grad
+
+    for r in 0..rows {
+        for h in 0..n_heads {
+            let base: u64 = r * dim + h * hd
+            let sig_c: f64 = sig_f32(t.values[co + h]).to_f64()
+            let ch: f64 = 0.15 + 0.60 * sig_c
+            let x2: f64 = 0.0
+            let xi: f64 = 0.0
+            for d in 0..hd {
+                let xv: f64 = t.values[xo + base + d].to_f64()
+                let gv: f64 = t.grads[g_off + base + d].to_f64()
+                x2 += xv * xv
+                xi += gv * xv
+            }
+            let u2: f64 = std.f64.clamp(ch * x2, 0.0, 0.98)
+            let phi: f64 = if u2 < 0.0025 {
+                1.0 + u2 * ((1.0 / 3.0) + u2 * ((1.0 / 5.0) + u2 * (1.0 / 7.0)))
+            } else {
+                let u: f64 = std.f64.sqrt(u2)
+                (0.5 * std.f64.ln((1.0 + u) / (1.0 - u))) / u
+            }
+            let psi: f64 = if u2 < 0.0025 {
+                (1.0 / 3.0) + u2 * ((2.0 / 5.0) + u2 * (3.0 / 7.0))
+            } else {
+                (0.5 / u2) * ((1.0 / (1.0 - u2)) - phi)
+            }
+            if need_x {
+                let k_x: f64 = 2.0 * ch * psi * xi
+                for d in 0..hd {
+                    let gv: f64 = t.grads[g_off + base + d].to_f64()
+                    let xv: f64 = t.values[xo + base + d].to_f64()
+                    t.grads[xo + base + d] += (phi * gv + k_x * xv).to_f32()
+                }
+            }
+            if need_c && (ch * x2) < 0.98 {
+                let d_ch: f64 = psi * xi * x2
+                t.grads[co + h] += (d_ch * 0.60 * sig_c * (1.0 - sig_c)).to_f32()
+            }
+        }
+    }
+}
+
+priv fn chiral_loxo_gqa_backward(
+    mut t: Tape
+    g_off: u64
+    q: Var
+    k: Var
+    v: Var
+    beta_raw: Var
+    gamma0_raw: Var
+    n_heads: u64
+    n_kv_heads: u64
+    n_nope_heads: u64
+    window: u64
+    base_theta: f32
+    chiral_pair: bool
+) {
+    let seq_len: u64 = t.nodes[q.id].shape.ax0_size
+    let q_dim: u64 = t.nodes[q.id].shape.ax1_size
+    let kv_dim: u64 = t.nodes[k.id].shape.ax1_size
+    let hd: u64 = q_dim / n_heads
+    let half: u64 = hd / 2
+    let group_size: u64 = n_heads / n_kv_heads
+    let sqrt_hd: f32 = std.f32.sqrt(hd.to_f32())
+    let qo: u64 = t.nodes[q.id].offset
+    let ko: u64 = t.nodes[k.id].offset
+    let vo: u64 = t.nodes[v.id].offset
+    let bo: u64 = t.nodes[beta_raw.id].offset
+    let go_lam: u64 = t.nodes[gamma0_raw.id].offset
+    let need_q: bool = t.nodes[q.id].requires_grad
+    let need_k: bool = t.nodes[k.id].requires_grad
+    let need_v: bool = t.nodes[v.id].requires_grad
+    let need_b: bool = t.nodes[beta_raw.id].requires_grad
+    let need_l: bool = t.nodes[gamma0_raw.id].requires_grad
+
+    let sh_len: u64 = seq_len * hd
+    let o_qrot: u64 = 0
+    let o_krot: u64 = sh_len
+    let o_veff: u64 = 2 * sh_len
+    let o_dqrot: u64 = 3 * sh_len
+    let o_dkrot: u64 = 4 * sh_len
+    let o_dveff: u64 = 5 * sh_len
+    let o_dots: u64 = 6 * sh_len
+    let o_freq: u64 = o_dots + seq_len
+    ensure_len(mut t.work, o_freq + half)
+    ensure_len(mut t.aux, seq_len)
+
+    let base_f64: f64 = base_theta.to_f64()
+    let hd_f64: f64 = hd.to_f64()
+    for p in 0..half {
+        t.work[o_freq + p] = (1.0 / std.f64.pow(base_f64, (2 * p).to_f64() / hd_f64)).to_f32()
+    }
+
+    for h in 0..n_heads {
+        let kvh: u64 = h / group_size
+        let use_j: bool = chiral_pair && group_size == 2 && (h % 2 == 1)
+        let use_rope: bool = (h + n_nope_heads) < n_heads
+        let b_raw: f32 = t.values[bo + h]
+        let l_raw: f32 = t.values[go_lam + h]
+        let beta_h: f32 = sqrt_hd * softplus_f32(b_raw)
+        let lam_h: f32 = softplus_f32(l_raw)
+        let qh_off: u64 = h * hd
+        let kvh_off: u64 = kvh * hd
+
+        for idx in 0..sh_len {
+            t.work[o_dqrot + idx] = 0.0
+            t.work[o_dkrot + idx] = 0.0
+            t.work[o_dveff + idx] = 0.0
+        }
+
+        for pos in 0..seq_len {
+            let q_src: u64 = qo + pos * q_dim + qh_off
+            let k_src: u64 = ko + pos * kv_dim + kvh_off
+            let v_src: u64 = vo + pos * kv_dim + kvh_off
+            let dst: u64 = pos * hd
+            let pos_f: f64 = pos.to_f64()
+            for p in 0..half {
+                let p2: u64 = 2 * p
+                let q0: f32 = t.values[q_src + p2]
+                let q1: f32 = t.values[q_src + p2 + 1]
+                let kr0: f32 = t.values[k_src + p2]
+                let kr1: f32 = t.values[k_src + p2 + 1]
+                let vr0: f32 = t.values[v_src + p2]
+                let vr1: f32 = t.values[v_src + p2 + 1]
+                let ke0: f32 = if use_j { -kr1 } else { kr0 }
+                let ke1: f32 = if use_j { kr0 } else { kr1 }
+                t.work[o_veff + dst + p2] = if use_j { -vr1 } else { vr0 }
+                t.work[o_veff + dst + p2 + 1] = if use_j { vr0 } else { vr1 }
+                if use_rope {
+                    let ang: f64 = pos_f * t.work[o_freq + p].to_f64()
+                    let c: f32 = std.f64.cos(ang).to_f32()
+                    let s: f32 = std.f64.sin(ang).to_f32()
+                    t.work[o_qrot + dst + p2] = q0 * c - q1 * s
+                    t.work[o_qrot + dst + p2 + 1] = q0 * s + q1 * c
+                    t.work[o_krot + dst + p2] = ke0 * c - ke1 * s
+                    t.work[o_krot + dst + p2 + 1] = ke0 * s + ke1 * c
+                } else {
+                    t.work[o_qrot + dst + p2] = q0
+                    t.work[o_qrot + dst + p2 + 1] = q1
+                    t.work[o_krot + dst + p2] = ke0
+                    t.work[o_krot + dst + p2 + 1] = ke1
+                }
+            }
+        }
+
+        let d_beta_h: f64 = 0.0
+        let d_lam_h: f64 = 0.0
+
+        for i in 0..seq_len {
+            let j_start: u64 = if window > 0 && i + 1 > window { i + 1 - window } else { 0 }
+            let qi: u64 = o_qrot + i * hd
+            let doi: u64 = i * q_dim + qh_off
+            let max_s: f32 = std.f32.NEG_INFINITY
+            for j in j_start..=i {
+                let kj: u64 = o_krot + j * hd
+                let dot: f32 = 0.0
+                for d in 0..hd {
+                    dot += t.work[qi + d] * t.work[kj + d]
+                }
+                t.work[o_dots + j] = dot
+                let sc: f32 = beta_h * dot - lam_h * (i - j).to_f32()
+                t.aux[j] = sc
+                if sc > max_s { max_s = sc }
+            }
+            let sum_exp: f64 = 0.0
+            for j in j_start..=i {
+                let e: f64 = std.f64.exp((t.aux[j] - max_s).to_f64())
+                t.aux[j] = e.to_f32()
+                sum_exp += e
+            }
+            let inv_sum: f32 = (1.0 / sum_exp).to_f32()
+            for j in j_start..=i { t.aux[j] *= inv_sum }
+
+            let d_i: f32 = 0.0
+            for d in 0..hd {
+                d_i += t.grads[g_off + doi + d] * t.values[g_off + doi + d]
+            }
+
+            let dqi: u64 = o_dqrot + i * hd
+            for j in j_start..=i {
+                let p: f32 = t.aux[j]
+                let vj: u64 = o_veff + j * hd
+                let dvj: u64 = o_dveff + j * hd
+                let kj: u64 = o_krot + j * hd
+                let dkj: u64 = o_dkrot + j * hd
+                let dp: f32 = 0.0
+                for d in 0..hd {
+                    let g_d: f32 = t.grads[g_off + doi + d]
+                    dp += g_d * t.work[vj + d]
+                    if need_v { t.work[dvj + d] += p * g_d }
+                }
+                let ds: f32 = p * (dp - d_i)
+                d_beta_h += (ds * t.work[o_dots + j]).to_f64()
+                d_lam_h += (-ds * (i - j).to_f32()).to_f64()
+                let dsb: f32 = ds * beta_h
+                if need_q {
+                    for d in 0..hd { t.work[dqi + d] += dsb * t.work[kj + d] }
+                }
+                if need_k {
+                    for d in 0..hd { t.work[dkj + d] += dsb * t.work[qi + d] }
+                }
+            }
+        }
+
+        for pos in 0..seq_len {
+            let q_dst: u64 = qo + pos * q_dim + qh_off
+            let k_dst: u64 = ko + pos * kv_dim + kvh_off
+            let v_dst: u64 = vo + pos * kv_dim + kvh_off
+            let src: u64 = pos * hd
+            let pos_f: f64 = pos.to_f64()
+            for p in 0..half {
+                let p2: u64 = 2 * p
+                let c: f32 = if use_rope { std.f64.cos(pos_f * t.work[o_freq + p].to_f64()).to_f32() } else { 1.0 }
+                let s: f32 = if use_rope { std.f64.sin(pos_f * t.work[o_freq + p].to_f64()).to_f32() } else { 0.0 }
+                if need_q {
+                    let dq0: f32 = t.work[o_dqrot + src + p2]
+                    let dq1: f32 = t.work[o_dqrot + src + p2 + 1]
+                    t.grads[q_dst + p2] += dq0 * c + dq1 * s
+                    t.grads[q_dst + p2 + 1] += -dq0 * s + dq1 * c
+                }
+                if need_k {
+                    let dkr0: f32 = t.work[o_dkrot + src + p2]
+                    let dkr1: f32 = t.work[o_dkrot + src + p2 + 1]
+                    let dke0: f32 = dkr0 * c + dkr1 * s
+                    let dke1: f32 = -dkr0 * s + dkr1 * c
+                    if use_j {
+                        t.grads[k_dst + p2] += dke1
+                        t.grads[k_dst + p2 + 1] += -dke0
+                    } else {
+                        t.grads[k_dst + p2] += dke0
+                        t.grads[k_dst + p2 + 1] += dke1
+                    }
+                }
+                if need_v {
+                    let dve0: f32 = t.work[o_dveff + src + p2]
+                    let dve1: f32 = t.work[o_dveff + src + p2 + 1]
+                    if use_j {
+                        t.grads[v_dst + p2] += dve1
+                        t.grads[v_dst + p2 + 1] += -dve0
+                    } else {
+                        t.grads[v_dst + p2] += dve0
+                        t.grads[v_dst + p2 + 1] += dve1
+                    }
+                }
+            }
+        }
+
+        if need_b {
+            t.grads[bo + h] += (d_beta_h * sqrt_hd.to_f64() * sig_f32(b_raw).to_f64()).to_f32()
+        }
+        if need_l {
+            t.grads[go_lam + h] += (d_lam_h * sig_f32(l_raw).to_f64()).to_f32()
+        }
+    }
+}
+
 /// Zero-allocation reverse-mode backpropagation over the flat `values`/`grads` slabs.
 /// Uses `Compute.matmul_a_bt_add_into` and `Compute.matmul_at_b_add_into` so the
 /// backward pass gets full AVX2 SIMD acceleration too!
@@ -2064,6 +3029,54 @@ pub fn Tape.backward(mut t: Tape, loss: Var) needs { Compute } fails { TensorErr
             }
             .JepaNextLoss { pred, hidden, var_weight } => {
                 jepa_next_loss_backward(mut t, g_off, pred, hidden, var_weight)
+            }
+            .Detach { .. } => ()
+            .SphereNorm { x, n_groups, eps } => {
+                sphere_norm_backward_into(mut t, g_off, x, n_groups, eps)
+            }
+            .SpinorGyro { s, field, omega_raw, eps } => {
+                spinor_gyro_backward(mut t, g_off, s, field, omega_raw, eps)
+            }
+            .SpinorMobius { s, field, gamma_raw, v_max } => {
+                spinor_mobius_backward(mut t, g_off, s, field, gamma_raw, v_max)
+            }
+            .PoincareLog0 { x, c_raw, n_heads } => {
+                poincare_log0_backward(mut t, g_off, x, c_raw, n_heads)
+            }
+            .ChiralLoxoGqa { q, k, v, beta_raw, gamma0_raw, n_heads, n_kv_heads, n_nope_heads, window, base_theta, chiral_pair } => {
+                chiral_loxo_gqa_backward(mut t, g_off, q, k, v, beta_raw, gamma0_raw, n_heads, n_kv_heads, n_nope_heads, window, base_theta, chiral_pair)
+            }
+            .SoftplusScale { x, raw_scalar } => {
+                let xo: u64 = t.nodes[x.id].offset
+                let ro: u64 = t.nodes[raw_scalar.id].offset
+                let raw_v: f32 = t.values[ro]
+                let sp: f32 = softplus_f32(raw_v)
+                if t.nodes[x.id].requires_grad {
+                    for i in 0..g_len { t.grads[xo + i] += sp * t.grads[g_off + i] }
+                }
+                if t.nodes[raw_scalar.id].requires_grad {
+                    let dot: f64 = 0.0
+                    for i in 0..g_len { dot += (t.values[xo + i] * t.grads[g_off + i]).to_f64() }
+                    t.grads[ro] += (dot * sig_f32(raw_v).to_f64()).to_f32()
+                }
+            }
+            .SigmoidLerp { a, b, raw_gate } => {
+                let ao: u64 = t.nodes[a.id].offset
+                let bo: u64 = t.nodes[b.id].offset
+                let ro: u64 = t.nodes[raw_gate.id].offset
+                let g: f32 = sig_f32(t.values[ro])
+                let om_g: f32 = 1.0 - g
+                if t.nodes[a.id].requires_grad {
+                    for i in 0..g_len { t.grads[ao + i] += om_g * t.grads[g_off + i] }
+                }
+                if t.nodes[b.id].requires_grad {
+                    for i in 0..g_len { t.grads[bo + i] += g * t.grads[g_off + i] }
+                }
+                if t.nodes[raw_gate.id].requires_grad {
+                    let dot: f64 = 0.0
+                    for i in 0..g_len { dot += ((t.values[bo + i] - t.values[ao + i]) * t.grads[g_off + i]).to_f64() }
+                    t.grads[ro] += (dot * (g * om_g).to_f64()).to_f32()
+                }
             }
         }
     }

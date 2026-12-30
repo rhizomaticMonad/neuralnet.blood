@@ -178,6 +178,10 @@ pub struct MuonConfig {
     pub adam_beta1: f32 = 0.9
     pub adam_beta2: f32 = 0.999
     pub adam_eps: f32 = 1e-8
+    pub use_moonlight: bool = false
+    pub moonlight_c_rms: f32 = 0.45
+    pub soft_stiefel_rho0: f32 = 0.0
+    pub w2_row_floor: f32 = 0.0
 }
 
 /// Reusable scratchpad for zero-allocation Newton-Schulz matrix orthogonalization.
@@ -307,18 +311,67 @@ pub fn muon_step(
 
             newton_schulz_5(mut sc, ns_r, ns_c, cfg.ns_steps)?
 
-            // Aspect-ratio RMS scaling: sqrt(max(1, out_dim / in_dim))
-            let ratio: f32 = c.to_f32() / r.to_f32()
-            let aspect: f32 = std.f32.sqrt(if ratio > 1.0 { ratio } else { 1.0 })
+            // Moonlight symmetric RMS-matched scaling `c_rms * sqrt(max(r, c))` (Spinor Paper Eq. 8.4)
+            // vs. legacy asymmetric Muon scaling `sqrt(max(1, c / r))`.
+            let aspect: f32 = if cfg.use_moonlight {
+                let max_dim: u64 = if r > c { r } else { c }
+                cfg.moonlight_c_rms * std.f32.sqrt(max_dim.to_f32())
+            } else {
+                let ratio: f32 = c.to_f32() / r.to_f32()
+                std.f32.sqrt(if ratio > 1.0 { ratio } else { 1.0 })
+            }
             let eff_lr: f32 = cfg.lr * aspect
+            let is_wq: bool = store.params[i].name.ends_with(".wq.weight")
+            let is_wk: bool = store.params[i].name.ends_with(".wk.weight")
+            let apply_wd: bool = !(cfg.soft_stiefel_rho0 > 0.0 && (is_wq || is_wk))
+            let wd_mult: f32 = if apply_wd { 1.0 - cfg.lr * cfg.weight_decay } else { 1.0 }
 
             for row in 0..r {
                 for col in 0..c {
                     let idx: u64 = row * c + col
                     let src: u64 = if tall { col * r + row } else { idx }
                     let w: f32 = store.params[i].data.data[idx]
-                    let decayed: f32 = w * (1.0 - cfg.lr * cfg.weight_decay)
-                    store.params[i].data.data[idx] = decayed - eff_lr * sc.x[src]
+                    store.params[i].data.data[idx] = w * wd_mult - eff_lr * sc.x[src]
+                }
+            }
+
+            // Guardrail 1 (Sec. 8.3): Selective Soft-Stiefel conditioning on W_Q only (`rho_0 = 0.002`).
+            if cfg.soft_stiefel_rho0 > 0.0 && is_wq {
+                for row in 0..r {
+                    for col in 0..c {
+                        let idx: u64 = row * c + col
+                        let dst: u64 = if tall { col * r + row } else { idx }
+                        sc.x[dst] = store.params[i].data.data[idx]
+                    }
+                }
+                newton_schulz_5(mut sc, ns_r, ns_c, 6)?
+                let rho: f32 = cfg.soft_stiefel_rho0
+                let keep: f32 = 1.0 - rho
+                for row in 0..r {
+                    for col in 0..c {
+                        let idx: u64 = row * c + col
+                        let src: u64 = if tall { col * r + row } else { idx }
+                        store.params[i].data.data[idx] = keep * store.params[i].data.data[idx] + rho * sc.x[src]
+                    }
+                }
+            }
+
+            // Guardrail 2 (Sec. 8.3): W_2 channel-norm floor (`tau_row = 0.05`) breaks dead-channel saddle!
+            if cfg.w2_row_floor > 0.0 && store.params[i].name.ends_with(".w_down.weight") {
+                for row in 0..r {
+                    let base: u64 = row * c
+                    let sq: f32 = 0.0
+                    for col in 0..c {
+                        let v: f32 = store.params[i].data.data[base + col]
+                        sq += v * v
+                    }
+                    let rn: f32 = std.f32.sqrt(sq)
+                    if rn > 1e-12 && rn < cfg.w2_row_floor {
+                        let rescale: f32 = cfg.w2_row_floor / rn
+                        for col in 0..c {
+                            store.params[i].data.data[base + col] *= rescale
+                        }
+                    }
                 }
             }
         } else {
@@ -462,6 +515,164 @@ pub fn ResidualBlock.forward(
     let normed: Var = b.norm.forward(mut tape, vars, x)?
     let delta: Var = b.ffn.forward(mut tape, vars, normed)?
     tape.add(x, delta)?
+}
+
+/// Activation-Free Pure Bilinear Local Field on `S^{D-1}` (Spinor Paper Sec. 6.2, Eq. 6.6):
+/// `B_loc(s) = W_lin s + (sqrt(D) / 2) * W_down((W_gate s) * (W_up s))`.
+/// Contains ZERO pointwise activations (`silu`, `exp`, `gelu`, `relu`) — complete even/odd parity
+/// decomposition bounded globally by `Spin^+(D, 1)` conformal Mobius saturation!
+@derive(Show)
+pub struct PureBilinear {
+    pub w_lin: Linear
+    pub w_gate: Linear
+    pub w_up: Linear
+    pub w_down: Linear
+    pub quad_scale: f32
+}
+
+pub fn PureBilinear.init(
+    mut store: ParamStore
+    name: str
+    model_axis: str
+    model_dim: u64
+    ff_axis: str
+    ff_dim: u64
+) -> PureBilinear needs { Rng } {
+    let w_lin: Linear = Linear.init(mut store, "${name}.w_lin", model_axis, model_dim, model_axis, model_dim, false)
+    let w_gate: Linear = Linear.init(mut store, "${name}.w_gate", model_axis, model_dim, ff_axis, ff_dim, false)
+    let w_up: Linear = Linear.init(mut store, "${name}.w_up", model_axis, model_dim, ff_axis, ff_dim, false)
+    let w_down: Linear = Linear.init(mut store, "${name}.w_down", ff_axis, ff_dim, model_axis, model_dim, false)
+    // Exact unit-sphere variance match: for s in S^{D-1} (E[s_i^2] = 1/D), ||W_down((W_g s)*(W_u s))||_2 = 1/sqrt(D),
+    // so multiplying by sqrt(D) gives ||even_quad||_2 == 1.0 == ||W_lin s||_2 at initialization!
+    let quad_scale: f32 = std.f32.sqrt(model_dim.to_f32())
+    PureBilinear { w_lin, w_gate, w_up, w_down, quad_scale }
+}
+
+pub fn PureBilinear.forward(
+    pb: PureBilinear
+    mut tape: Tape
+    vars: [Var]
+    s: Var
+) -> Var needs { Compute } fails { TensorError } {
+    let odd_lin: Var = pb.w_lin.forward(mut tape, vars, s)?
+    let g: Var = pb.w_gate.forward(mut tape, vars, s)?
+    let u: Var = pb.w_up.forward(mut tape, vars, s)?
+    let had: Var = tape.mul(g, u)?
+    let even_quad: Var = tape.scale(pb.w_down.forward(mut tape, vars, had)?, pb.quad_scale)?
+    tape.add(odd_lin, even_quad)?
+}
+
+/// Higham's Coupled Newton-Schulz Matrix Inverse Square Root `P ≈ A^{-1/2}` (Spinor Paper Sec. 8.1, Eq. 8.2):
+/// `T_k = 0.5 * (3 I - Z_k Y_k)`, `Y_{k+1} = Y_k T_k`, `Z_{k+1} = T_k Z_k`, `P = (Z_K + Z_K^T) / (2 sqrt(alpha))`
+/// where `alpha = 0.5 * ||A||_F` guarantees `lambda_max(Y_0) <= 2 < 3` (unconditional quadratic convergence!).
+pub fn coupled_newton_schulz_inv_sqrt(a_spd: [f32], d: u64, iters: u64, mut out_p: [f32]) fails { TensorError } {
+    if a_spd.len() != d * d || out_p.len() != d * d || d == 0 {
+        fail TensorError.ShapeMismatch {
+            op: "coupled_newton_schulz_inv_sqrt"
+            expected: "${d}x${d}"
+            got: "a=${a_spd.len()}, out=${out_p.len()}"
+        }
+    }
+    let n: u64 = d * d
+    let frob_sq: f64 = 0.0
+    for i in 0..n {
+        let v: f64 = a_spd[i].to_f64()
+        frob_sq += v * v
+    }
+    let alpha: f64 = 0.5 * std.f64.sqrt(frob_sq) + 1.0e-12
+    let inv_alpha: f64 = 1.0 / alpha
+    let y: Vec<f64> = Vec.with_capacity(n)
+    let z: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 0..n { y.push(a_spd[i].to_f64() * inv_alpha) }
+    for r in 0..d { z[r * d + r] = 1.0 }
+
+    let t_mat: Vec<f64> = Vec.filled(n, 0.0)
+    let y_nxt: Vec<f64> = Vec.filled(n, 0.0)
+    let z_nxt: Vec<f64> = Vec.filled(n, 0.0)
+
+    for step in 0..iters {
+        // T = 0.5 * (3 I - Z @ Y)
+        for r in 0..d {
+            for c in 0..d {
+                let acc: f64 = 0.0
+                for k in 0..d { acc += z[r * d + k] * y[k * d + c] }
+                let diag: f64 = if r == c { 3.0 } else { 0.0 }
+                t_mat[r * d + c] = 0.5 * (diag - acc)
+            }
+        }
+        // Z_{k+1} = T @ Z
+        for r in 0..d {
+            for c in 0..d {
+                let acc: f64 = 0.0
+                for k in 0..d { acc += t_mat[r * d + k] * z[k * d + c] }
+                z_nxt[r * d + c] = acc
+            }
+        }
+        for i in 0..n { z[i] = z_nxt[i] }
+        if step + 1 < iters {
+            // Y_{k+1} = Y @ T
+            for r in 0..d {
+                for c in 0..d {
+                    let acc: f64 = 0.0
+                    for k in 0..d { acc += y[r * d + k] * t_mat[k * d + c] }
+                    y_nxt[r * d + c] = acc
+                }
+            }
+            for i in 0..n { y[i] = y_nxt[i] }
+        }
+    }
+
+    let scale: f64 = 0.5 / std.f64.sqrt(alpha)
+    for r in 0..d {
+        for c in 0..d {
+            out_p[r * d + c] = (scale * (z[r * d + c] + z[c * d + r])).to_f32()
+        }
+    }
+}
+
+/// Exact Riemannian `SO(d)` Retraction for isometric Huginn cycle bridges `Q_cyc in SO(d)` (Eq. 8.5):
+/// Projects Euclidean gradient `G` onto `T_Q SO(d)` via skew-symmetrization `Omega = 0.5 * (G Q^T - Q G^T)`,
+/// steps along the polar tangent direction, and retracts strictly onto `SO(d)` (`det Q == +1`, no reflection flips!).
+pub fn retract_so_step(mut q: [f32], grad: [f32], d: u64, eta_so: f32, mut sc: MuonScratch) needs { Compute } fails { TensorError } {
+    let n: u64 = d * d
+    if q.len() != n || grad.len() != n || d == 0 {
+        fail TensorError.ShapeMismatch { op: "retract_so_step", expected: "${d}x${d}", got: "q=${q.len()}" }
+    }
+    let omega: Vec<f64> = Vec.filled(n, 0.0)
+    for r in 0..d {
+        for c in 0..d {
+            let gqt: f64 = 0.0
+            let qgt: f64 = 0.0
+            for k in 0..d {
+                gqt += grad[r * d + k].to_f64() * q[c * d + k].to_f64()
+                qgt += q[r * d + k].to_f64() * grad[c * d + k].to_f64()
+            }
+            omega[r * d + c] = 0.5 * (gqt - qgt)
+        }
+    }
+    ensure_len(mut sc.x, n)
+    for r in 0..d {
+        for c in 0..d {
+            let acc: f64 = 0.0
+            for k in 0..d { acc += omega[r * d + k] * q[k * d + c].to_f64() }
+            sc.x[r * d + c] = acc.to_f32()
+        }
+    }
+    newton_schulz_5(mut sc, d, d, 5)?
+    for i in 0..n {
+        sc.x[i] = q[i] - eta_so * sc.x[i]
+    }
+    // 6 quintic + 4 exact `(1.875, -1.25, 0.375)` polar retraction steps -> ||Q^T Q - I||_F ~ 1e-6!
+    newton_schulz_5(mut sc, d, d, 6)?
+    for _ in 0..4 {
+        for i in 0..n { sc.a[i] = 0.0 }
+        Compute.matmul_a_bt_add_into(sc.x.view_of()[0..n], sc.x.view_of()[0..n], d, d, d, mut sc.a.slice_mut(0, n))?
+        Compute.matmul_into(sc.a.view_of()[0..n], sc.a.view_of()[0..n], d, d, d, mut sc.aa.slice_mut(0, n))?
+        for i in 0..n { sc.b_mat[i] = -1.25 * sc.a[i] + 0.375 * sc.aa[i] }
+        Compute.matmul_into(sc.b_mat.view_of()[0..n], sc.x.view_of()[0..n], d, d, d, mut sc.x_next.slice_mut(0, n))?
+        for i in 0..n { sc.x[i] = 1.875 * sc.x[i] + sc.x_next[i] }
+    }
+    for i in 0..n { q[i] = sc.x[i] }
 }
 
 /// Compute top-1 classification accuracy in [0.0, 1.0] for `[rows, cols]` logits slice.

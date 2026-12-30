@@ -337,7 +337,7 @@ pub fn infer_work_genre(work_title: str, explicit_genre: str, preserve_linebreak
     .Essay
 }
 
-priv fn text_contains_fold(s: str, needle: str) -> bool {
+pub fn text_contains_fold(s: str, needle: str) -> bool {
     (try { s.find_fold_from(needle, 0)? }).is_ok()
 }
 
@@ -436,11 +436,11 @@ pub fn count_words(text: str) -> u64 {
 
 // --- bsqlite Typed Cell Helpers ---
 
-priv fn ov_text(s: str) -> bsqlite.OwnedVal {
+pub fn ov_text(s: str) -> bsqlite.OwnedVal {
     bsqlite.OwnedVal.Text(std.bytes.of_str(s))
 }
 
-priv fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+pub fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
     let .Some(v) = rs.cell(row, col) else { return "" }
     match v {
         .Text(bs) => (try { std.text.from_utf8_slice(bs.view_of())? }).ok() ?? ""
@@ -450,7 +450,7 @@ priv fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
     }
 }
 
-priv fn cell_bytes(rs: bsqlite.RowSet, row: u64, col: u64) -> [u8] from { rs } {
+pub fn cell_bytes(rs: bsqlite.RowSet, row: u64, col: u64) -> [u8] from { rs } {
     let .Some(v) = rs.cell(row, col) else { return [] }
     match v {
         .Text(bs) => bs.view_of()
@@ -458,7 +458,7 @@ priv fn cell_bytes(rs: bsqlite.RowSet, row: u64, col: u64) -> [u8] from { rs } {
     }
 }
 
-priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+pub fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
     let .Some(v) = rs.cell(row, col) else { return 0 }
     match v {
         .Int(i) => i
@@ -467,7 +467,7 @@ priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
     }
 }
 
-priv fn cell_f64(rs: bsqlite.RowSet, row: u64, col: u64) -> f64 {
+pub fn cell_f64(rs: bsqlite.RowSet, row: u64, col: u64) -> f64 {
     let .Some(v) = rs.cell(row, col) else { return 0.0 }
     match v {
         .Real(f) => f
@@ -476,7 +476,7 @@ priv fn cell_f64(rs: bsqlite.RowSet, row: u64, col: u64) -> f64 {
     }
 }
 
-priv fn cell_blob(rs: bsqlite.RowSet, row: u64, col: u64) -> Vec<u8> {
+pub fn cell_blob(rs: bsqlite.RowSet, row: u64, col: u64) -> Vec<u8> {
     let .Some(v) = rs.cell(row, col) else { return [] }
     match v {
         .Blob(bs) => bs.clone()
@@ -516,7 +516,7 @@ priv fn count_word_fold(text: str, term: str) -> u64 {
     cnt
 }
 
-priv fn map_sql_err(e: bsqlite.Error) -> MindError {
+pub fn map_sql_err(e: bsqlite.Error) -> MindError {
     MindError.Sqlite { msg: bsqlite.error_text(e) }
 }
 
