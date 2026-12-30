@@ -824,3 +824,433 @@ pub fn audit_mind_ihara_zeta_blood(
         status
     }
 }
+
+// --- 4. Multi-Shell Trace-Additive Harder-Narasimhan + Spinor-Thalamus Core Distiller (`me_core_v4`) ---
+
+pub struct CoreV4DistillReport {
+    pub mind_id: str
+    pub total_witnesses: u64
+    pub close_read_pool: u64
+    pub exported_count: u64
+    pub exported_words: u64
+    pub recent_dec_exported: u64
+    pub shells_completed: u64
+    pub thalamus_loss_first: f32
+    pub thalamus_loss_final: f32
+    pub out_dir: str
+    pub review_md: str
+}
+
+priv struct CoreV4Cand {
+    urn: str
+    created_at: str
+    word_count: u64
+    text: str
+    prior_score: f64
+    height: f64
+    sub: VonNeumannSubspace
+}
+
+/// Distill a full personal or historical `.mind` archive (`20k+` passages) into `target_count`
+/// (`e.g. 2,000`) high-signal verbatim Core Markdown files (`out_dir/*.md`) + `review_md`:
+///   1. Pure-Blood Close-Reading Hygiene (`audit_close_reading_passage`): rejects errands,
+///      chatbot echoes, PKM setup noise, and tiny fragments (<35w) with zero AI rewriting.
+///   2. Sovereign Pure-Blood `SpinorGpt` (`MP-2S` Huginn looped BPTT) Sleep-Consolidation Thalamus:
+///      trains a local byte-level Spinor core on clean passages and scores predictive-coding surprise!
+///   3. Poincare-LLB interior depth (`witness_poincare.ball_purity`) + recency lift for newly ingested notes.
+///   4. Exact Trace-Additive Multi-Shell Harder-Narasimhan Subspace Flag Deflation (`O(1)` incremental
+///      orthogonal projection `Tr(P_{F v X} D) - Tr(P_F D) == Tr(P_{X_perp} D)`), rotating to a fresh
+///      orthogonal shell each time `rk(F_shell) >= 0.72` so all `2,000` Core passages remain maximally
+///      non-redundant across every theme and month!
+pub fn distill_core_v4_blood(
+    mind_path: str
+    out_dir: str
+    review_md: str
+    target_count: u64
+    lex: BloodSpinorLexicon
+) -> CoreV4DistillReport needs { std.sys.Fs, std.sys.Clock, Compute } fails { MindError, VonNeumannError, TensorError } {
+    let now_yr: u64 = now_utc_year()
+    let db: bsqlite.Database = bsqlite.Database.open(mind_path) catch {
+        e => fail map_sql_err(e)
+    }
+    let loaded: Result<(str, u64, Vec<(str, str, u64, str, f64, f64)>), bsqlite.Error> = try {
+        let mid: str = mind_path.clone()
+        let mrs: bsqlite.RowSet = db.query("SELECT value FROM meta WHERE key = 'mind_id' LIMIT 1")?
+        if mrs.len() > 0 { mid = cell_str(mrs, 0, 0) }
+        let has_poin_rs: bsqlite.RowSet = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='witness_poincare'")?
+        let has_poin: bool = rs_count_gt0(has_poin_rs)
+        let sql: str = if has_poin {
+            "SELECT w.urn, w.work_title, w.created_at, w.word_count, w.text, w.genre, COALESCE(p.ball_purity, 0.35) FROM witnesses w LEFT JOIN witness_poincare p ON p.witness_id = w.id WHERE w.genre != 'fiction' ORDER BY w.id ASC"
+        } else {
+            "SELECT urn, work_title, created_at, word_count, text, genre, 0.35 FROM witnesses WHERE genre != 'fiction' ORDER BY id ASC"
+        }
+        let rs: bsqlite.RowSet = db.query(sql)?
+        let total_n: u64 = rs.len()
+        let pool: Vec<(str, str, u64, str, f64, f64)> = []
+        for r in 0..total_n {
+            let txt: str = cell_str(rs, r, 4).trim()
+            if txt.is_empty() { continue }
+            let created: str = cell_str(rs, r, 2)
+            let w_genre: str = cell_str(rs, r, 5)
+            let audit: PassageAudit = audit_close_reading_passage(PassageInput {
+                text: txt.clone()
+                genre: if w_genre.is_empty() { "voice_note" } else { move w_genre }
+                work_title: cell_str(rs, r, 1)
+                created_at: created.clone()
+                now_year: now_yr
+                trust_domain: .Private
+            })
+            if audit.disposition != .Core { continue }
+            let wc_i: i64 = cell_i64(rs, r, 3)
+            let wc: u64 = if wc_i > 0 { wc_i.to_u64() } else { count_words(txt) }
+            let bp: f64 = std.f64.clamp(cell_f64(rs, r, 6), 0.05, 0.88)
+            // Boost interior axioms (`1 - bp`) + newly ingested Dec 2026 memos so fresh voice enters Core v4!
+            let rec_bonus: f64 = if created.starts_with("2026-12-28") || created.starts_with("2026-12-29") || created.starts_with("2026-12-30") {
+                4.5
+            } else if created.starts_with("2026-12") {
+                2.0
+            } else {
+                0.0
+            }
+            let pre_sc: f64 = audit.score + 3.5 * (1.0 - bp) + rec_bonus
+            pool.push((cell_str(rs, r, 0), created, wc, txt, pre_sc, bp))
+        }
+        (mid, total_n, move pool)
+    }
+    db.close()
+    let (mind_id, total_witnesses, pool) = match move loaded {
+        .Ok(t) => move t
+        .Err(e) => fail map_sql_err(e)
+    }
+    if pool.is_empty() {
+        fail .EmptyArchive { path: mind_path.clone() }
+    }
+    let close_read_pool: u64 = pool.len()
+
+    // Sort close-read pool and keep top `max(target_count * 2, 3600)` candidates for Spinor + HN Subspace filtration
+    pool.sort_by { a, b =>
+        if a.4 > b.4 { .Less }
+        else if a.4 < b.4 { .Greater }
+        else { .Equal }
+    }
+    let cap_pool: u64 = std.num.max(target_count * 2, 3600)
+    let n_cand: u64 = if pool.len() > cap_pool { cap_pool } else { pool.len() }
+
+    // Train a sovereign Pure-Blood `SpinorGpt` Sleep-Thalamus on 64 stratified passages from the candidate pool
+    // to score predictive-coding surprise!
+    let sample_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24576)
+    let stride_s: u64 = if n_cand > 64 { n_cand / 64 } else { 1 }
+    let s_idx: u64 = 0
+    let s_cnt: u64 = 0
+    while s_idx < n_cand && s_cnt < 64 {
+        if s_cnt > 0 { sample_buf.push_str("\n\n") }
+        let clip_end: u64 = if pool[s_idx].3.len() > 360 { pool[s_idx].3.floor_char_boundary(360) } else { pool[s_idx].3.len() }
+        sample_buf.push_str(pool[s_idx].3[0..clip_end])
+        s_idx += stride_s
+        s_cnt += 1
+    }
+    let sample_txt: str = sample_buf.to_str() catch { std.Malformed { .. } => pool[0].3.clone() }
+    let tok: CharTokenizer = CharTokenizer.from_text(sample_txt)
+    let all_ids: Vec<u64> = tok.encode(sample_txt)
+    let ctx: u64 = if all_ids.len() > 34 { 32 } else { if all_ids.len() > 4 { all_ids.len() - 2 } else { 2 } }
+    let sp_cfg: SpinorConfig = SpinorConfig {
+        vocab_size: tok.vocab_size
+        model_dim: 24
+        n_heads: 4
+        n_kv_heads: 2
+        n_nope_heads: 2
+        ff_dim: 48
+        n_core_layers: 1
+        use_prelude: true
+        default_loops: 2
+        engram_slots: 64
+        mixer: .EwaldSurpriseGdn2 { r_ew: 8 }
+        chiral_pair: true
+        use_jepa: false
+    }
+    let (sp_store, sp_model, th_l0, th_l1) = provide { Rng.Seeded(2026) } {
+        let st: ParamStore = ParamStore.new()
+        let md: SpinorGpt = SpinorGpt.init(mut st, sp_cfg)
+        let tp: Tape = Tape.with_capacity(768, 262144)
+        let vs: Vec<Var> = Vec.with_capacity(st.params.len())
+        let mp_st: Mp2sState = Mp2sState.new(st, 64)
+        let inp: Vec<u64> = Vec.with_capacity(ctx)
+        let tgt: Vec<u64> = Vec.with_capacity(ctx)
+        let max_st: u64 = if all_ids.len() > ctx + 1 { all_ids.len() - ctx - 1 } else { 1 }
+        let l0: f32 = 0.0
+        let l1: f32 = 0.0
+        for step in 1..=40 {
+            let st_pos: u64 = Rng.below(max_st)
+            inp.clear()
+            tgt.clear()
+            for k in 0..ctx {
+                inp.push(all_ids[st_pos + k])
+                tgt.push(all_ids[st_pos + k + 1])
+            }
+            tp.reset()
+            st.bind_all_into(mut tp, mut vs)
+            let (lv, _sf) = md.forward_huginn(mut tp, vs, inp, step % 2, 2)?
+            let ce: Var = tp.cross_entropy(lv, tgt)?
+            tp.backward(ce)?
+            let _ = mp2s_step(mut st, tp, vs, Mp2sConfig { lr: 0.014, c_rms: 0.45 }, mut mp_st)?
+            let cv: f32 = tp.scalar_val(ce)?
+            if step == 1 { l0 = cv }
+            if step == 40 { l1 = cv }
+        }
+        (move st, move md, l0, l1)
+    }
+
+    // Score each candidate's Spinor surprise + encode its rank-4 VonNeumannSubspace & Evidence Divisor `D`
+    let dim: u64 = lex.dim
+    let div_w: Vec<f64> = Vec.filled(dim, 0.0)
+    let cands: Vec<CoreV4Cand> = Vec.with_capacity(n_cand)
+    let eval_tp: Tape = Tape.with_capacity(512, 131072)
+    let eval_vs: Vec<Var> = Vec.with_capacity(sp_store.params.len())
+    let p_inp: Vec<u64> = []
+    let p_tgt: Vec<u64> = []
+
+    for i in 0..n_cand {
+        let tx: str = pool[i].3.clone()
+        let sub: VonNeumannSubspace = encode_text_von_neumann_subspace(lex, tx, 4, 1, 0.022)?
+        for j in 0..sub.rank_k {
+            let jb: u64 = j * dim
+            for d in 0..dim {
+                let bv: f64 = sub.basis[jb + d]
+                div_w[d] += bv * bv
+            }
+        }
+
+        // Measure opening 28-byte predictive-coding surprise under the trained SpinorGpt Thalamus!
+        let pids: Vec<u64> = tok.encode(tx)
+        let surp: f64 = if pids.len() >= 10 {
+            let plen: u64 = if pids.len() > 29 { 28 } else { pids.len() - 1 }
+            p_inp.clear()
+            p_tgt.clear()
+            for k in 0..plen {
+                p_inp.push(pids[k])
+                p_tgt.push(pids[k + 1])
+            }
+            eval_tp.reset()
+            sp_store.bind_all_into(mut eval_tp, mut eval_vs)
+            let lv: Var = sp_model.forward(mut eval_tp, eval_vs, p_inp, 2)?
+            let ce_v: Var = eval_tp.cross_entropy(lv, p_tgt)?
+            std.f64.clamp(eval_tp.scalar_val(ce_v)?.to_f64(), 0.5, 5.5)
+        } else {
+            2.5
+        }
+
+        let prior_norm: f64 = 0.045 * pool[i].4 + 0.065 * surp
+        cands.push(CoreV4Cand {
+            urn: pool[i].0.clone()
+            created_at: pool[i].1.clone()
+            word_count: pool[i].2
+            text: move tx
+            prior_score: prior_norm
+            height: sub.height
+            sub: move sub
+        })
+    }
+
+    let max_dw: f64 = 1.0e-12
+    for d in 0..dim {
+        if div_w[d] > max_dw { max_dw = div_w[d] }
+    }
+    let scale_dw: f64 = 4.0 / max_dw
+    for d in 0..dim { div_w[d] *= scale_dw }
+
+    // Incremental Trace-Additive Multi-Shell Harder-Narasimhan Subspace Flag Selection!
+    // Maintains each candidate's current residual basis `res_basis[i]` orthogonal to the active shell flag `Q_shell`.
+    let max_r: u64 = 4
+    let res_buf: Vec<f64> = Vec.filled(n_cand * max_r * dim, 0.0)
+    let res_ranks: Vec<u64> = Vec.filled(n_cand, 0)
+    let used: Vec<bool> = Vec.filled(n_cand, false)
+    reset_shell_residuals(cands.view_of(), used.view_of(), mut res_buf.slice_mut(0, res_buf.len()), mut res_ranks.slice_mut(0, n_cand), dim)
+
+    let target_n: u64 = if target_count < n_cand { target_count } else { n_cand }
+    let selected_indices: Vec<(u64, u64, f64, f64)> = Vec.with_capacity(target_n) // (cand_idx, shell_id, slope, exc)
+    let shell_id: u64 = 1
+    let shell_dim_used: u64 = 0
+    let win_vecs: Vec<f64> = Vec.filled(max_r * dim, 0.0)
+
+    while selected_indices.len() < target_n {
+        if shell_dim_used >= 188 {
+            shell_id += 1
+            shell_dim_used = 0
+            reset_shell_residuals(cands.view_of(), used.view_of(), mut res_buf.slice_mut(0, res_buf.len()), mut res_ranks.slice_mut(0, n_cand), dim)
+        }
+
+        let best_i: Option<u64> = .None
+        let best_slope: f64 = std.f64.NEG_INFINITY
+        let best_exc: f64 = 0.0
+
+        for i in 0..n_cand {
+            if used[i] || res_ranks[i] == 0 { continue }
+            let rk_i: u64 = res_ranks[i]
+            let base_i: u64 = i * max_r * dim
+            let norm_sq_sum: f64 = 0.0
+            let d_vol_sum: f64 = 0.0
+            for a in 0..rk_i {
+                let row_off: u64 = base_i + a * dim
+                for d in 0..dim {
+                    let v: f64 = res_buf[row_off + d]
+                    let v2: f64 = v * v
+                    norm_sq_sum += v2
+                    d_vol_sum += v2 * div_w[d]
+                }
+            }
+            let exc_i: f64 = norm_sq_sum / dim.to_f64()
+            if exc_i < 0.0025 { continue }
+            let d_vol: f64 = d_vol_sum / dim.to_f64()
+            let slope: f64 = (d_vol - cands[i].height + cands[i].prior_score) / (exc_i + 0.04)
+            if slope > best_slope {
+                best_slope = slope
+                best_i = .Some(i)
+                best_exc = exc_i
+            }
+        }
+
+        let .Some(win) = best_i else {
+            if shell_dim_used > 0 {
+                shell_id += 1
+                shell_dim_used = 0
+                reset_shell_residuals(cands.view_of(), used.view_of(), mut res_buf.slice_mut(0, res_buf.len()), mut res_ranks.slice_mut(0, n_cand), dim)
+                continue
+            } else {
+                break
+            }
+        }
+
+        used[win] = true
+        selected_indices.push((win, shell_id, best_slope, best_exc))
+
+        // Orthonormalize winner's residual rows `{q_0, ..., q_{m-1}}` and deflate all remaining candidates in this shell!
+        let w_rk: u64 = res_ranks[win]
+        let w_base: u64 = win * max_r * dim
+        let added_q: u64 = 0
+        for a in 0..w_rk {
+            let src_off: u64 = w_base + a * dim
+            let dst_off: u64 = added_q * dim
+            for d in 0..dim { win_vecs[dst_off + d] = res_buf[src_off + d] }
+            for prev in 0..added_q {
+                let p_off: u64 = prev * dim
+                let dot: f64 = 0.0
+                for d in 0..dim { dot += win_vecs[dst_off + d] * win_vecs[p_off + d] }
+                for d in 0..dim { win_vecs[dst_off + d] -= dot * win_vecs[p_off + d] }
+            }
+            let nsq: f64 = 0.0
+            for d in 0..dim { nsq += win_vecs[dst_off + d] * win_vecs[dst_off + d] }
+            if nsq > 1.0e-8 {
+                let inv_n: f64 = 1.0 / std.f64.sqrt(nsq)
+                for d in 0..dim { win_vecs[dst_off + d] *= inv_n }
+                added_q += 1
+            }
+        }
+        res_ranks[win] = 0
+        shell_dim_used += added_q
+
+        if added_q > 0 && shell_dim_used < 188 {
+            for i in 0..n_cand {
+                if used[i] || res_ranks[i] == 0 { continue }
+                let rk_i: u64 = res_ranks[i]
+                let base_i: u64 = i * max_r * dim
+                for a in 0..rk_i {
+                    let r_off: u64 = base_i + a * dim
+                    for q in 0..added_q {
+                        let q_off: u64 = q * dim
+                        let dot: f64 = 0.0
+                        for d in 0..dim { dot += res_buf[r_off + d] * win_vecs[q_off + d] }
+                        if std.f64.abs(dot) > 1.0e-12 {
+                            for d in 0..dim { res_buf[r_off + d] -= dot * win_vecs[q_off + d] }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Write clean dated verbatim Markdown files + review sheet!
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "could not mkdir $out_dir" }
+    }
+    let rev: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+    rev.push_str("# Harder-Narasimhan Subspace + Spinor-Thalamus Core v4 Review Sheet\n\n")
+    rev.push_str("- **Source Archive:** `$mind_id` (`$total_witnesses` total passages -> `$close_read_pool` close-read pool)\n")
+    rev.push_str("- **Pure-Blood `SpinorGpt` Sleep-Thalamus:** NLL `${fmt_fixed4(th_l0)}` -> `${fmt_fixed4(th_l1)}`\n")
+    rev.push_str("- **Orthogonal Subspace Shells Completed:** `$shell_id` (`${selected_indices.len()}` verbatim passages selected, 0 words AI-rewritten)\n\n")
+
+    let exported_words: u64 = 0
+    let recent_dec: u64 = 0
+    for idx in 0..selected_indices.len() {
+        let ci: u64 = selected_indices[idx].0
+        let sh: u64 = selected_indices[idx].1
+        let sl: f64 = selected_indices[idx].2
+        let ex: f64 = selected_indices[idx].3
+        let c_ref: view CoreV4Cand = cands[ci]
+        exported_words += c_ref.word_count
+        if c_ref.created_at.starts_with("2026-12-28") || c_ref.created_at.starts_with("2026-12-29") || c_ref.created_at.starts_with("2026-12-30") {
+            recent_dec += 1
+        }
+        let d_tag: str = if c_ref.created_at.len() >= 10 { c_ref.created_at[0..10].clone() } else { "2026-01-01" }
+        let num_s: str = fmt_pad4(idx + 1)
+        let sh_s: str = fmt_pad2(sh)
+        let fname: str = std.path.join(out_dir, "${d_tag}_hn_s${sh_s}_${num_s}.md")
+        let body: str = "${c_ref.text}\n"
+        std.sys.Fs.write_atomic(fname, std.bytes.of_str(body).view_of()) catch {
+            std.sys.IoError { .. } => fail MindError.Io { msg: "could not write $fname" }
+        }
+        if idx < 120 {
+            let p_end: u64 = if c_ref.text.len() > 220 { c_ref.text.floor_char_boundary(220) } else { c_ref.text.len() }
+            rev.push_str("- **[#$num_s · Shell $sh_s · ${d_tag} · slope=${fmt_fixed2(sl)} · exc=${fmt_fixed4(ex.to_f32())}]** (`${c_ref.urn}`): ${c_ref.text[0..p_end]}...\n")
+        }
+    }
+    let rev_bytes: Vec<u8> = std.bytes.Bytes.into_vec(move rev)
+    std.sys.Fs.write_atomic(review_md, rev_bytes.view_of()) catch {
+        std.sys.IoError { .. } => fail MindError.Io { msg: "could not write $review_md" }
+    }
+
+    CoreV4DistillReport {
+        mind_id
+        total_witnesses
+        close_read_pool
+        exported_count: selected_indices.len()
+        exported_words
+        recent_dec_exported: recent_dec
+        shells_completed: shell_id
+        thalamus_loss_first: th_l0
+        thalamus_loss_final: th_l1
+        out_dir: out_dir.clone()
+        review_md: review_md.clone()
+    }
+}
+
+priv fn reset_shell_residuals(
+    cands_ref: [CoreV4Cand]
+    used_ref: [bool]
+    mut rb: [f64]
+    mut rr: [u64]
+    d_len: u64
+) {
+    for idx in 0..cands_ref.len {
+        if used_ref[idx] {
+            rr[idx] = 0
+            continue
+        }
+        let rk: u64 = cands_ref[idx].sub.rank_k
+        rr[idx] = rk
+        let dst_base: u64 = idx * 4 * d_len
+        for j in 0..(rk * d_len) {
+            rb[dst_base + j] = cands_ref[idx].sub.basis[j]
+        }
+    }
+}
+
+priv fn fmt_pad2(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv fn fmt_pad4(n: u64) -> str {
+    if n < 10 { "000$n" }
+    else if n < 100 { "00$n" }
+    else if n < 1000 { "0$n" }
+    else { "$n" }
+}

@@ -181,11 +181,13 @@ def route_desk_roundtable(
         (seating true dialectical pairs instead of redundant colinear echoes!).
       - Falls back cleanly to `route_across_minds_zero_ram` otherwise.
     """
-    # Exclude raw archive duplicates (`me` when `me_core_v3` exists; `bible` reference when `bible_wisdom` exists)
-    # so Roundtable never seats two editions of the same mind or raw noise over distilled Core!
+    # Exclude raw archive duplicates (`me` or older `me_core_*` when newest `me_core_*` exists;
+    # `bible` reference when `bible_wisdom` exists) so Roundtable seats only your sharpest Core!
+    me_cores = sorted(k for k in minds.keys() if k.startswith("me_core"))
+    active_me_core = me_cores[-1] if me_cores else None
     candidate_ids = [
         mid for mid in minds.keys()
-        if not (mid == "me" and "me_core_v3" in minds)
+        if not (active_me_core and (mid == "me" or (mid.startswith("me_core") and mid != active_me_core)))
         and not (mid == "bible" and "bible_wisdom" in minds)
     ]
     if len(candidate_ids) < 2:

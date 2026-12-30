@@ -316,6 +316,7 @@ pub fn map_proj_stem_to_gguf(stem_in: str) -> Option<str> {
 priv const GGUF_TYPE_STRING: u32 = 8u32
 priv const GGUF_TYPE_FLOAT32: u32 = 6u32
 priv const GGML_TYPE_F32: u32 = 0u32
+priv const GGML_TYPE_F16: u32 = 1u32
 priv const GGUF_ALIGNMENT: u64 = 32
 
 priv fn gguf_push_str(mut b: std.bytes.Bytes, s: str) {
@@ -430,4 +431,177 @@ pub fn encode_gguf_v3_lora(
     }
 
     std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Convert IEEE-754 `f32` to IEEE-754 half-precision `f16` bits (`u16`).
+priv fn f32_to_f16_bits(val: f32) -> u16 {
+    let bits: u32 = std.f32.to_bits(val)
+    let sign: u32 = (bits >> 16u32) & 0x8000u32
+    let exp: i64 = ((bits >> 23u32) & 0xFFu32).to_i64() - 127 + 15
+    let mant: u32 = bits & 0x007FFFFFu32
+    if exp <= 0 {
+        if exp < -10 { return sign.to_u16() }
+        let sub_m: u32 = (mant | 0x00800000u32) >> (1 - exp + 13).to_u32()
+        return (sign | sub_m).to_u16()
+    }
+    if exp >= 31 {
+        return (sign | 0x7C00u32).to_u16()
+    }
+    let rounded: u32 = (mant + 0x00001000u32) >> 13u32
+    if rounded >= 0x0400u32 {
+        let next_exp: i64 = exp + 1
+        if next_exp >= 31 { return (sign | 0x7C00u32).to_u16() }
+        return (sign | (next_exp.to_u32() << 10u32)).to_u16()
+    }
+    (sign | (exp.to_u32() << 10u32) | rounded).to_u16()
+}
+
+pub struct BakedGgufReport {
+    pub tensor_count: u64
+    pub rank: u64
+    pub lora_alpha: f32
+    pub bytes_written: u64
+    pub out_path: str
+}
+
+/// Zero-Python Native Pure-Blood MLX / Spinor-LoRA (`adapters.safetensors` + `adapter_config.json`)
+/// -> `llama.cpp` F16 GGUF v3 LoRA Baker (`31.5 MB` @ `r=8` across 36 Qwen3-4B layers)!
+pub fn bake_mlx_dir_to_gguf_blood(
+    mlx_dir: str
+    out_gguf: str
+    arch: str
+) -> BakedGgufReport needs { std.sys.Fs } fails { SpinorLoraError, PeftMlxError } {
+    let st_path: str = std.path.join(mlx_dir, "adapters.safetensors")
+    let cfg_path: str = std.path.join(mlx_dir, "adapter_config.json")
+    let st_bytes: Vec<u8> = std.sys.Fs.read(st_path) catch {
+        std.sys.IoError { .. } => fail SpinorLoraError.Io { msg: "missing $st_path" }
+    }
+    let cfg_raw: str = std.sys.Fs.read_text(cfg_path) catch {
+        std.sys.IoError { .. } => "{}"
+        std.Malformed { .. } => "{}"
+    }
+
+    let rank_cfg: u64 = 8
+    let scale_cfg: f64 = 2.0
+    if cfg_raw.len() > 2 {
+        let cur: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(cfg_raw).view_of())
+        let lp_opt: Option<std.json.Cursor> = (try { cur.field("lora_parameters")? }).ok()
+        let src_cur: std.json.Cursor = if lp_opt is .Some(lp) { lp } else { cur }
+        if (try { src_cur.field("rank")?.as_u64()? }).ok() is .Some(rv) { rank_cfg = rv }
+        if (try { src_cur.field("scale")?.as_f64()? }).ok() is .Some(sv) { scale_cfg = sv }
+    }
+
+    let raw_tensors: Vec<RawStTensor> = parse_raw_safetensors(st_bytes.view_of())?
+    // Collect `(gguf_name, ne0, ne1, f16_bytes)`
+    let prepared: Vec<(str, u64, u64, Vec<u8>)> = []
+    let detected_rank: u64 = rank_cfg
+
+    for t in raw_tensors {
+        let suffix: str = if t.name.ends_with(".lora_a") {
+            ".lora_a"
+        } else if t.name.ends_with(".lora_b") {
+            ".lora_b"
+        } else {
+            continue
+        }
+        let stem: str = t.name[0..(t.name.len() - suffix.len())].clone()
+        let .Some(gguf_base) = map_proj_stem_to_gguf(stem) else { continue }
+        if t.shape.len() != 2 {
+            fail SpinorLoraError.DimensionMismatch { msg: "expected 2D LoRA tensor for ${t.name}" }
+        }
+        // MLX shape: `lora_a` is `[d_in, r]`, `lora_b` is `[r, d_out]`.
+        // Transposing 2D row-major `[rows, cols] -> [cols, rows]` puts `lora_a` in `[r, d_in]` (`ne0=d_in, ne1=r`)
+        // and `lora_b` in `[d_out, r]` (`ne0=r, ne1=d_out`), bit-exact for GGML!
+        let rows: u64 = t.shape[0]
+        let cols: u64 = t.shape[1]
+        if suffix == ".lora_a" { detected_rank = cols }
+        let f16_payload: Vec<u8> = if t.dtype == "F16" {
+            transpose_2d_raw(t.data.view_of(), rows, cols, 2)?
+        } else if t.dtype == "F32" {
+            let tr_f32: Vec<u8> = transpose_2d_raw(t.data.view_of(), rows, cols, 4)?
+            let n_el: u64 = rows * cols
+            let b16: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n_el * 2)
+            for idx in 0..n_el {
+                let u32_b: u32 = std.bytes.load_u32_le(tr_f32.view_of(), idx * 4)
+                let fv: f32 = std.f32.from_bits(u32_b)
+                b16.push_u16_le(f32_to_f16_bits(fv))
+            }
+            std.bytes.Bytes.into_vec(move b16)
+        } else if t.dtype == "BF16" {
+            let tr_bf16: Vec<u8> = transpose_2d_raw(t.data.view_of(), rows, cols, 2)?
+            let n_el: u64 = rows * cols
+            let b16: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n_el * 2)
+            for idx in 0..n_el {
+                let bf: u32 = std.bytes.load_u16_le(tr_bf16.view_of(), idx * 2).to_u32() << 16u32
+                let fv: f32 = std.f32.from_bits(bf)
+                b16.push_u16_le(f32_to_f16_bits(fv))
+            }
+            std.bytes.Bytes.into_vec(move b16)
+        } else {
+            fail SpinorLoraError.UnsupportedKey { key: "${t.name}:${t.dtype}" }
+        }
+        // Transposed matrix has `t_rows = cols`, `t_cols = rows`, so GGML `ne0 = rows, ne1 = cols`!
+        prepared.push(("${gguf_base}${suffix}", rows, cols, move f16_payload))
+    }
+
+    if prepared.is_empty() {
+        fail SpinorLoraError.DimensionMismatch { msg: "no Qwen/Llama LoRA tensors found in $st_path" }
+    }
+    prepared.sort_by { a, b =>
+        if a.0 < b.0 { .Less }
+        else if a.0 > b.0 { .Greater }
+        else { .Equal }
+    }
+
+    let eff_alpha: f32 = (scale_cfg * detected_rank.to_f64()).to_f32()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(33_600_000)
+    buf.push_bytes(['G', 'G', 'U', 'F'])
+    buf.push_u32_le(3u32)
+    buf.push_u64_le(prepared.len())
+    buf.push_u64_le(4)
+    gguf_push_kv_str(mut buf, "general.architecture", arch)
+    gguf_push_kv_str(mut buf, "general.type", "adapter")
+    gguf_push_kv_str(mut buf, "adapter.type", "lora")
+    gguf_push_kv_f32(mut buf, "adapter.lora.alpha", eff_alpha)
+
+    let data_off: u64 = 0
+    let offs: Vec<u64> = Vec.with_capacity(prepared.len())
+    for i in 0..prepared.len() {
+        let aligned: u64 = gguf_align_offset(data_off)
+        offs.push(aligned)
+        gguf_push_str(mut buf, prepared[i].0)
+        buf.push_u32_le(2u32)
+        buf.push_u64_le(prepared[i].1)
+        buf.push_u64_le(prepared[i].2)
+        buf.push_u32_le(GGML_TYPE_F16)
+        buf.push_u64_le(aligned)
+        data_off = aligned + prepared[i].3.len()
+    }
+
+    let data_start: u64 = gguf_align_offset(buf.len())
+    let pad_hdr: u64 = data_start - buf.len()
+    for _ in 0..pad_hdr { buf.push_byte(0u8) }
+
+    let written_data: u64 = 0
+    for i in 0..prepared.len() {
+        while written_data < offs[i] {
+            buf.push_byte(0u8)
+            written_data += 1
+        }
+        buf.push_bytes(prepared[i].3.view_of())
+        written_data += prepared[i].3.len()
+    }
+
+    let raw_out: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
+    let n_bytes: u64 = raw_out.len()
+    std.sys.Fs.write_atomic(out_gguf, raw_out.view_of()) catch {
+        std.sys.IoError { .. } => fail SpinorLoraError.Io { msg: "could not write $out_gguf" }
+    }
+    BakedGgufReport {
+        tensor_count: prepared.len()
+        rank: detected_rank
+        lora_alpha: eff_alpha
+        bytes_written: n_bytes
+        out_path: out_gguf.clone()
+    }
 }
