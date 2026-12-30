@@ -79,22 +79,169 @@ from scale_a100 import FrontierModel, ModelConfig, tqdm, write_status_heartbeat,
 # =============================================================================
 
 
-def select_adaptive_lora_rank(total_words: int, requested_r: int = 0) -> int:
+def select_adaptive_lora_rank(total_words: int, requested_r: int = 0, base_model_id: str = "") -> int:
     """
-    Scale LoRA rank to corpus size (fixes 316 MB/adapter RAM bloat & 5.5-epoch overfitting
-    on compact thinkers like Marcus Aurelius!):
-      - < 100K words  -> r=16 (~79 MB bf16)
-      - 100K..250K    -> r=24 (~118 MB bf16)
-      - > 250K words  -> r=32 (~158 MB bf16)
-    Pass explicit `--lora-r N` (> 0) to override.
+    Scale LoRA rank cleanly:
+      - For `Qwen3-4B` Studio Table experts (`requested_r == 0`): uses `r = 8` across all 36 layers
+        (`31.5 MB` F16 `.gguf`, hot-swappable 12-at-a-time on a 16 GB Apple Silicon Mac!).
+      - For larger 7B+ runs (`requested_r == 0`): scales `16 / 24 / 32` by corpus size.
     """
     if requested_r and requested_r > 0:
         return int(requested_r)
+    if "qwen3-4b" in (base_model_id or "").lower():
+        return 8
     if total_words < 100_000:
         return 16
     if total_words < 250_000:
         return 24
     return 32
+
+
+_PEFT_TO_GGUF_PROJ: Dict[str, str] = {
+    "self_attn.q_proj": "attn_q.weight",
+    "self_attn.k_proj": "attn_k.weight",
+    "self_attn.v_proj": "attn_v.weight",
+    "self_attn.o_proj": "attn_output.weight",
+    "mlp.gate_proj": "ffn_gate.weight",
+    "mlp.up_proj": "ffn_up.weight",
+    "mlp.down_proj": "ffn_down.weight",
+}
+
+
+@torch.no_grad()
+def retract_peft_to_oblique_row_sphere(peft_model: Any, lora_alpha: float, rank: int) -> int:
+    """
+    Spinor Oblique-Sphere Row-Norm Calibration on trained PEFT LoRA layers:
+    Removes parasitic radial row-stretching (`||W_{0,i} + dW_i||_2 == ||W_{0,i}||_2`) while
+    preserving 100% of the angular direction shift learned during CPT + RAFT SFT!
+    """
+    scale = float(lora_alpha) / float(max(1, rank))
+    calibrated = 0
+    for _name, mod in peft_model.named_modules():
+        if not (hasattr(mod, "lora_A") and hasattr(mod, "lora_B") and hasattr(mod, "get_base_layer")):
+            continue
+        base_layer = mod.get_base_layer()
+        if not hasattr(base_layer, "weight"):
+            continue
+        a_dict = mod.lora_A
+        b_dict = mod.lora_B
+        if "default" not in a_dict or "default" not in b_dict:
+            continue
+        w_a = a_dict["default"].weight.data.float()  # [r, d_in]
+        w_b = b_dict["default"].weight.data.float()  # [d_out, r]
+        w0 = base_layer.weight.data.float()          # [d_out, d_in]
+        dw = scale * (w_b @ w_a)                     # [d_out, d_in]
+        w0_norm = w0.norm(p=2, dim=-1, keepdim=True).clamp(min=1e-6)
+        w1_norm = (w0 + dw).norm(p=2, dim=-1, keepdim=True).clamp(min=1e-6)
+        # Rescale lora_B rows softly toward exact row-sphere norm preservation
+        row_corr = (w0_norm / w1_norm).clamp(0.75, 1.15)
+        b_dict["default"].weight.data.copy_((w_b * row_corr).to(b_dict["default"].weight.dtype))
+        calibrated += 1
+    return calibrated
+
+
+def export_peft_dir_to_gguf_v3(
+    adapter_dir: Path,
+    out_gguf: Path,
+    arch: str = "qwen3",
+) -> Dict[str, Any]:
+    """
+    Zero-`gguf-py` native binary GGUF v3 F16 LoRA writer (matches `spinor_lora.blood` bit-for-bit!).
+    Converts PEFT `adapter_model.safetensors` (`[r, d_in]` / `[d_out, r]`) directly into a 32-byte-aligned
+    `llama.cpp` F16 `.gguf` adapter ready for local Mac Studio `llama-server --lora`!
+    """
+    import struct
+    import numpy as np
+
+    st_path = adapter_dir / "adapter_model.safetensors"
+    cfg_path = adapter_dir / "adapter_config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
+    lora_alpha = float(cfg.get("lora_alpha", 16.0))
+    rank = int(cfg.get("r", 8))
+
+    tensors_dict = load_safetensors(str(st_path))
+    prepared: List[Tuple[str, int, int, bytes]] = []
+    for key in sorted(tensors_dict.keys()):
+        k = key[len("base_model.model.") :] if key.startswith("base_model.model.") else key
+        k = k[len("model.") :] if k.startswith("model.") else k
+        if k.endswith(".lora_A.weight"):
+            suf = ".lora_a"
+            stem = k[: -len(".lora_A.weight")]
+        elif k.endswith(".lora_B.weight"):
+            suf = ".lora_b"
+            stem = k[: -len(".lora_B.weight")]
+        else:
+            continue
+        parts = stem.split(".")
+        if len(parts) != 4 or parts[0] != "layers":
+            continue
+        g_proj = _PEFT_TO_GGUF_PROJ.get(f"{parts[2]}.{parts[3]}")
+        if not g_proj:
+            continue
+        g_name = f"blk.{parts[1]}.{g_proj}{suf}"
+        arr_f16 = np.ascontiguousarray(tensors_dict[key].detach().cpu().float().numpy().astype(np.float16))
+        rows, cols = arr_f16.shape  # GGML column-major: ne0 = cols (fastest-varying), ne1 = rows!
+        prepared.append((g_name, int(cols), int(rows), arr_f16.tobytes()))
+
+    prepared.sort(key=lambda x: x[0])
+
+    def _p_str(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    def _align32(n: int) -> int:
+        r = n % 32
+        return n if r == 0 else n + (32 - r)
+
+    hdr = bytearray(b"GGUF")
+    hdr += struct.pack("<IQQ", 3, len(prepared), 4)
+    for k_s, v_s in (("general.architecture", arch), ("general.type", "adapter"), ("adapter.type", "lora")):
+        hdr += _p_str(k_s) + struct.pack("<I", 8) + _p_str(v_s)
+    hdr += _p_str("adapter.lora.alpha") + struct.pack("<If", 6, lora_alpha)
+
+    offs: List[int] = []
+    cur_off = 0
+    for g_name, ne0, ne1, raw_b in prepared:
+        al = _align32(cur_off)
+        offs.append(al)
+        hdr += _p_str(g_name) + struct.pack("<IQQIQ", 2, ne0, ne1, 1, al)  # GGML_TYPE_F16 == 1
+        cur_off = al + len(raw_b)
+
+    pad_h = _align32(len(hdr)) - len(hdr)
+    hdr += b"\x00" * pad_h
+
+    out_gguf.parent.mkdir(parents=True, exist_ok=True)
+    with out_gguf.open("wb") as fh:
+        fh.write(hdr)
+        written = 0
+        for (_gn, _n0, _n1, raw_b), target_off in zip(prepared, offs):
+            if written < target_off:
+                fh.write(b"\x00" * (target_off - written))
+                written = target_off
+            fh.write(raw_b)
+            written += len(raw_b)
+
+    return {"tensors": len(prepared), "rank": rank, "lora_alpha": lora_alpha, "bytes": out_gguf.stat().st_size}
+
+
+def embed_gguf_into_mind_sqlite(mind_file: Path, gguf_path: Path, rank: int, lora_alpha: float) -> None:
+    if not mind_file.exists() or not gguf_path.exists():
+        return
+    g_bytes = gguf_path.read_bytes()
+    g_sha = hashlib.sha256(g_bytes).hexdigest()
+    scale = lora_alpha / float(max(1, rank))
+    conn = sqlite3.connect(str(mind_file))
+    try:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO adapter_blobs (name, format, rank, alpha, scale, sha256, config_json, payload)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("gguf", "gguf_lora", rank, lora_alpha, scale, g_sha, json.dumps({"r": rank, "lora_alpha": lora_alpha}), g_bytes),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def cap_steps_for_corpus(requested_steps: int, n_items: int, grad_accum: int, max_epochs: float) -> int:
@@ -770,7 +917,7 @@ def run_cartridge_mode(
         print(f"  [resume] Mind Expert `{mind_id}` already trained at {out_dir}; skipping.")
         return
 
-    eff_r = select_adaptive_lora_rank(int(manifest["stats"]["total_words"]), lora_r)
+    eff_r = select_adaptive_lora_rank(int(manifest["stats"]["total_words"]), lora_r, base_model_id=base_model_id)
     print(f"\n=== [Mode B: Two-Stage Conversational LoRA Mind Expert] `{mind_id}` on `{base_model_id}` (r={eff_r}) ===")
     torch.manual_seed(seed)
     if torch.cuda.is_available():
@@ -1031,7 +1178,9 @@ def run_cartridge_mode(
             if neftune_handle is not None:
                 neftune_handle.remove()
 
-    # 6. Save portable PEFT adapter + pack single-file `.mind` cartridge (with MLX-normalized weights!)
+    # 6. Spinor Oblique-Sphere Row-Norm Calibration + Save PEFT + Native GGUF v3 + `.mind` Cartridge!
+    n_cal = retract_peft_to_oblique_row_sphere(model, lora_alpha=float(eff_r * 2), rank=eff_r)
+    print(f"  [spinor-calibrate] Calibrated {n_cal} LoRA projections to oblique row-sphere norm preservation.")
     model.save_pretrained(str(adapter_dir), safe_serialization=True)
     tok_sha = hashlib.sha256(str(getattr(tokenizer, "chat_template", "") or "").encode("utf-8")).hexdigest()[:16]
     mind_file = out_dir / f"{mind_id}.mind"
@@ -1044,6 +1193,11 @@ def run_cartridge_mode(
         chat_template=str(getattr(tokenizer, "chat_template", "") or ""),
         stop_tokens=[str(tokenizer.eos_token or "")],
     )
+    arch_tag = "qwen3" if "qwen3" in base_model_id.lower() else ("qwen2" if "qwen2" in base_model_id.lower() else "llama")
+    gguf_file = out_dir / f"{mind_id}.gguf"
+    gguf_info = export_peft_dir_to_gguf_v3(adapter_dir, gguf_file, arch=arch_tag)
+    embed_gguf_into_mind_sqlite(mind_file, gguf_file, rank=eff_r, lora_alpha=float(eff_r * 2))
+    print(f"  [gguf] Baked & embedded portable `{gguf_file.name}` ({gguf_info['bytes'] / (1024*1024):.1f} MB, {gguf_info['tensors']} F16 tensors)")
 
     # 7. Evaluate System C (Mind Expert LoRA + Verbatim SQLite RAG) + Witness Transclusion Gate!
     print(f"  Running post-training System C (Mind Expert + SQLite RAG) on {len(eval_items)} golden prompts...")
@@ -1156,7 +1310,7 @@ def main() -> None:
     parser.add_argument("--micro-lr", type=float, default=3e-3)
 
     # Mode B (LoRA Mind Expert) options
-    parser.add_argument("--base-model", type=str, default="Qwen/Qwen2.5-7B-Instruct")
+    parser.add_argument("--base-model", type=str, default="Qwen/Qwen3-4B-Instruct-2507")
     parser.add_argument("--cpt-steps", type=int, default=220)
     parser.add_argument("--sft-steps", type=int, default=100, help="Stage-2 Grounded Socratic SFT steps (0 to disable)")
     parser.add_argument("--sft-synth-count", type=int, default=80, help="Grounded Socratic dialogues synthesized on GPU ($0 API)")

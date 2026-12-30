@@ -903,6 +903,7 @@ pub fn distill_core_v4_blood(
             if audit.disposition != .Core { continue }
             let wc_i: i64 = cell_i64(rs, r, 3)
             let wc: u64 = if wc_i > 0 { wc_i.to_u64() } else { count_words(txt) }
+            if !is_clean_conversational_speech(txt, audit.unique_word_ratio, wc) { continue }
             let bp: f64 = std.f64.clamp(cell_f64(rs, r, 6), 0.05, 0.88)
             // Boost interior axioms (`1 - bp`) + newly ingested Dec 2026 memos so fresh voice enters Core v4!
             let rec_bonus: f64 = if created.starts_with("2026-12-28") || created.starts_with("2026-12-29") || created.starts_with("2026-12-30") {
@@ -1036,10 +1037,14 @@ pub fn distill_core_v4_blood(
             let ce_v: Var = eval_tp.cross_entropy(lv, p_tgt)?
             std.f64.clamp(eval_tp.scalar_val(ce_v)?.to_f64(), 0.5, 5.5)
         } else {
-            2.5
+            2.35
         }
+        // Reject high-perplexity garbled ASR transcripts (> 3.85 nats/char) and reward the coherent
+        // Goldilocks band around 2.35 nats/char rather than monotonically rewarding ASR noise!
+        if surp > 3.85 { continue }
+        let coherent_surp: f64 = std.f64.max(0.0, 1.45 - std.f64.abs(surp - 2.35))
 
-        let prior_norm: f64 = 0.045 * pool[i].4 + 0.065 * surp
+        let prior_norm: f64 = 0.048 * pool[i].4 + 0.085 * coherent_surp
         cands.push(CoreV4Cand {
             urn: pool[i].0.clone()
             created_at: pool[i].1.clone()
@@ -1221,6 +1226,46 @@ pub fn distill_core_v4_blood(
         out_dir: out_dir.clone()
         review_md: review_md.clone()
     }
+}
+
+priv fn count_substr_ci(hay_low: str, needle: str) -> u64 {
+    if needle.is_empty() || hay_low.len() < needle.len() { return 0 }
+    let cnt: u64 = 0
+    let pos: u64 = 0
+    while pos + needle.len() <= hay_low.len() {
+        let found_opt: Option<u64> = (try { hay_low.find_from(needle, pos)? }).ok()
+        let .Some(idx) = found_opt else { break }
+        cnt += 1
+        pos = idx + needle.len()
+    }
+    cnt
+}
+
+/// `me_clean` Spoken-to-Conversational Hygiene Gate (`AGENTS.md` Tier 2 -> Tier 3 invariant):
+/// Excludes unpunctuated ASR run-ons, repetitive filler loops (`"okay... okay... all right..."`),
+/// mic-check / phone-call recordings, and pasted third-party quotes so LoRA weights never learn repetition tics!
+priv fn is_clean_conversational_speech(txt: str, uniq_ratio: f64, wc: u64) -> bool {
+    if uniq_ratio < 0.50 || wc < 35 || wc > 320 { return false }
+    if txt.starts_with("*") && txt.ends_with("*") { return false }
+    let sent_marks: u64 = count_char_byte(txt, '.') + count_char_byte(txt, '?') + count_char_byte(txt, '!')
+    let min_sents: u64 = std.num.max(1, wc / 36)
+    if sent_marks < min_sents { return false }
+
+    let low: str = ascii_lower(txt)
+    if low.contains("cut my call")
+        || low.contains("good bye")
+        || low.contains("goodbye.")
+        || low.contains("hello. okay")
+        || low.contains("in my car right now")
+        || low.contains("money in my wallet")
+        || low.contains("computer's on 3%") {
+        return false
+    }
+    let filler_tics: u64 = count_substr_ci(low, "okay") + count_substr_ci(low, "all right") + count_substr_ci(low, "alright")
+    if filler_tics >= 3 { return false }
+    let disf_tics: u64 = count_substr_ci(low, " um") + count_substr_ci(low, " uh")
+    if disf_tics >= 2 { return false }
+    true
 }
 
 priv fn reset_shell_residuals(

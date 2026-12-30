@@ -113,20 +113,99 @@ def _blood_engine_bin() -> Optional[Path]:
     return None
 
 
+_RECENT_CHECKIN_PATTERNS: Tuple[str, ...] = (
+    "how's it going", "hows it going", "how is it going", "how's your day", "hows your day",
+    "what's been on your mind", "whats been on your mind", "what is on your mind",
+    "what have you been working on", "what have you been thinking about", "what's new", "whats new",
+    "how have you been", "checking in",
+)
+
+_CHAT_REACTION_STOPWORDS: Set[str] = {
+    "what", "else", "want", "also", "feel", "right", "where", "looking", "sounds", "like",
+    "talking", "lot", "okay", "yeah", "cool", "nice", "doing", "with", "that", "this",
+    "about", "mean", "think", "going", "will", "would", "could", "should", "there", "here",
+    "have", "been", "your", "from", "just", "really", "pretty", "much", "more", "some",
+}
+
+
+def classify_personal_chat_turn(raw_prompt: str, history: Optional[List[Dict[str, Any]]] = None) -> str:
+    """
+    Route casual personal-mind conversation cleanly so greetings pull RECENT notes instead of
+    random stopword hits (`"going"`, `"day"`), and mid-conversation reactions don't inject 5 random distractors!
+    """
+    low = " ".join((raw_prompt or "").lower().split())
+    if any(p in low for p in _RECENT_CHECKIN_PATTERNS):
+        return "recent_checkin"
+    toks = [re.sub(r"[^a-z0-9]+", "", w) for w in low.split()]
+    substantive = [t for t in toks if len(t) >= 4 and t not in _CHAT_REACTION_STOPWORDS]
+    if history and len(substantive) <= 1 and len(toks) <= 22:
+        return "conversational_followup"
+    return "archive_search"
+
+
+def trim_repetition_loop(text: str) -> str:
+    """Safety-net circuit breaker: truncate degenerate sentence/clause repetition tails cleanly."""
+    cleaned = (text or "").strip()
+    if len(cleaned) < 80:
+        return cleaned
+    sents = re.split(r"(?<=[.!?])\s+", cleaned)
+    if len(sents) >= 4:
+        out: List[str] = []
+        recent_norm: List[str] = []
+        for s in sents:
+            norm = re.sub(r"[^a-z0-9 ]+", "", s.lower()).strip()
+            if len(norm) >= 10 and recent_norm.count(norm) >= 1:
+                break
+            out.append(s)
+            recent_norm.append(norm)
+        cleaned = " ".join(out).strip()
+    words = cleaned.split()
+    for span in range(4, 10):
+        i = 0
+        while i + 3 * span <= len(words):
+            chunk = [w.lower().strip(".,?!") for w in words[i : i + span]]
+            if (
+                chunk == [w.lower().strip(".,?!") for w in words[i + span : i + 2 * span]]
+                and chunk == [w.lower().strip(".,?!") for w in words[i + 2 * span : i + 3 * span]]
+            ):
+                trimmed = " ".join(words[: i + span]).rstrip(",;:")
+                return trimmed if trimmed.endswith((".", "!", "?")) else (trimmed + ".")
+            i += 1
+    return cleaned
+
+
 def retrieve_desk_witnesses(
     mind_path: Path,
     ret_query: str,
     bar_plugta: bool,
     muted: Set[str],
     limit: int = 5,
+    raw_prompt: str = "",
+    history: Optional[List[Dict[str, Any]]] = None,
+    trust_domain: str = "PUBLIC",
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     Single authoritative Desk retrieval owner:
+      - For PRIVATE personal minds, routes greetings/check-ins to your most recent clean reflections
+        and skips distracting archive dumps on pure conversational follow-ups!
       - Uses compiled Pure-Blood Poincare-LLB (`bar_plugta=False`) or Chiral SU(2)
         *Bar Plugta* Thesis + Counter-Witness Doublets (`bar_plugta=True`) +
         Conformal Boundary-Horizon Abstention when `~/.chronomancer/bin/neuralnet-blood` exists.
       - Falls back cleanly to stdlib `retrieve_witnesses` otherwise.
     """
+    is_private = str(trust_domain or "").upper() != "PUBLIC"
+    if is_private and not bar_plugta and raw_prompt:
+        turn_kind = classify_personal_chat_turn(raw_prompt, history)
+        if turn_kind == "recent_checkin":
+            rec_wits = fetch_recent_anchor_witnesses(mind_path, limit=3, excluded_urns=muted)
+            for rw in rec_wits:
+                rw.setdefault("para", str(rw.get("para_idx", "")))
+                rw.setdefault("retrieval_mode", "recent-personal-anchor")
+            return rec_wits, {"retrieval_engine": "recent-personal-anchor", "abstain_horizon": False}
+        if turn_kind == "conversational_followup":
+            return [], {"retrieval_engine": "direct-conversational-turn", "abstain_horizon": False}
+
+    eff_limit = min(limit, 3) if (is_private and not bar_plugta) else limit
     blood_bin = _blood_engine_bin()
     lex_p = Path.home() / ".chronomancer" / "models" / "semantic_lexicon.sqlite"
     if blood_bin is not None and lex_p.is_file():
@@ -159,15 +238,15 @@ def retrieve_desk_witnesses(
                     enriched.setdefault("para", str(w.get("para_idx", "")))
                     enriched.setdefault("retrieval_mode", meta["retrieval_engine"])
                     filtered.append(enriched)
-                    if len(filtered) >= limit:
+                    if len(filtered) >= eff_limit:
                         break
                 if filtered:
                     return filtered, meta
         except Exception:
             pass
 
-    raw_wits = retrieve_witnesses(mind_path, ret_query, limit=max(18, limit * 3), allow_fiction=False)
-    wits = [w for w in raw_wits if w.get("urn") not in muted][:limit]
+    raw_wits = retrieve_witnesses(mind_path, ret_query, limit=max(18, eff_limit * 3), allow_fiction=False)
+    wits = [w for w in raw_wits if w.get("urn") not in muted][:eff_limit]
     return wits, {"retrieval_engine": "python-rrf-fallback", "abstain_horizon": False}
 
 
@@ -463,12 +542,13 @@ def _build_llm_payload(
         "messages": msgs,
         "temperature": temperature,
         "top_p": 0.9,
-        "min_p": 0.05,
-        "repetition_penalty": 1.05,
-        "repetition_context_size": 128,
-        "repeat_penalty": 1.05,
-        "repeat_last_n": 128,
-        "presence_penalty": 0.15,
+        "min_p": 0.06,
+        "repetition_penalty": 1.15,
+        "repetition_context_size": 160,
+        "repeat_penalty": 1.15,
+        "repeat_last_n": 160,
+        "frequency_penalty": 0.22,
+        "presence_penalty": 0.20,
         "max_tokens": max_tokens,
         "stream": stream,
     }
@@ -588,6 +668,7 @@ def build_mind_prompts(
         "Carefully distinguish who is speaking and whose father/brother/son is named in each verse."
     )
     persona_name = str(info.get("display_name") or "").split(" (", 1)[0].strip() or str(info.get("display_name") or "")
+    is_private_persona = str(info.get("trust_domain", "PUBLIC")).upper() != "PUBLIC"
     if clearness:
         base = (
             f"QUAKER CLEARNESS MODE ({persona_name}): Give ZERO praise, ZERO flattery, ZERO advice, "
@@ -614,6 +695,14 @@ def build_mind_prompts(
             "(2) Draw real connections between the retrieved texts and the human question without corporate or AI filler. "
             "(3) NEVER claim in first-person to be God or invent verses that are not in [1]..[N].\n\n"
             + evidence_rule
+        )
+    elif is_private_persona:
+        base = (
+            f"You are speaking as {persona_name} in a live, natural conversation. "
+            "Listen carefully to what was just said and answer the actual question directly, coherently, and concisely "
+            "(usually 2-5 sentences unless asked to go deep). "
+            "When personal notes appear below, treat them as background memories you can draw on naturally if they fit—never "
+            "force unrelated notes into your reply, never invent fake people/events, and never repeat phrases."
         )
     else:
         base = (
@@ -646,12 +735,18 @@ def build_mind_prompts(
                 lbl = f"{lbl} — Thesis"
             return f"[{idx}] ({lbl}): \"{w['text']}\""
         cited = "\n".join(_fmt_w(i, w) for i, w in enumerate(witnesses, 1))
-        witness_block = f"Today is {today_str}. Retrieved archive passages (cite ONLY from these):\n{cited}"
+        if is_private_persona and not bar_plugta:
+            witness_block = f"Today is {today_str}. Relevant memories from your archive (draw on these naturally when relevant):\n{cited}"
+        else:
+            witness_block = f"Today is {today_str}. Retrieved archive passages (cite ONLY from these):\n{cited}"
     else:
-        witness_block = (
-            f"Today is {today_str}. No matching archive passages were retrieved for this question. "
-            "Do NOT invent specific quotes, counts, dates, or citations; if asked for a specific fact not in front of you, say plainly that it was not retrieved."
-        )
+        if is_private_persona:
+            witness_block = ""
+        else:
+            witness_block = (
+                f"Today is {today_str}. No matching archive passages were retrieved for this question. "
+                "Do NOT invent specific quotes, counts, dates, or citations; if asked for a specific fact not in front of you, say plainly that it was not retrieved."
+            )
     return base, witness_block, temperature
 
 
@@ -2673,7 +2768,7 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                             else:
                                 muted = get_muted_urns(mpath)
                                 muted_count = len(muted)
-                                wits, ret_meta = retrieve_desk_witnesses(mpath, ret_query, bar_plugta, muted, limit=5)
+                                wits, ret_meta = retrieve_desk_witnesses(mpath, ret_query, bar_plugta, muted, limit=5, raw_prompt=prompt, history=history, trust_domain=info.get("trust_domain", "PUBLIC"))
                             retrieval_ms = round((time.perf_counter() - t_ret0) * 1000.0, 1)
                             sys_p, wit_blk, temp = build_mind_prompts(
                                 info, wits, clearness, bar_plugta, raw_weights=raw_weights, prior_council_turns=prior_s
@@ -2723,7 +2818,7 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                                 parts.append(tok)
                                 _emit({"type": "token", "text": tok})
                             gen_ms = round((time.perf_counter() - t_gen0) * 1000.0, 1)
-                            reply = "".join(parts).strip()
+                            reply = trim_repetition_loop("".join(parts).strip())
                             approx_toks = max(1, int(round(len(reply.split()) * 1.33)))
                             tok_s = round(approx_toks / max(0.05, gen_ms / 1000.0), 1)
                             gate_wits = list(wits) + [
@@ -2761,7 +2856,7 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                     else:
                         muted = get_muted_urns(mpath)
                         muted_count = len(muted)
-                        wits, ret_meta = retrieve_desk_witnesses(mpath, ret_query, bar_plugta, muted, limit=5)
+                        wits, ret_meta = retrieve_desk_witnesses(mpath, ret_query, bar_plugta, muted, limit=5, raw_prompt=prompt, history=history, trust_domain=info.get("trust_domain", "PUBLIC"))
                     retrieval_ms = round((time.perf_counter() - t_ret0) * 1000.0, 1)
                     sys_p, wit_blk, temp = build_mind_prompts(
                         info, wits, clearness, bar_plugta, raw_weights=raw_weights, prior_council_turns=prior
@@ -2780,6 +2875,7 @@ def run_server(minds_dir: Path, llm_url: str, model: str, host: str, port: int) 
                         safe_llm, model, sys_p, prompt, history=history, lora_scales=lora_scales,
                         temperature=temp, witness_block=wit_blk, quarantine_last_assistant=pushback,
                     )
+                    reply = trim_repetition_loop(reply)
                     gen_ms = round((time.perf_counter() - t_gen0) * 1000.0, 1)
                     approx_toks = max(1, int(round(len(reply.split()) * 1.33)))
                     tok_s = round(approx_toks / max(0.05, gen_ms / 1000.0), 1)

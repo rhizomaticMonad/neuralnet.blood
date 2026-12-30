@@ -163,6 +163,7 @@ class ModelConfig:
     mixer: str = "causal_gqa"  # causal_gqa | gdn2 | surprise_gdn2 | spinor_ewald_surprise_gdn2
     use_infiloop: bool = False
     use_huginn_spinor: bool = False
+    use_charged_shtuka: bool = False
     use_jepa: bool = False
     rope_theta: float = 10000.0
     rms_eps: float = 1e-6
@@ -588,11 +589,33 @@ class FrontierModel(nn.Module):
         else:
             self.jepa_pred = None
 
-    def forward_hidden(self, tokens: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        # gln True Dual-Rail Disjoint-Site Frobenius Shtuka entry shift (`spinor.blood` parity)
+        if cfg.use_charged_shtuka:
+            self.shtuka_mix_raw = nn.Parameter(torch.tensor(-1.2))
+        else:
+            self.shtuka_mix_raw = None
+
+    def _apply_shtuka_entry_shift(self, s_pre: torch.Tensor) -> torch.Tensor:
+        if self.shtuka_mix_raw is None or s_pre.size(1) < 2:
+            return s_pre
+        half = s_pre.size(-1) // 2
+        mix = 0.50 * torch.sigmoid(self.shtuka_mix_raw).to(s_pre.dtype)
+        keep = torch.sqrt(torch.clamp(1.0 - mix * mix, min=1e-6))
+        rail1 = s_pre[..., :half]
+        rail2 = s_pre[..., half:]
+        prev_rail1 = torch.cat([torch.zeros_like(rail1[:, :1, :]), rail1[:, :-1, :]], dim=1)
+        new_rail2 = keep * rail2 + mix * prev_rail1
+        out = torch.cat([rail1, new_rail2], dim=-1)
+        return F.normalize(out.float(), p=2, dim=-1, eps=1e-6).to(s_pre.dtype)
+
+    def forward_hidden(self, tokens: torch.Tensor, loop_override: Optional[int] = None) -> Tuple[torch.Tensor, torch.Tensor]:
         x0 = self.tok_emb(tokens)
+        n_loops_eff = loop_override if (loop_override is not None and loop_override > 0) else max(1, self.cfg.n_loops)
         if self.cfg.use_huginn_spinor:
             s_pre = F.normalize(x0.float(), p=2, dim=-1, eps=1e-6).to(x0.dtype)
-            r_pre = int(torch.randint(0, 4, (1,)).item()) if self.training else 1
+            if self.cfg.use_charged_shtuka:
+                s_pre = self._apply_shtuka_entry_shift(s_pre)
+            r_pre = int(torch.randint(0, 4, (1,)).item()) if (self.training and loop_override is None) else 0
             s_cur = s_pre
             if r_pre > 0:
                 with torch.no_grad():
@@ -600,7 +623,7 @@ class FrontierModel(nn.Module):
                         for blk in self.blocks:
                             s_cur = blk(s_cur, spinor_anchor=s_pre)
                 s_cur = s_cur.detach()
-            for _ in range(max(1, self.cfg.n_loops)):
+            for _ in range(n_loops_eff):
                 for blk in self.blocks:
                     s_cur = blk(s_cur, spinor_anchor=s_pre)
             scale = math.sqrt(float(self.cfg.model_dim))

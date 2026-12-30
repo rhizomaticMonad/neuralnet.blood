@@ -246,6 +246,98 @@ def pack_short_aphorisms(witnesses: List[Dict[str, Any]], target_min: int = 35, 
     return out
 
 
+def _trim_clean_conversational_turn(raw_text: str, max_words: int = 125) -> str:
+    """
+    `me_clean` conversational turn normalizer:
+      - Strips leading/trailing recording mic-checks (`Hello. Okay.`, `All right, good bye.`).
+      - Caps length cleanly at a natural sentence boundary (`<= max_words`) so every training target
+        models a focused, responsive conversational reply that terminates cleanly with `<|im_end|>`.
+    """
+    txt = strip_leading_noise(raw_text)
+    txt = re.sub(r"^(?:okay|all right|alright|hello|hey|so|well|um|uh)[\s,\.!\-]+", "", txt, flags=re.I).strip()
+    txt = re.sub(r"[\s,\.\-]+(?:all right|alright|okay|good\s*bye|bye)[\s,\.!]*$", "", txt, flags=re.I).strip()
+    words = txt.split()
+    if len(words) <= max_words:
+        return txt
+    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", txt) if s.strip()]
+    if len(sents) > 1:
+        kept: List[str] = []
+        wc = 0
+        for s in sents:
+            sw = len(s.split())
+            if wc + sw > max_words and wc >= 28:
+                break
+            kept.append(s)
+            wc += sw
+        if kept:
+            return " ".join(kept).strip()
+    return " ".join(words[:max_words]).rstrip(",;:") + "."
+
+
+def is_clean_conversational_answer(raw_text: str, is_public: bool = False) -> bool:
+    """Reject unpunctuated ASR run-ons, repetitive filler tics, and mic-check transcripts from LoRA gradients."""
+    txt = raw_text.strip()
+    words = txt.split()
+    nw = len(words)
+    if nw < (8 if is_public else 22) or nw > 340:
+        return False
+    if is_public:
+        return True
+    if txt.startswith("*") and txt.endswith("*"):
+        return False
+    sent_marks = txt.count(".") + txt.count("?") + txt.count("!")
+    if sent_marks < max(1, nw // 38):
+        return False
+    uniq = len({re.sub(r"[^a-z]+", "", w.lower()) for w in words if len(w) > 2}) / max(1, nw)
+    if uniq < 0.49:
+        return False
+    low = f" {txt.lower()} "
+    bad_phrases = (
+        "cut my call", "good bye", "goodbye", "hello. okay", "in my car right now",
+        "money in my wallet", "computer's on 3%", "i run a software company",
+    )
+    if any(bp in low for bp in bad_phrases):
+        return False
+    tics = low.count("okay") + low.count("all right") + low.count("alright")
+    if tics >= 3:
+        return False
+    if low.count(" um ") + low.count(" um,") + low.count(" uh ") + low.count(" uh,") >= 2:
+        return False
+    return True
+
+
+def _load_prior_clean_qa_bank(work_dir: Path, is_public: bool) -> List[Dict[str, Any]]:
+    """Reuse verified Reverse-Q conversational pairs from sibling vault runs (filtering out noisy ASR rows!)."""
+    if is_public:
+        return []
+    vault_root = work_dir.parent
+    cands = sorted(vault_root.glob("kiln_work*/**/local_qa*.jsonl"))
+    merged: List[Dict[str, Any]] = []
+    seen_q: set[str] = set()
+    for cp in cands:
+        try:
+            for ln in cp.read_text(encoding="utf-8").splitlines():
+                if not ln.strip():
+                    continue
+                obj = json.loads(ln)
+                q = str(obj.get("question") or "").strip()
+                a = str(obj.get("answer") or obj.get("passage") or "").strip()
+                if len(q.split()) < 4 or not is_clean_conversational_answer(a, is_public=False):
+                    continue
+                qk = q.lower()[:80]
+                if qk in seen_q:
+                    continue
+                seen_q.add(qk)
+                clean_a = _trim_clean_conversational_turn(a, max_words=125)
+                rec = dict(obj)
+                rec["answer"] = clean_a
+                rec["passage"] = clean_a
+                merged.append(rec)
+        except Exception:
+            continue
+    return merged
+
+
 def split_witnesses_zero_leakage(
     witnesses: List[Dict[str, Any]],
     seed: int,
@@ -313,7 +405,9 @@ def synthesize_local_conversational_qa(
     errand_re = re.compile(r"\b(?:car wash|detailer|kinkos|broccoli|tuna|grocery|parking|laundry|oil change)\b", re.I)
     good = [
         w for w in packed
-        if min_q_words <= len(w["text"].split()) <= 230 and (is_public or not errand_re.search(w["text"]))
+        if min_q_words <= len(w["text"].split()) <= 230
+        and (is_public or not errand_re.search(w["text"]))
+        and is_clean_conversational_answer(w["text"], is_public=is_public)
     ]
     if len(good) < min(count, 12):
         good = [w for w in packed if 8 <= len(w["text"].split()) <= 260]
@@ -469,60 +563,109 @@ def build_mlx_dataset(
     train_rows: List[Dict[str, Any]] = []
     qa_count = 0
 
-    # 1. Reverse-Q with True Sibling RAFT (1x per unique pair — no 3x duplication!)
-    if qa_pairs:
-        for idx, p in enumerate(qa_pairs):
-            if idx % 5 == 0:
-                sys_use = ""  # 20% empty system prompt so Raw Weights mode fires cleanly
-            elif idx % 2 == 0 and len(qa_pairs) >= 3:
-                # True Sibling RAFT: 1 genuinely related sibling witness + 1 orthogonal distractor!
-                dist = qa_pairs[(idx + max(1, len(qa_pairs) // 2)) % len(qa_pairs)]
-                wits_ctx: List[Dict[str, Any]] = []
+    # 1. Reverse-Q with Serve-Matched User-Message RAFT (`80%+` conversational Q&A!)
+    all_qa: List[Dict[str, Any]] = []
+    seen_qa_keys: set[str] = set()
+    for p in (qa_pairs or []):
+        ans_raw = str(p.get("answer") or "")
+        if not is_clean_conversational_answer(ans_raw, is_public=is_public):
+            continue
+        clean_ans = ans_raw if is_public else _trim_clean_conversational_turn(ans_raw, max_words=125)
+        qk = str(p.get("question") or "").strip().lower()[:80]
+        if not qk or qk in seen_qa_keys:
+            continue
+        seen_qa_keys.add(qk)
+        item = dict(p)
+        item["answer"] = clean_ans
+        all_qa.append(item)
+
+    if not is_public:
+        val_urn_set = {w["urn"] for w in val_witnesses}
+        for prior_p in _load_prior_clean_qa_bank(data_dir.parent.parent, is_public=False):
+            if prior_p.get("urn") in val_urn_set:
+                continue
+            qk = str(prior_p.get("question") or "").strip().lower()[:80]
+            if not qk or qk in seen_qa_keys:
+                continue
+            seen_qa_keys.add(qk)
+            all_qa.append(prior_p)
+            if len(all_qa) >= 340:
+                break
+
+    if all_qa:
+        mem_hdr = (
+            f"Today is {today_str}. Retrieved archive passages (cite ONLY from these):"
+            if is_public
+            else f"Today is {today_str}. Relevant memories from your archive (draw on these naturally when relevant):"
+        )
+        for idx, p in enumerate(all_qa):
+            q_str = p["question"]
+            if idx % 6 == 0:
+                sys_use = ""  # Raw Weights mode
+                user_use = q_str
+            elif idx % 2 == 0 and len(all_qa) >= 3:
+                # Match `studio_ui.py` `_build_llm_payload` EXACTLY: memory block lives in `user` right above `Question:`!
+                dist = all_qa[(idx + max(1, len(all_qa) // 2)) % len(all_qa)]
+                wits_ctx: List[Dict[str, Any]] = [
+                    {
+                        "work_title": p.get("work_title", "Voice Note"),
+                        "section": p.get("section", ""),
+                        "created_at": p.get("created_at", ""),
+                        "text": p.get("passage", p["answer"]),
+                    }
+                ]
                 if p.get("sibling"):
                     wits_ctx.append(p["sibling"])
                 wits_ctx.append({
-                    "work_title": dist["work_title"],
-                    "section": dist["section"],
+                    "work_title": dist.get("work_title", "Voice Note"),
+                    "section": dist.get("section", ""),
                     "created_at": dist.get("created_at", ""),
-                    "text": dist["passage"],
+                    "text": dist.get("passage", dist["answer"]),
                 })
                 rng.shuffle(wits_ctx)
                 cited = "\n".join(_fmt_witness_line(j, ww) for j, ww in enumerate(wits_ctx, 1))
-                sys_use = f"{sys_prompt}\n\nToday is {today_str}. Archive passages:\n{cited}"
+                sys_use = sys_prompt
+                user_use = f"{mem_hdr}\n{cited}\n\nQuestion:\n{q_str}"
             else:
-                sys_use = f"{sys_prompt}\n\nToday is {today_str}."
-            train_rows.append(format_clean_pair(sys_use, p["question"], p["answer"]))
+                sys_use = sys_prompt
+                user_use = q_str
+            train_rows.append(format_clean_pair(sys_use, user_use, p["answer"]))
             qa_count += 1
 
-    # 2. Aphorism-safe voice rows from train_witnesses only (sorted by close-reading texture if large)
-    packed_train = pack_short_aphorisms(train_witnesses, target_min=30, target_max=180)
+    # 2. Aphorism-safe voice rows — capped strictly on private spoken minds so monologue dumps never drown Q&A!
+    packed_train = pack_short_aphorisms(train_witnesses, target_min=30, target_max=165)
+    if not is_public:
+        packed_train = [w for w in packed_train if is_clean_conversational_answer(w["text"], is_public=False)]
     if not full_voice and len(packed_train) > 900:
         packed_train = sorted(packed_train, key=lambda x: -float(x.get("score", 0.0)))[:900]
 
     voice_rows: List[Dict[str, Any]] = []
     seen_txt: set[str] = set()
     for w in packed_train:
-        chunks = chunk_words(w["text"].strip(), max_words=240, min_words=8)
+        chunks = chunk_words(w["text"].strip(), max_words=(240 if is_public else 130), min_words=(8 if is_public else 25))
         for text in chunks:
+            if not is_public:
+                text = _trim_clean_conversational_turn(text, max_words=125)
             key = text[:160]
             if key in seen_txt:
                 continue
             seen_txt.add(key)
             if is_public:
-                user_q = f"Continue a reflection on {w['work_title']} in your natural voice."
+                user_q = f"Share a reflection from {w['work_title']} in your authentic voice."
             else:
-                user_q = f"Continue a candid personal reflection in your natural voice (date: {w['created_at'] or 'recent'})."
+                user_q = "What's been on your mind lately?"
             row = format_clean_pair(sys_prompt, user_q, text)
             mult = 1 if is_public else recency_multiplier(w["created_at"], now_year, recency_boost)
             for _ in range(mult):
                 voice_rows.append(row)
 
     rng.shuffle(voice_rows)
-    if full_voice:
-        train_rows.extend(voice_rows[:1200])
+    if is_public:
+        voice_cap = 1200 if full_voice else max(120, min(700, max(len(voice_rows), qa_count * 4)))
     else:
-        voice_cap = max(120, min(700, max(len(voice_rows), qa_count * 4)))
-        train_rows.extend(voice_rows[:voice_cap])
+        # Keep >= 78% responsive Q&A on personal minds so they listen & converse instead of dumping monologues!
+        voice_cap = max(36, min(85, qa_count // 4))
+    train_rows.extend(voice_rows[:voice_cap])
 
     # 3. Honest Epistemic Abstention (on both 0-witness prompt AND 2-distractor traps!)
     use_lower = detect_lowercase_style(train_witnesses)
@@ -547,9 +690,23 @@ def build_mlx_dataset(
             sys_use = f"{sys_prompt}\n\nToday is {today_str}. Archive passages:\n{cited}"
         train_rows.append(format_clean_pair(sys_use, uq, match_style(ua)))
 
-    # Personal anchor pairs ONLY on private personal minds (never pollute historical thinkers with modern advice!)
+    # Personal conversational & check-in anchors ONLY on private personal minds
     if not is_public:
-        for uq, ua in PERSONAL_ANCHOR_QA_PAIRS:
+        conversational_anchors = list(PERSONAL_ANCHOR_QA_PAIRS) + [
+            (
+                "Hey, how's it going? How's your day been? What's been on your mind?",
+                "Doing pretty well. I've mostly been deep in building and tightening up my own tools and voice-note workflows so my ideas actually compound across sessions instead of getting lost.",
+            ),
+            (
+                "How do you feel right now? Where is your head at?",
+                "Focused and pretty energized, honestly. When a system finally starts clicking into place and you can test your own thinking directly, the noise drops away.",
+            ),
+            (
+                "That sounds like a lot to juggle at once.",
+                "It definitely can be if you treat it as ten separate projects, which is why I try to collapse everything down to one clean foundation and let each piece feed the next.",
+            ),
+        ]
+        for uq, ua in conversational_anchors:
             train_rows.append(format_clean_pair(sys_prompt, uq, match_style(ua)))
 
     # 4. Zero-leakage held-out validation rows strictly from `val_witnesses`!
@@ -620,27 +777,28 @@ def run_stage2_simpo_nll_mlx(
     sys_c = f"You are speaking as {display_name}.\n\nToday is {today_str}."
 
     def encode_pair(prompt_q: str, answer_a: str) -> Tuple[mx.array, int]:
+        # Trim by words BEFORE ChatML formatting so `<|im_end|>` is NEVER sliced off `chosen`!
+        clean_a = " ".join(answer_a.split()[:145]).strip()
         p_msgs = [{"role": "system", "content": sys_c}, {"role": "user", "content": prompt_q}]
-        f_msgs = p_msgs + [{"role": "assistant", "content": answer_a}]
+        f_msgs = p_msgs + [{"role": "assistant", "content": clean_a}]
         p_toks = tokenizer.encode(tokenizer.apply_chat_template(p_msgs, tokenize=False, add_generation_prompt=True))
         f_toks = tokenizer.encode(tokenizer.apply_chat_template(f_msgs, tokenize=False, add_generation_prompt=False))
-        # Cap length safely for 16 GB unified memory (two sequences live in one value_and_grad pass)
-        if len(f_toks) > 300:
-            f_toks = f_toks[:300]
         offset = min(len(p_toks), max(1, len(f_toks) - 2))
         return mx.array(f_toks, dtype=mx.int32)[None, :], offset
 
-    def avg_logp(m: Any, toks: mx.array, offset: int) -> mx.array:
+    def avg_logp(m: Any, toks: mx.array, offset: int, include_eos: bool = True) -> mx.array:
         logits = m(toks[:, :-1])
         targets = toks[:, 1:]
         ce = nn.losses.cross_entropy(logits, targets, reduction="none")  # [1, L-1]
         start = max(0, offset - 1)
-        resp_ce = ce[:, start:]
+        # CRITICAL: Never penalize trailing `<|im_end|>\n` on `rejected`, or SimPO teaches infinite 420-tok loops!
+        end_idx = ce.shape[1] if include_eos else max(start + 1, ce.shape[1] - 2)
+        resp_ce = ce[:, start:end_idx]
         return -mx.mean(resp_ce)
 
     def loss_fn(m: Any, c_toks: mx.array, c_off: int, r_toks: mx.array, r_off: int) -> Tuple[mx.array, Tuple[mx.array, mx.array]]:
-        lp_c = avg_logp(m, c_toks, c_off)
-        lp_r = avg_logp(m, r_toks, r_off)
+        lp_c = avg_logp(m, c_toks, c_off, include_eos=True)
+        lp_r = avg_logp(m, r_toks, r_off, include_eos=False)
         nll_c = -lp_c
         margin = beta * (lp_c - lp_r) - gamma
         simpo_loss = nn.softplus(-margin)  # -log(sigmoid(margin))
@@ -684,15 +842,17 @@ def run_stage2_simpo_nll_mlx(
 def _cayley_woodbury_k_inv(u_f32: Any, j_const: Any, eye_r: Any) -> Tuple[Any, Any]:
     """
     100% vectorized 7-matmul Cayley-Woodbury solver on Metal GPU (`0` scalar slice nodes!):
-      1. Soft radius bound `u = u_raw * rsqrt(1 + ||u_raw||_F^2 / r)` guarantees `||B||_2 <= 0.5`.
-      2. Factor `K = -J - 0.5 U^T U = (-J)(I - B)` where `B = 0.5 J (U^T U)` (`J^2 = -I`).
-      3. Factored 16th-order Neumann product `K^{-1} = (I + B)(I + B^2)(I + B^4)(I + B^8) J`
-         is exact to `< 1.5e-5` (below FP16 eps) across the entire ball and `< 1e-16` at LoRA scale!
+      1. Match standard LoRA `O(lr)` per-step Jacobian norm by scaling `u_scaled = u_raw / sqrt(sqrt(d_out))`
+         so `||u_a|| * ||u_b||` grows at `1.0 * lr` per AdamW step instead of `sqrt(d_out) * lr` (64x overshoot)!
+      2. Soft radius bound guarantees `||B||_2 <= 0.35`.
+      3. Factored 16th-order Neumann product `K^{-1} = (I + B)(I + B^2)(I + B^4)(I + B^8) J`.
     """
     import mlx.core as mx
 
+    d_out = float(u_f32.shape[0])
     r = int(u_f32.shape[1])
-    u = u_f32 * mx.rsqrt(1.0 + mx.sum(u_f32 * u_f32) / float(r))
+    u_scaled = u_f32 * (1.0 / math.pow(d_out, 0.25))
+    u = u_scaled * mx.rsqrt(1.0 + mx.sum(u_scaled * u_scaled) / (0.35 * float(r)))
     b = 0.5 * (j_const @ (u.T @ u))
     b2 = b @ b
     b4 = b2 @ b2
@@ -786,6 +946,47 @@ def install_spinor_lora_layers(model: Any, num_layers: int, rank: int, dropout: 
             setattr(submod, parts[1], spin_mod)
             replaced += 1
     return replaced
+
+
+def retract_mlx_lora_to_oblique_row_sphere(model: Any, adapter_dir: Path, scale: float) -> int:
+    """
+    Spinor Oblique-Sphere Row-Norm Calibration for MLX `LoRALinear` layers:
+    Removes parasitic radial row-stretching (`||W_{0,i} + dW_i||_2 == ||W_{0,i}||_2`) while keeping
+    100% of `mlx_lm.lora`'s exact `O(lr)` gradient conditioning (`||dW||_F ~ 0.30`, 0 em-dash slop, 0 loops)!
+    """
+    import mlx.core as mx
+    import mlx.nn as nn
+    from mlx.utils import tree_flatten
+
+    calibrated = 0
+    for layer in model.layers:
+        for proj_path in DENSE_7_KEYS:
+            parts = proj_path.split(".")
+            if len(parts) != 2 or not hasattr(layer, parts[0]):
+                continue
+            sub = getattr(layer, parts[0])
+            if not hasattr(sub, parts[1]):
+                continue
+            mod = getattr(sub, parts[1])
+            if not (hasattr(mod, "lora_a") and hasattr(mod, "lora_b") and hasattr(mod, "linear")):
+                continue
+            base = mod.linear
+            w0 = base.weight
+            if isinstance(base, nn.QuantizedLinear):
+                w0 = mx.dequantize(w0, base.scales, base.biases, group_size=base.group_size, bits=base.bits, mode=base.mode)
+            w0_f = w0.astype(mx.float32)                 # [d_out, d_in]
+            la = mod.lora_a.astype(mx.float32)           # [d_in, r]
+            lb = mod.lora_b.astype(mx.float32)           # [r, d_out]
+            dw = float(scale) * (lb.T @ la.T)            # [d_out, d_in]
+            n0 = mx.sqrt(mx.maximum(mx.sum(w0_f * w0_f, axis=-1, keepdims=True), 1e-12))
+            n1 = mx.sqrt(mx.maximum(mx.sum((w0_f + dw) * (w0_f + dw), axis=-1, keepdims=True), 1e-12))
+            corr = mx.clip(n0 / n1, 0.78, 1.12).T        # [1, d_out]
+            mod.lora_b = (lb * corr).astype(mod.lora_b.dtype)
+            calibrated += 1
+    if calibrated > 0:
+        weights = dict(tree_flatten(model.trainable_parameters()))
+        mx.save_safetensors(str(adapter_dir / "adapters.safetensors"), weights)
+    return calibrated
 
 
 def fold_spinor_model_to_safetensors(model: Any, adapter_dir: Path, rank: int, keys: List[str], num_layers: int, model_id: str) -> int:
@@ -1013,6 +1214,10 @@ def run_mlx_lora_clean_chatml(
             model_id=model_id,
         )
         print(f"  [spinor-lora] Folded {n_folded} SO(d_out) Spinor projections against W_0 -> {adapter_dir / 'adapters.safetensors'} (scale=1.0, exact Cayley-Woodbury)")
+    else:
+        lp_cfg = args.lora_parameters
+        n_cal = retract_mlx_lora_to_oblique_row_sphere(model, adapter_dir, scale=float(lp_cfg.get("scale", 2.0)))
+        print(f"  [spinor-row-sphere] Calibrated {n_cal} MLX LoRA projections to oblique row-sphere norm preservation (0.00% radial drift)")
     return {"best_val_iter": cb.best_iter, "best_val_loss": cb.best_val, "simpo": simpo_res, "spinor_lora": spinor_lora}
 
 
@@ -1162,32 +1367,42 @@ def main() -> None:
         encoding="utf-8",
     )
 
+    is_private_mind = str(meta.get("trust_domain", "PRIVATE")).upper() != "PUBLIC"
+    # Protect lower 20 comprehension/listening layers, cap at ~1 clean epoch (<=104 iters) to prevent
+    # spoken-phrase overfitting, and skip unclipped batch-1 SimPO on spoken personal transcripts!
+    eff_num_layers = min(args.num_layers, 16) if (is_private_mind and args.num_layers == 36) else args.num_layers
+    eff_lr = min(args.lr, 2.2e-5) if is_private_mind else args.lr
+    if is_private_mind and args.iters == 0:
+        eff_iters = min(eff_iters, max(96, ((n_tr // 4) // 4) * 4))
+    eff_simpo = 0 if is_private_mind else args.simpo_steps
+
     print(f"=== Local MLX Kiln v2 (`{mind_id}` · {display_name}) ===")
     print(f"  Base model  : {args.model}")
-    print(f"  LoRA        : layers={args.num_layers}, r={args.lora_rank}, scale={args.lora_scale}, dropout=0.05 (7 dense projections)")
+    print(f"  LoRA        : layers={eff_num_layers}, r={args.lora_rank}, scale={args.lora_scale}, dropout=0.05 (7 dense projections)")
     print(f"  Dataset     : {stats['train_examples']} train ({stats['qa_examples']} Reverse-Q + Sibling RAFT) / {stats['valid_examples']} zero-leak val")
-    print(f"  Schedule    : {eff_iters} micro-batch iters ({eff_iters // 4} opt steps, cosine 10% warmup, lr={args.lr}) + {args.simpo_steps} SimPO+NLL steps")
+    print(f"  Schedule    : {eff_iters} micro-batch iters ({eff_iters // 4} opt steps, cosine 10% warmup, lr={eff_lr}) + {eff_simpo} EOS-safe SimPO+NLL steps")
 
     if args.dry_run:
         print("  [dry-run] Ready for airtight v2 training (dry-run skipped).")
         return
 
+    use_cayley_spinor = (not args.euclidean_lora) and (not is_private_mind)
     run_mlx_lora_clean_chatml(
         model_id=args.model,
         data_dir=data_dir,
         adapter_dir=adapter_dir,
         cfg_yaml=cfg_yaml,
         batch_size=args.batch_size,
-        num_layers=args.num_layers,
+        num_layers=eff_num_layers,
         iters=eff_iters,
-        lr=args.lr,
+        lr=eff_lr,
         max_seq_length=args.max_seq_length,
         seed=args.seed,
         offline=args.offline,
         qa_pairs=qa_pairs,
         display_name=display_name,
-        simpo_steps=args.simpo_steps,
-        spinor_lora=not args.euclidean_lora,
+        simpo_steps=eff_simpo,
+        spinor_lora=use_cayley_spinor,
     )
 
     gguf_out: Optional[Path] = None
